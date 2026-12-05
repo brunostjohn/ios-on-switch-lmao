@@ -124,12 +124,11 @@ TEST(GM20BMemSource, BoAllocAndBoImportBuildOutsideTheConnectionLock)
 	EXPECT_FALSE(publish.has("beginMutation"));
 }
 
-TEST(GM20BMemSource, AVmBindClosesTheGateOnlyToCut)
+TEST(GM20BMemSource, VmBindPublishesSnapshotsWithoutClosingSubmitGate)
 {
 	const std::string channel = unit("TegraGM20BUserClientChannel.cpp");
 	const CodeText bind = Block(channel, "IOReturn AGXDeviceUserClient::vmBind(");
-	EXPECT_TRUE(bind.has("if (cuts && !submitGate_.beginMutation(lock_))"));
-	EXPECT_TRUE(bind.has("if (cuts) submitGate_.endMutation(lock_);"));
+	EXPECT_FALSE(bind.has("beginMutation"));
 	EXPECT_TRUE(bind.before("BindingTable::prepare(nbinds_ + 2 * count)",
 				"bindOp(in->ops[i], changed)"));
 	EXPECT_TRUE(bind.before("bindOp(in->ops[i], changed)", "publishBindings(snapshot);"));
@@ -141,7 +140,7 @@ TEST(GM20BMemSource, SubmitJobReadsOnlyPublishedTables)
 {
 	const CodeText uses = Block(unit("TegraGM20BUserClientJobSubmit.cpp"),
 				    "IOReturn AGXDeviceUserClient::runJobUses(");
-	EXPECT_TRUE(uses.has("bindTable_.find(use.handle, bytes ? bytes : 1)"));
+	EXPECT_TRUE(uses.has("BindingTable::findIn(bindSnap, use.handle, bytes ? bytes : 1)"));
 	EXPECT_TRUE(uses.has("findBo(use.handle)"));
 	EXPECT_FALSE(uses.has("binds_"));
 	EXPECT_FALSE(uses.has("bos_"));
@@ -151,9 +150,10 @@ TEST(GM20BMemSource, RetirementFreesWhatLeftTheTablesAfterEverySubmitLock)
 {
 	const std::string retirement = unit("SwitchGpuClientRetirement.h");
 	const CodeText batch = Block(retirement, "void AGXDeviceUserClient::retireBatch()");
-	EXPECT_TRUE(batch.before(
-		"Left left = {release, boIndex_.takeRetired(), bindTable_.takeRetired()};",
-		"IOLockUnlock(lock_); if (!left.bos && !left.indexes && !left.bindings)"));
+	EXPECT_TRUE(batch.before("Left left = {release, boIndex_.takeRetired(), "
+				 "bindTable_.takeRetired()",
+				 "IOLockUnlock(lock_); if (!left.bos && !left.indexes && "
+				 "!left.bindings)"));
 	EXPECT_TRUE(batch.has("const bool mutation = submitGate_.mutating();"));
 	EXPECT_TRUE(
 		batch.has("if (!mutation && passSubmitters(false)) { dropLeft(left); return; }"));
@@ -169,9 +169,8 @@ TEST(GM20BMemSource, RetirementFreesWhatLeftTheTablesAfterEverySubmitLock)
 			     .has("lock_"));
 	const CodeText free = Block(retirement, "IOReturn AGXDeviceUserClient::freeBo(Bo **p)");
 	const CodeText gated = Block(retirement, "IOReturn AGXDeviceUserClient::boFree(");
-	EXPECT_TRUE(gated.before("switch_gpu_backing_set((*p)->backing) != nullptr",
-				 "submitGate_.beginMutation(lock_)"));
-	EXPECT_TRUE(gated.before("submitGate_.beginMutation(lock_)", "freeBo(p)"));
+	EXPECT_FALSE(gated.has("beginMutation"));
+	EXPECT_TRUE(gated.has("freeBo(p)"));
 	EXPECT_TRUE(free.before("boIndex_.erase(bo->handle);", "queueZombie(bo);"));
 	EXPECT_TRUE(free.before("publishBindings(snapshot);", "queueZombie(bo);"));
 	EXPECT_TRUE(free.before("BindingTable::prepare(nbinds_)", "*p = bo->next;"));

@@ -123,19 +123,6 @@ bool reclaimParkedStep(bool pressure, bool room)
 	return progressed;
 }
 
-bool parkedNotifyDemand(uint64_t bytes)
-{
-	ParkedPool *p = parkedPoolExisting();
-	if (!p || !bytes)
-		return false;
-	IOLockLock(p->lock);
-	const bool hasCached = p->lru.cachedCount() != 0u;
-	if (hasCached)
-		p->demandBytes = switch_gpu_park_clamp_demand(p->demandBytes, bytes);
-	IOLockUnlock(p->lock);
-	return hasCached;
-}
-
 bool parkedHasAny()
 {
 	ParkedPool *p = parkedPoolExisting();

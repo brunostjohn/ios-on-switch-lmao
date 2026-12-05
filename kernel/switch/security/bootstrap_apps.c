@@ -18,6 +18,8 @@
 #define SWITCH_BOOTSTRAP_ROOT         "/private/var/Switch/bootstrap/" SWITCH_IPSW_BUILD "/root"
 #define SWITCH_BOOTSTRAP_APPLICATIONS SWITCH_BOOTSTRAP_ROOT "/Applications"
 
+extern bool switch_gpu_addon_access(vnode_t vp, int mode);
+
 static bool switch_bootstrap_native_service(proc_t p)
 {
     const unsigned int required = CS_VALID | CS_SIGNED;
@@ -43,6 +45,8 @@ static bool switch_bootstrap_app_vnode(vnode_t vp, bool executable)
 
 static bool switch_bootstrap_log_reader(proc_t p)
 {
+    if (!switch_bootstrap_native_service(p))
+        return false;
     char *path = zalloc(ZV_NAMEI);
     int length = MAXPATHLEN;
     const bool matched = !vn_getpath(p->p_textvp, path, &length) && !strcmp(path, "/usr/libexec/logd_helper");
@@ -65,7 +69,11 @@ bool switch_bootstrap_app_access(vnode_t vp, int mode)
 
 bool switch_bootstrap_read_access(vnode_t vp, int mode)
 {
-    if (!switch_bootstrap_on_data(vp) || (mode & (FWRITE | O_TRUNC | O_APPEND)))
+    if (mode & (FWRITE | O_TRUNC | O_APPEND))
+        return false;
+    if (switch_gpu_addon_access(vp, mode))
+        return true;
+    if (!switch_bootstrap_on_data(vp))
         return false;
     return switch_bootstrap_access(vp, mode) || switch_bootstrap_app_access(vp, mode);
 }
@@ -170,6 +178,48 @@ static bool switch_bootstrap_app_route(const char *path)
     return switch_bootstrap_app_path(path, &SWITCH_BOOTSTRAP_ROOT[sizeof("/private/var") - 1], false);
 }
 
+static bool switch_bootstrap_logd_route(const char *path)
+{
+    const char *const aliases[] = {"/var/jb", "/private/var/jb"};
+    const char *tail = NULL;
+    for (size_t i = 0; i < sizeof(aliases) / sizeof(*aliases); ++i) {
+        const size_t length = strlen(aliases[i]);
+        if (!strncmp(path, aliases[i], length) && (!path[length] || path[length] == '/')) {
+            tail = path[length] ? path + length + 1 : "";
+            break;
+        }
+    }
+    if (!tail) {
+        const char *norm = path;
+        if (!strncmp(norm, "/var/", sizeof("/var/") - 1))
+            norm += sizeof("/var") - 1;
+        else if (!strncmp(norm, "/private/var/", sizeof("/private/var/") - 1))
+            norm += sizeof("/private/var") - 1;
+        else
+            return !strcmp(norm, "/") || !strcmp(norm, "/private") || !strcmp(norm, "/private/var") ||
+                   !strcmp(norm, "/var");
+        const char *root_suffix = &SWITCH_BOOTSTRAP_ROOT[sizeof("/private/var") - 1];
+        const size_t length = strlen(norm), limit = strlen(root_suffix);
+        if (length <= limit)
+            return !memcmp(norm, root_suffix, length) && (length == limit || root_suffix[length] == '/');
+        if (memcmp(norm, root_suffix, limit) || norm[limit] != '/')
+            return false;
+        tail = norm + limit + 1;
+    }
+    if (!*tail)
+        return true;
+    for (const char *part = tail; *part;) {
+        const char *end = strchr(part, '/');
+        const size_t len = end ? (size_t)(end - part) : strlen(part);
+        if (!len || (len == 1 && *part == '.') || (len == 2 && !memcmp(part, "..", 2)))
+            return false;
+        part += len;
+        if (*part)
+            ++part;
+    }
+    return true;
+}
+
 static bool switch_bootstrap_app_prefix_component(const char *name, size_t length)
 {
     if (length == 2 && !memcmp(name, "jb", 2))
@@ -193,18 +243,23 @@ bool switch_bootstrap_app_preflight(vnode_t directory, const char *path, size_t 
     const size_t size = strnlen(path, MAXPATHLEN);
     if (!size || size == MAXPATHLEN)
         return false;
-    if (*path == '/')
-        return switch_bootstrap_app_route(path) && switch_bootstrap_native_service(current_proc());
+    proc_t p = current_proc();
+    if (*path == '/') {
+        if (switch_bootstrap_app_route(path))
+            return switch_bootstrap_native_service(p);
+        return switch_bootstrap_logd_route(path) && switch_bootstrap_log_reader(p);
+    }
     const char *sep = strchr(path, '/');
     const size_t first_len = sep ? (size_t)(sep - path) : size;
     if (!switch_bootstrap_on_data(directory)) {
         if (!(first_len == 7 && !memcmp(path, "private", 7)) && !(first_len == 3 && !memcmp(path, "var", 3)))
             return false;
-    } else if (!switch_bootstrap_app_prefix_component(path, first_len) &&
-               !(switch_bootstrap_cached_state(directory, true) & SWITCH_BS_CACHE_APP)) {
-        return false;
+    } else if (!switch_bootstrap_app_prefix_component(path, first_len)) {
+        const uint8_t state = switch_bootstrap_cached_state(directory, true);
+        if (!(state & SWITCH_BS_CACHE_APP) && !((state & SWITCH_BS_CACHE_MEMBER) && switch_bootstrap_log_reader(p)))
+            return false;
     }
-    if (!switch_bootstrap_native_service(current_proc()))
+    if (!switch_bootstrap_native_service(p))
         return false;
     char *absolute = zalloc(ZV_NAMEI);
     bool allowed = false;
@@ -215,7 +270,8 @@ bool switch_bootstrap_app_preflight(vnode_t directory, const char *path, size_t 
             if (prefix > 1)
                 strlcat(absolute, "/", MAXPATHLEN);
             strlcat(absolute, path, MAXPATHLEN);
-            allowed = switch_bootstrap_app_route(absolute);
+            allowed = switch_bootstrap_app_route(absolute) ||
+                      (switch_bootstrap_logd_route(absolute) && switch_bootstrap_log_reader(p));
         }
     }
     zfree(ZV_NAMEI, absolute);
@@ -228,13 +284,16 @@ bool switch_bootstrap_app_lookup(vnode_t directory, const char *name, size_t len
         (length == 1 && name[0] == '.') || (length == 2 && name[0] == '.' && name[1] == '.') ||
         memchr(name, '/', length) || memchr(name, '\0', length))
         return false;
+    proc_t p = current_proc();
     const bool on_data = switch_bootstrap_on_data(directory);
     if (!on_data && !(length == 7 && !memcmp(name, "private", 7)) && !(length == 3 && !memcmp(name, "var", 3)))
         return false;
-    if (on_data && !switch_bootstrap_app_prefix_component(name, length) &&
-        !(switch_bootstrap_cached_state(directory, true) & SWITCH_BS_CACHE_APP))
-        return false;
-    if (!switch_bootstrap_native_service(current_proc()))
+    if (on_data && !switch_bootstrap_app_prefix_component(name, length)) {
+        const uint8_t state = switch_bootstrap_cached_state(directory, true);
+        if (!(state & SWITCH_BS_CACHE_APP) && !((state & SWITCH_BS_CACHE_MEMBER) && switch_bootstrap_log_reader(p)))
+            return false;
+    }
+    if (!switch_bootstrap_native_service(p))
         return false;
     char *absolute = zalloc(ZV_NAMEI);
     bool allowed = false;
@@ -247,7 +306,8 @@ bool switch_bootstrap_app_lookup(vnode_t directory, const char *name, size_t len
             const size_t start = prefix + (prefix > 1);
             memcpy(absolute + start, name, length);
             absolute[start + length] = '\0';
-            allowed = switch_bootstrap_app_route(absolute);
+            allowed = switch_bootstrap_app_route(absolute) ||
+                      (switch_bootstrap_logd_route(absolute) && switch_bootstrap_log_reader(p));
         }
     }
     zfree(ZV_NAMEI, absolute);

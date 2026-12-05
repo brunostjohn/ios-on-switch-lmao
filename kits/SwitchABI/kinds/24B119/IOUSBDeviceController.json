@@ -47,6 +47,9 @@
     "controlRequest": "0x1e8",
     "deviceCapabilities": "0x1b0"
   },
+  "constants": {
+    "superSpeedBulkMaxBurst": 15
+  },
   "addresses": {
     "vtable": "0xfffffff008054f58",
     "getAlternateSettingCount": "0xfffffff009b4acd0",
@@ -139,6 +142,7 @@
     "controlRequest": "offset shown by f900f660 at 0xfffffff009b60ca0",
     "createIOBuffer": "slot 189 by PAC of _ZN21IOUSBDeviceController14createIOBufferEjy",
     "deactivateEndpoint": "slot 188 by PAC of _ZN21IOUSBDeviceController18deactivateEndpointEi",
+    "deviceCapabilities": "offset shown by f940d800 at 0xfffffff009b6f05c",
     "doRemoteWakeGated": "slot 204 by PAC of _ZN21IOUSBDeviceController17doRemoteWakeGatedEv",
     "forceReEnumeration": "slot 201 by PAC of _ZN21IOUSBDeviceController18forceReEnumerationEv",
     "free": "slot 14 by PAC of _ZN8OSObject4freeEv",
@@ -178,6 +182,7 @@
     "softDisconnect": "slot 175 by hint",
     "start": "slot 86 by PAC of _ZN9IOService5startEPS_",
     "stop": "slot 87 by PAC of _ZN9IOService4stopEPS_",
+    "superSpeedBulkMaxBurst": "value shown by 528001e9 at 0xfffffff009b50a4c",
     "terminate": "slot 94 by PAC of _ZN9IOService9terminateEj",
     "vtable": "metaclass initialiser"
   },
@@ -259,8 +264,5 @@
         "word": "528001e9"
       }
     }
-  },
-  "constants": {
-    "superSpeedBulkMaxBurst": 15
   }
 }

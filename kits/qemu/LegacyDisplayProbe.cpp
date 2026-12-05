@@ -817,6 +817,16 @@ void native_legacy_display_late_probe(void)
                 const char type[] = "display-subsystem";
                 OSData *data = OSData::withBytes(type, sizeof(type));
                 if (displayTreeParent && data && nub->setProperty("device_type", data)) {
+                    constexpr uint32_t kDefaultDotPitch = 210;
+                    uint32_t dotPitch = kDefaultDotPitch;
+                    uint32_t dtDotPitch = 0;
+                    if (switch_dt_value(displayTreeParent, "dot-pitch", &dtDotPitch) && dtDotPitch != 0)
+                        dotPitch = dtDotPitch;
+                    OSData *pitchData = OSData::withBytes(&dotPitch, sizeof(dotPitch));
+                    if (pitchData) {
+                        nub->setProperty("dot-pitch", pitchData);
+                        pitchData->release();
+                    }
                     nub->setName("gop-display", gIODTPlane);
                     dtAttached = nub->attachToParent(displayTreeParent, gIODTPlane);
                 }

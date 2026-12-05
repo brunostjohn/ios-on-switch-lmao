@@ -59,6 +59,7 @@
 #include <sys/kdebug_triage.h>
 #include <switch/diag.h>
 #include <switch/prefetch_vm.h>
+#include <switch/resident.h>
 
 /* BSD VM COMPONENT INTERFACES */
 int
@@ -637,6 +638,12 @@ vnode_pager_data_request(
 
 	assert(offset >= base_offset &&
 	    offset < base_offset + size);
+
+#if SWITCH_RESIDENT_COUNTS
+	if (switch_vm_resident_thread()) {
+		switch_vm_resident_count_request((uint64_t)size >> PAGE_SHIFT);
+	}
+#endif
 
 #if (DEVELOPMENT || DEBUG) && ((defined(SWITCH_KPROF) && SWITCH_KPROF) || (defined(SWITCH_STATS_IO) && SWITCH_STATS_IO))
 	/*

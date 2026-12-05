@@ -2031,6 +2031,7 @@ struct Keyed {
     before: reflection::UnspecializedReads,
     inputs: LowerInputs,
     partition_oblivious: bool,
+    edge_maskable: bool,
 }
 
 fn key_one(r: &Request<'_>, p: &DeviceProfile, m: &mut Meter) -> Result<Keyed, Error> {
@@ -2052,6 +2053,21 @@ fn key_one(r: &Request<'_>, p: &DeviceProfile, m: &mut Meter) -> Result<Keyed, E
     if inputs.folded_groups && (inputs.flat_grid || inputs.replay_bindings) {
         return Err(Unsupported::not_implemented(Feature::GpuEncodedIndirectCommands).into());
     }
+    let edge_maskable = partition::edge_maskable(&spec);
+    if inputs.mask_grid
+        && (!edge_maskable
+            || inputs.flat_grid
+            || inputs.folded_groups
+            || inputs.replay_bindings
+            || inputs.stage_input.is_some()
+            || inputs.tile_attachments.is_some()
+            || inputs.emulated_simdgroups)
+    {
+        return Err(
+            Unsupported::not_representable(Feature::Lowering(crate::error::LowerFamily::Dispatch))
+                .into(),
+        );
+    }
     let linked: Vec<LinkedKey<'_>> = r.linked.iter().map(|s| s.key).collect();
     let key = key::function_key(
         &air_hash,
@@ -2067,6 +2083,7 @@ fn key_one(r: &Request<'_>, p: &DeviceProfile, m: &mut Meter) -> Result<Keyed, E
         before,
         inputs,
         partition_oblivious,
+        edge_maskable,
     })
 }
 
@@ -2077,6 +2094,7 @@ fn plan_keyed(keyed: Keyed, p: &DeviceProfile, m: &mut Meter) -> Result<Planned,
         before,
         inputs,
         partition_oblivious,
+        edge_maskable,
     } = keyed;
     let memory = crate::memory::plan::analyze_memory(&spec, p, m)?;
     let plan = crate::lower::select::select(&spec, &memory, p, &inputs, m)?;
@@ -2092,6 +2110,7 @@ fn plan_keyed(keyed: Keyed, p: &DeviceProfile, m: &mut Meter) -> Result<Planned,
             .static_bytes()
             .unwrap_or(u64::MAX),
         partition_oblivious,
+        edge_maskable,
     };
     Ok(Planned {
         key,

@@ -199,8 +199,11 @@ struct AudioSfcRatesTest: HWTest {
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
 
+        defer { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
         for rate in Self.rates {
-            try Audio.activate(category: .playback, rate: rate)
+            // MediaExperience clamps output-only sessions (!hasInput) to >= 22050 Hz in cmsSetDeviceSampleRateAndBufferSize.
+            let category: AVAudioSession.Category = rate < 22_050 ? .playAndRecord : .playback
+            try Audio.activate(category: category, rate: rate)
             let session = AVAudioSession.sharedInstance()
             let actualRate = session.sampleRate
             var snap: AudioKernelSnapshot?

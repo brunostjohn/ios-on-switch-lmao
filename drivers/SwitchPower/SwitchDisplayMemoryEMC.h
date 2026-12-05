@@ -65,6 +65,7 @@ void SwitchEMC::publishMemorySnapshot()
     __atomic_store_n(&curPublished, cur, __ATOMIC_RELAXED);
     __atomic_store_n(&memoryDirtyPublished, memoryDirty, __ATOMIC_RELAXED);
     __atomic_store_n(&memorySeq, seq + 2u, __ATOMIC_RELEASE);
+    noteRate();
 }
 
 IOInterruptState SwitchEMC::lockMemoryPending()
@@ -90,6 +91,7 @@ int SwitchEMC::applyMemoryLocked(const switch_display_memory_head &request)
                 if (liveRow < count && liveRow != cur) {
                     cur = liveRow;
                     __atomic_store_n(&curPublished, cur, __ATOMIC_RELEASE);
+                    noteRate();
                     programGpuMc(khz[cur]);
                 }
             }

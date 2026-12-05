@@ -462,3 +462,301 @@ fn sm53_operand_reuse_marks_matching_slots_and_respects_writes_and_stalls() {
     s_cr.calc_instr_deps();
     assert_eq!(s_cr.functions[0].blocks[0].instrs[0].deps.reuse_mask, 0b100);
 }
+
+#[test]
+fn sm53_operand_reuse_invalidates_non_gpr_slots_dual_issue_and_predicated_ops() {
+    let sm_info = ShaderModelInfo::new(53, 64);
+    let mut labels = LabelAllocator::new();
+
+    let ffma = |dst, a, b, c| {
+        Instr::new(OpFFma {
+            dst: reg(dst, 1).into(),
+            srcs: [reg(a, 1).into(), reg(b, 1).into(), reg(c, 1).into()],
+            saturate: false,
+            rnd_mode: FRndMode::NearestEven,
+            ftz: false,
+            dnz: false,
+        })
+    };
+    let ffma_imm20 = |dst, a, c| {
+        Instr::new(OpFFma {
+            dst: reg(dst, 1).into(),
+            srcs: [reg(a, 1).into(), Src::from(0x4000_0000_u32), reg(c, 1).into()],
+            saturate: false,
+            rnd_mode: FRndMode::NearestEven,
+            ftz: false,
+            dnz: false,
+        })
+    };
+    let mufu = |dst, src| {
+        Instr::new(OpMuFu {
+            dst: reg(dst, 1).into(),
+            op: MuFuOp::Rcp,
+            src: reg(src, 1).into(),
+            op_type: FloatType::F32,
+        })
+    };
+    let mov_gpr = |dst, src| {
+        Instr::new(OpMov {
+            dst: reg(dst, 1).into(),
+            src: reg(src, 1).into(),
+            quad_lanes: 0xf,
+        })
+    };
+    let iadd2_imm = |dst, a, imm: u32| {
+        Instr::new(OpIAdd2 {
+            dst: reg(dst, 1).into(),
+            carry_out: Dst::None,
+            srcs: [reg(a, 1).into(), Src::from(imm)],
+        })
+    };
+    let mov32i = |dst, imm: u32| {
+        Instr::new(OpMov {
+            dst: reg(dst, 1).into(),
+            src: Src::from(imm),
+            quad_lanes: 0xf,
+        })
+    };
+
+    // Dual-issue pair (FFMA + MUFU) must never set reuse on the dual-issued
+    // FFMA or leak no-yield onto the scoreboarded MUFU.
+    let mut s_dual = shader(
+        &sm_info,
+        vec![BasicBlock {
+            label: labels.alloc(),
+            uniform: true,
+            instrs: vec![
+                ffma_imm20(12, 8, 14),
+                mufu(7, 8),
+                ffma_imm20(11, 9, 14),
+                Instr::new(OpExit {}),
+            ],
+        }],
+    );
+    s_dual.calc_instr_deps();
+    let di = &s_dual.functions[0].blocks[0].instrs;
+    assert_eq!(di[0].deps.delay, 0);
+    assert_eq!(di[0].deps.reuse_mask, 0);
+    assert!(!di[1].deps.yld);
+
+    // Intervening imm20 in slot B clobbers slot B reuse across MOVs.
+    let mut s_imm = shader(
+        &sm_info,
+        vec![BasicBlock {
+            label: labels.alloc(),
+            uniform: true,
+            instrs: vec![
+                mov_gpr(7, 6),
+                iadd2_imm(0, 19, 1),
+                mov_gpr(31, 6),
+                Instr::new(OpExit {}),
+            ],
+        }],
+    );
+    s_imm.calc_instr_deps();
+    let si = &s_imm.functions[0].blocks[0].instrs;
+    assert_eq!(si[0].deps.reuse_mask, 0);
+    assert!(!si[0].deps.yld);
+    assert!(!si[1].deps.yld);
+
+    // Intervening MOV32I occupies slots B and C and must invalidate both.
+    let mut s_32i = shader(
+        &sm_info,
+        vec![BasicBlock {
+            label: labels.alloc(),
+            uniform: true,
+            instrs: vec![
+                ffma(0, 4, 10, 11),
+                mov32i(2, 0x3f80_0000),
+                ffma(1, 5, 10, 11),
+                Instr::new(OpExit {}),
+            ],
+        }],
+    );
+    s_32i.calc_instr_deps();
+    let s32 = &s_32i.functions[0].blocks[0].instrs;
+    assert_eq!(s32[0].deps.reuse_mask, 0);
+    assert!(!s32[1].deps.yld);
+
+    // Predicated instruction clears reuse spans.
+    let mut pred_op = fadd(2, 12, 13);
+    pred_op.pred = Pred {
+        pred_ref: PredRef::Reg(RegRef::new(RegFile::Pred, 0, 1)),
+        pred_inv: false,
+    };
+    let mut s_pred = shader(
+        &sm_info,
+        vec![BasicBlock {
+            label: labels.alloc(),
+            uniform: true,
+            instrs: vec![
+                ffma(0, 4, 10, 11),
+                pred_op,
+                ffma(1, 5, 10, 11),
+                Instr::new(OpExit {}),
+            ],
+        }],
+    );
+    s_pred.calc_instr_deps();
+    let sp = &s_pred.functions[0].blocks[0].instrs;
+    assert_eq!(sp[0].deps.reuse_mask, 0);
+    assert!(!sp[1].deps.yld);
+}
+
+#[test]
+fn sm53_dual_issue_rejects_barrier_wait_predicated_32i_and_unverified_mio_ops() {
+    let sm_info = ShaderModelInfo::new(53, 64);
+    let mut labels = LabelAllocator::new();
+
+    let mufu = |dst, src| {
+        Instr::new(OpMuFu {
+            dst: reg(dst, 1).into(),
+            op: MuFuOp::Rcp,
+            src: reg(src, 1).into(),
+            op_type: FloatType::F32,
+        })
+    };
+    let f2f = |dst, src| {
+        Instr::new(OpF2F {
+            dst: reg(dst, 1).into(),
+            src: reg(src, 1).into(),
+            src_type: FloatType::F16,
+            dst_type: FloatType::F32,
+            rnd_mode: FRndMode::NearestEven,
+            integer_rnd: false,
+            ftz: false,
+        })
+    };
+    let fmul32i = |dst, a| {
+        Instr::new(OpFMul {
+            dst: reg(dst, 1).into(),
+            srcs: [reg(a, 1).into(), Src::from(0x3f80_0001_u32)],
+            saturate: false,
+            rnd_mode: FRndMode::NearestEven,
+            ftz: false,
+            dnz: false,
+        })
+    };
+    let ffma32i = |dst, a| {
+        Instr::new(OpFFma {
+            dst: reg(dst, 1).into(),
+            srcs: [
+                reg(a, 1).into(),
+                Src::from(0x3f80_0001_u32),
+                reg(dst, 1).into(),
+            ],
+            saturate: false,
+            rnd_mode: FRndMode::NearestEven,
+            ftz: false,
+            dnz: false,
+        })
+    };
+    let ipa = |dst| {
+        Instr::new(OpIpa {
+            dst: reg(dst, 1).into(),
+            addr: 0x80,
+            freq: InterpFreq::Pass,
+            loc: InterpLoc::Default,
+            inv_w: Src::ZERO,
+            offset: Src::ZERO,
+        })
+    };
+    let txq_b = || {
+        Instr::new(OpTxq {
+            dsts: [reg(4, 1).into(), Dst::None],
+            tex: TexRef::Bindless,
+            src: reg(2, 1).into(),
+            query: TexQuery::Dimension,
+            nodep: true,
+            channel_mask: ChannelMask::new(0x1),
+        })
+    };
+    let tld_s = || {
+        Instr::new(OpTld {
+            dsts: [reg(4, 1).into(), reg(5, 1).into()],
+            fault: Dst::None,
+            tex: TexRef::Bindless,
+            srcs: [reg(2, 1).into(), reg(3, 1).into()],
+            dim: TexDim::_2D,
+            is_ms: false,
+            lod_mode: TexLodMode::Zero,
+            offset_mode: TexOffsetMode::None,
+            mem_eviction_priority: MemEvictionPriority::Normal,
+            nodep: true,
+            channel_mask: ChannelMask::new(0xf),
+            scalar: true,
+            f16: true,
+        })
+    };
+    let shfl = |dst, src| {
+        Instr::new(OpShfl {
+            dst: reg(dst, 1).into(),
+            in_bounds: Dst::None,
+            src: reg(src, 1).into(),
+            lane: Src::from(1_u32),
+            c: Src::from(0x1f_u32),
+            op: ShflOp::Bfly,
+        })
+    };
+    let mut pred_fadd = fadd(6, 8, 9);
+    pred_fadd.pred = Pred {
+        pred_ref: PredRef::Reg(RegRef::new(RegFile::Pred, 0, 1)),
+        pred_inv: false,
+    };
+    let mut pred_mufu = mufu(7, 10);
+    pred_mufu.pred = Pred {
+        pred_ref: PredRef::Reg(RegRef::new(RegFile::Pred, 0, 1)),
+        pred_inv: false,
+    };
+
+    let forbidden = [
+        ("IPA+FADD", vec![ipa(4), fadd(6, 8, 9)]),
+        ("TXQ_b+FADD", vec![txq_b(), fadd(6, 8, 9)]),
+        ("TLD+FADD", vec![tld_s(), fadd(6, 8, 9)]),
+        ("SHFL+FADD", vec![shfl(4, 1), fadd(6, 8, 9)]),
+        ("FMUL32I+F2F", vec![fmul32i(6, 8), f2f(7, 9)]),
+        ("FFMA32I+F2F", vec![ffma32i(6, 8), f2f(7, 9)]),
+        ("pred_FADD+MUFU", vec![pred_fadd, mufu(7, 10)]),
+        ("FADD+pred_MUFU", vec![fadd(6, 8, 9), pred_mufu]),
+    ];
+    for (name, mut pair) in forbidden {
+        pair.push(Instr::new(OpExit {}));
+        let mut s = shader(
+            &sm_info,
+            vec![BasicBlock {
+                label: labels.alloc(),
+                uniform: true,
+                instrs: pair,
+            }],
+        );
+        s.calc_instr_deps();
+        assert!(
+            s.functions[0].blocks[0].instrs[0].deps.delay >= 1,
+            "{name} must not dual-issue on SM53"
+        );
+    }
+
+    // First instruction waiting on a scoreboard barrier must not dual-issue
+    // with a following MIO op that can reuse the same barrier or piggyback on
+    // the waited register.
+    let mut s_wait = shader(
+        &sm_info,
+        vec![BasicBlock {
+            label: labels.alloc(),
+            uniform: true,
+            instrs: vec![
+                f2f(10, 1),
+                fadd(6, 10, 11),
+                mufu(7, 12),
+                Instr::new(OpExit {}),
+            ],
+        }],
+    );
+    s_wait.calc_instr_deps();
+    let wi = &s_wait.functions[0].blocks[0].instrs;
+    assert_ne!(wi[1].deps.wt_bar_mask, 0);
+    assert!(
+        wi[1].deps.delay >= 1,
+        "barrier-waiting first op must not dual-issue with following MIO op"
+    );
+}

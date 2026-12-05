@@ -1077,4 +1077,147 @@ TEST_F(DevicePassBarrier, SteadyStateRopEntrySkipsShaderDataAndConstInvalidates)
     EXPECT_EQ(entryShaderBits() & kDataConst, 0u);
 }
 
+TEST_F(DevicePassBarrier, PureCopyEngineBlitPreservesHeldStateSegmentAcrossSubmissions)
+{
+    gm20b::RuntimeRecord r;
+    r.keyString = "samples=1 c0=80:15:0 ds=0/0 ";
+    for (gm20b::CapturedProgram &p : r.programs) {
+        p.image.assign(80 + 64, 0);
+        p.gprs = 8;
+    }
+    r.programs[0].id = "vs-seg-ce";
+    r.programs[1].id = "fs-seg-ce";
+    r.pipeline.keyHash = 0x51a7e;
+    for (uint32_t m = 0; m < 8; ++m) {
+        r.blob.push_back(0x1a00 + 4 * m);
+        r.blob.push_back((0x100 + m) & 0x1111);
+    }
+    std::string why;
+    gm20b::Pipeline *pl = dev.addRecord(r, false, why);
+    ASSERT_NE(pl, nullptr) << why;
+    ASSERT_TRUE(pl->segment);
+
+    gm20b::Buffer src, dst;
+    ASSERT_TRUE(dev.createBuffer(256, src, true));
+    ASSERT_TRUE(dev.createBuffer(256, dst, true));
+
+    const auto fold = [&] {
+        if (gm20b::CommandBuffer *cb = dev.begin())
+            cb->abandon();
+    };
+    const auto drawOne = [&] {
+        gm20b::CommandBuffer *cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        gm20b::RenderEncoder *e = cb->render(cleared(small));
+        ASSERT_NE(e, nullptr);
+        e->setPipeline(pl);
+        const char *refused = nullptr;
+        ASSERT_TRUE(e->draw(3, 0, 3, 1, 0, &refused)) << (refused ? refused : "");
+        e->end();
+        uint32_t seqno = 0;
+        ASSERT_TRUE(cb->commit(seqno));
+    };
+
+    fold();
+    const uint64_t bindsBefore = dev.stats.segmentBinds.load();
+    const uint64_t skipsBefore = dev.stats.segmentSkips.load();
+    drawOne();
+    fold();
+    EXPECT_EQ(dev.stats.segmentBinds.load() - bindsBefore, 1u);
+
+    {
+        gm20b::CommandBuffer *cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        gm20b::BlitEncoder *b = cb->blit();
+        ASSERT_NE(b, nullptr);
+        cb->use(src, false);
+        cb->use(dst, true);
+        b->copyBytes(src.va, dst.va, 256);
+        b->end();
+        uint32_t seqno = 0;
+        ASSERT_TRUE(cb->commit(seqno));
+    }
+
+    drawOne();
+    fold();
+    EXPECT_EQ(dev.stats.segmentBinds.load() - bindsBefore, 1u);
+    EXPECT_EQ(dev.stats.segmentSkips.load() - skipsBefore, 1u);
+
+    dev.destroyBuffer(dst);
+    dev.destroyBuffer(src);
+}
+
+TEST(DeviceTiledCacheSize, CompatibleSmallerTileSizeSkipsTiledCacheFlushBetweenIndependentPasses)
+{
+    constexpr uint32_t kTiledCacheFlush = 0x0f80;
+    constexpr uint32_t kRgba32Float = 125;
+    kernel_model::model = {};
+    kernel_model::model.infoFlags = TegraGM20BInfoTiledCache;
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
+
+    const auto cleared = [](gm20b::Texture &t) {
+        gm20b::PassDesc pass;
+        pass.color[0].texture = &t;
+        pass.color[0].load = gm20b::ColorAttachment::Clear;
+        pass.count = 1;
+        return pass;
+    };
+
+    gm20b::Texture tex16, tex4, tex24a, tex24b;
+    ASSERT_TRUE(dev.createTexture(64, 64, kRgba32Float, tex16, false, true));
+    ASSERT_TRUE(dev.createTexture(64, 64, kBgra8, tex4, false, true));
+    ASSERT_TRUE(dev.createTexture(64, 64, kRgba32Float, tex24a, false, true));
+    ASSERT_TRUE(dev.createTexture(64, 64, 115 /* RGBA16Float */, tex24b, false, true));
+
+    {
+        // Pass 0 (16 Bpp -> 64x64) then independent Pass 1 (4 Bpp -> 64x64 fits 64 KiB): only tail flush, no mid-CB flush.
+        gm20b::CommandBuffer *cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        gm20b::PassUses u;
+        u.known = true;
+        gm20b::RenderEncoder *a = cb->render(cleared(tex16));
+        a->plan(u);
+        a->end();
+        gm20b::RenderEncoder *b = cb->render(cleared(tex4));
+        b->plan(u);
+        b->end();
+        uint32_t seqno = 0;
+        ASSERT_TRUE(cb->commit(seqno));
+        const std::vector<uint32_t> m = methods(kernel_model::model.jobs.back().words);
+        EXPECT_EQ(std::count(m.begin(), m.end(), kTiledCacheFlush), 1)
+            << "only the command-buffer tail flush; no mid-CB flush when current 64x64 tile fits 4 Bpp";
+    }
+    {
+        // Pass 0 (16 Bpp -> 64x64) then independent Pass 1 (24 Bpp -> 64x64 exceeds 64 KiB): must flush and shrink.
+        gm20b::CommandBuffer *cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        gm20b::PassUses u;
+        u.known = true;
+        gm20b::RenderEncoder *a = cb->render(cleared(tex16));
+        a->plan(u);
+        a->end();
+        gm20b::PassDesc wide;
+        wide.color[0].texture = &tex24a;
+        wide.color[0].load = gm20b::ColorAttachment::Clear;
+        wide.color[1].texture = &tex24b;
+        wide.color[1].load = gm20b::ColorAttachment::Clear;
+        wide.count = 2;
+        gm20b::RenderEncoder *b = cb->render(wide);
+        b->plan(u);
+        b->end();
+        uint32_t seqno = 0;
+        ASSERT_TRUE(cb->commit(seqno));
+        const std::vector<uint32_t> m = methods(kernel_model::model.jobs.back().words);
+        EXPECT_GE(std::count(m.begin(), m.end(), kTiledCacheFlush), 2)
+            << "must flush before shrinking tile size when 24 Bpp exceeds current 64x64 budget";
+    }
+
+    dev.destroyTexture(tex24b);
+    dev.destroyTexture(tex24a);
+    dev.destroyTexture(tex4);
+    dev.destroyTexture(tex16);
+}
+
 }  // namespace

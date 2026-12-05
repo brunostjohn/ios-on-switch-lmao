@@ -59,7 +59,7 @@ protected:
 	}
 };
 
-TEST_F(VmMap, MixedPagesUsePreparedViewsAndRetireSynchronously)
+TEST_F(VmMap, MixedPagesUsePreparedViewsAndRetireGpuOrdered)
 {
 	mem_prepare_big_views(&memory);
 	ASSERT_EQ(constructors, 1);
@@ -70,14 +70,16 @@ TEST_F(VmMap, MixedPagesUsePreparedViewsAndRetireSynchronously)
 	EXPECT_EQ(mapping->entries[1].shift, 12);
 	EXPECT_EQ(constructors, 1);
 	EXPECT_EQ(a.tlb.gen, 2u);
+	EXPECT_EQ(a.tlb.unmap_gen, 0u);
 	for (const auto &call : calls)
 		EXPECT_TRUE(call.deferred);
 	switch_gpu_vm_unmap(&a, &mapping);
 	EXPECT_EQ(flushes, 1u);
 	EXPECT_EQ(mapping, nullptr);
+	EXPECT_EQ(a.tlb.unmap_gen, 1u);
 	ASSERT_EQ(calls.size(), 8u);
 	for (size_t i = 4; i < calls.size(); ++i)
-		EXPECT_FALSE(calls[i].deferred);
+		EXPECT_TRUE(calls[i].deferred);
 }
 
 TEST_F(VmMap, MissingBigViewFallsBackWithoutConstructorInMap)
@@ -130,7 +132,7 @@ TEST_F(VmMap, ARefusedViewConstructorIsKeptForTheDemotionLine)
 	EXPECT_EQ(__atomic_load_n(&big_view_refused, __ATOMIC_RELAXED), -12);
 }
 
-TEST_F(VmMap, FailedMapRollsBackEveryReservationOutsideDeferredScope)
+TEST_F(VmMap, FailedMapRollsBackEveryReservationGpuOrdered)
 {
 	mem_prepare_big_views(&memory);
 	failMap = 1;
@@ -138,25 +140,29 @@ TEST_F(VmMap, FailedMapRollsBackEveryReservationOutsideDeferredScope)
 	EXPECT_EQ(map(a, &mapping), -5);
 	EXPECT_EQ(mapping, nullptr);
 	EXPECT_EQ(a.tlb.gen, 1u);
+	EXPECT_EQ(a.tlb.unmap_gen, 1u);
 	ASSERT_EQ(calls.size(), 8u);
 	for (size_t i = 4; i < calls.size(); ++i)
-		EXPECT_FALSE(calls[i].deferred);
+		EXPECT_TRUE(calls[i].deferred);
 	EXPECT_EQ(calls[4].operation, 'u');
 	EXPECT_EQ(calls[6].operation, 'u');
 }
 
-TEST_F(VmMap, FailedGetRetiresPrefixAndInvalidatesDroppedPageTables)
+TEST_F(VmMap, FailedGetRetiresPrefixAndMarksUnmapTlbGeneration)
 {
 	mem_prepare_big_views(&memory);
 	failGet = 1;
 	switch_gpu_mapping *mapping = nullptr;
 	EXPECT_EQ(map(a, &mapping), -12);
 	EXPECT_EQ(mapping, nullptr);
-	EXPECT_EQ(invalidations, 1);
+	EXPECT_EQ(invalidations, 0);
 	EXPECT_EQ(a.tlb.gen, 1u);
+	EXPECT_EQ(a.tlb.unmap_gen, 1u);
 	ASSERT_EQ(calls.size(), 5u);
 	EXPECT_EQ(calls[3].operation, 'u');
+	EXPECT_TRUE(calls[3].deferred);
 	EXPECT_EQ(calls[4].operation, 'p');
+	EXPECT_TRUE(calls[4].deferred);
 }
 
 TEST_F(VmMap, IndependentAddressSpacesMapWhileOneIsBlocked)
@@ -507,7 +513,7 @@ TEST_F(VmMap, CompressedMappingCutInsideABigPageIsRefusedUntouched)
 	switch_gpu_vm_unmap(&a, &mapping);
 }
 
-TEST_F(VmMap, PendingEntryThatCannotBeInstalledLeavesItsMappingOutsideTheOrderedScope)
+TEST_F(VmMap, PendingEntryThatCannotBeInstalledLeavesItsMappingGpuOrdered)
 {
 	switch_gpu_mapping *mapping = nullptr;
 	ASSERT_EQ(switch_gpu_vm_prepare(&a, 0x40000000, 8 * PAGE_SIZE, &memory, 0, 0, &mapping), 0);
@@ -517,8 +523,9 @@ TEST_F(VmMap, PendingEntryThatCannotBeInstalledLeavesItsMappingOutsideTheOrdered
 	failMap = mapCount;
 	EXPECT_EQ(switch_gpu_vm_install(&a, mapping, &memory, 0, 0, 0), -ENOMEM);
 	EXPECT_EQ(mapping->count, 0u);
+	EXPECT_EQ(a.tlb.unmap_gen, 1u);
 	EXPECT_EQ(calls.back().operation, 'p');
-	EXPECT_FALSE(calls.back().deferred);
+	EXPECT_TRUE(calls.back().deferred);
 	switch_gpu_vm_unmap(&a, &mapping);
 }
 
@@ -575,16 +582,25 @@ TEST_F(VmMap, UnmapSkipsLtcFlushWhenProvablyCleanAndKeepsFlushWhenWritableOrComp
 	EXPECT_EQ(flushes, 0u) << "batch-flushed compressed mapping skips redundant flush";
 }
 
-TEST_F(VmMap, UnmapVolatileSkipsLtcFlushAndUnmapsSynchronously)
+TEST_F(VmMap, UnmapVolatileSkipsLtcFlushAndOrdersClaimedSpacesOnGpu)
 {
 	calls.clear();
 	flushes = 0;
 	EXPECT_EQ(tgm_vm_unmap_volatile(&a, 0x40000000, 4 * PAGE_SIZE), 0);
 	EXPECT_EQ(flushes, 0u);
+	EXPECT_EQ(a.tlb.unmap_gen, 1u);
 	ASSERT_EQ(calls.size(), 2u);
 	EXPECT_EQ(calls[0].operation, 'u');
-	EXPECT_FALSE(calls[0].deferred);
+	EXPECT_TRUE(calls[0].deferred);
 	EXPECT_EQ(calls[1].operation, 'p');
+	EXPECT_TRUE(calls[1].deferred);
+
+	calls.clear();
+	tgm_vm unclaimed{};
+	tgm_tlb_space_init(&unclaimed.tlb);
+	EXPECT_EQ(tgm_vm_unmap_volatile(&unclaimed, 0x40000000, 4 * PAGE_SIZE), 0);
+	ASSERT_EQ(calls.size(), 2u);
+	EXPECT_FALSE(calls[0].deferred);
 	EXPECT_FALSE(calls[1].deferred);
 }
 
@@ -679,4 +695,55 @@ TEST_F(VmMap, HybridSmmuPrefixAndDirectPaTailMapsBigLptPlusSmallSptAndUnmapsClea
 		EXPECT_EQ(calls[6].shift, 12u);
 		EXPECT_EQ(calls[6].bytes, uint64_t(tail) * PAGE_SIZE);
 	}
+}
+
+TEST_F(VmMap, WholeBigFastPathRequiresViewAlignment)
+{
+	pages.resize(33);
+	pages[0] = 0x80001000;
+	for (unsigned i = 1; i < pages.size(); ++i)
+		pages[i] = 0x80010000 + (i - 1) * PAGE_SIZE;
+	memory = {{12, pages.size() * PAGE_SIZE},
+		  pages.size() * PAGE_SIZE,
+		  12,
+		  pages.data(),
+		  u32(pages.size()),
+		  nullptr,
+		  false};
+	mem_prepare_big_views(&memory);
+	ASSERT_NE(memory.big_views, nullptr);
+	ASSERT_EQ(memory.big_views->offset, PAGE_SIZE);
+	ASSERT_EQ(memory.big_views->bytes, 2u * SWITCH_GPU_BIG_BYTES);
+
+	switch_gpu_mapping *mapping = nullptr;
+	ASSERT_EQ(switch_gpu_vm_map_volatile(&a, 0x40000000, SWITCH_GPU_BIG_BYTES, &memory,
+					     SWITCH_GPU_BIG_BYTES, 0, 0, 1, &mapping),
+		  0);
+	ASSERT_EQ(mapping->count, 1u);
+	EXPECT_EQ(mapping->entries[0].shift, 12u);
+	switch_gpu_vm_unmap(&a, &mapping);
+
+	pages.resize(32);
+	for (unsigned i = 0; i < pages.size(); ++i)
+		pages[i] = 0x80010000 + i * PAGE_SIZE;
+	while (memory.big_views) {
+		auto *view = memory.big_views;
+		memory.big_views = view->next;
+		free(view);
+	}
+	memory = {{12, pages.size() * PAGE_SIZE},
+		  pages.size() * PAGE_SIZE,
+		  12,
+		  pages.data(),
+		  u32(pages.size()),
+		  nullptr,
+		  false};
+	mem_prepare_big_views(&memory);
+	ASSERT_EQ(switch_gpu_vm_map_volatile(&a, 0x40000000, 2u * SWITCH_GPU_BIG_BYTES, &memory, 0,
+					     0, 0, 1, &mapping),
+		  0);
+	ASSERT_EQ(mapping->count, 1u);
+	EXPECT_EQ(mapping->entries[0].shift, 16u);
+	EXPECT_EQ(mapping->entries[0].bytes, 2u * SWITCH_GPU_BIG_BYTES);
+	switch_gpu_vm_unmap(&a, &mapping);
 }

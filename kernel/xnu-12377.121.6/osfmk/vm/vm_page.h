@@ -339,7 +339,7 @@ struct vm_page {
 #if HAS_MTE
 		uint8_t                 vmp_ts_wanted:1;    /* This tag storage page is wanted for reclaim (O&P) */
 #else
-		uint8_t                 __vmp_reserved2:1;
+		uint8_t                 vmp_switch_hot:1;   /* in the resident set, switch/resident.h (P) */
 #endif
 		uint8_t                 vmp_switch_prefetched:1; /* page brought in by boot prefetch (O&P) */
 	};
@@ -1702,7 +1702,7 @@ extern void             vm_page_reactivate_all_throttled(void);
 
 extern void vm_pressure_response(void);
 
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 extern unsigned int     switch_vm_contig64_reserve_pages(void);
 extern unsigned int     switch_vm_contig64_reclaim(unsigned int target_free);
 #define SWITCH_VM_CONTIG64_RESERVE_PAGES()      switch_vm_contig64_reserve_pages()

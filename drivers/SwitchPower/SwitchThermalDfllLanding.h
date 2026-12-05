@@ -11,44 +11,46 @@
 // (registers in hex).
 
 #include "../../kits/SwitchSysctl/SwitchSysctl.h"
+#include "SwitchThermalDfllLandingMath.h"
 
-// The cluster's clock, measured where it runs: a chain of dependent adds (one per cycle on the A57) timed by the
-// generic timer with interrupts masked, as XNU's kprof_clock_probe (switch_kprof.c) does, 4x longer (131072
-// adds: about 73 us at 1785 MHz, 0.07 % timer resolution). kprof's probe read 995-997 MHz at 998.4, 1664-1668 at
-// 1670.4 and 1782-1787 at 1785 on this console: within 0.3 % low, against DFLL steps 1.4 % apart. In kHz.
+// The cluster's clock, measured where it runs: chains of dependent adds (one per cycle on the A57) timed by the
+// generic timer with interrupts masked per burst (SwitchThermalDfllLandingMath.h). In kHz.
 static uint32_t probeCpuKhz()
 {
-    constexpr uint64_t kLoops = 16384;
-    constexpr uint64_t kAdds = kLoops * 8;
-    uint64_t n = 0;
-    // NOLINTNEXTLINE(misc-const-correctness): the probe's adds write it ("+r")
-    uint64_t x = 0;
-    uint64_t t0 = 0;
-    uint64_t t1 = 0;
-    const boolean_t enabled = ml_set_interrupts_enabled(FALSE);
-    for (int pass = 0; pass < 2; pass++) {  // the first pass warms the branch predictor and the I-cache
-        n = pass ? kLoops : 64;
-        t0 = mach_absolute_time();
-        __asm__ volatile("1:\n"
-                         "add %1, %1, #1\n"
-                         "add %1, %1, #1\n"
-                         "add %1, %1, #1\n"
-                         "add %1, %1, #1\n"
-                         "add %1, %1, #1\n"
-                         "add %1, %1, #1\n"
-                         "add %1, %1, #1\n"
-                         "add %1, %1, #1\n"
-                         "subs %0, %0, #1\n"
-                         "b.ne 1b\n"
-                         : "+r"(n), "+r"(x)
-                         :
-                         : "cc");
-        t1 = mach_absolute_time();
-    }
-    ml_set_interrupts_enabled(enabled);
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(t1 - t0, &ns);
-    return ns ? static_cast<uint32_t>(kAdds * 1000000 / ns) : 0;
+    return switch_dfll_landing::measureProbeKhz(
+        [](uint32_t) -> uint64_t {
+            uint64_t t0 = 0;
+            uint64_t t1 = 0;
+            // NOLINTNEXTLINE(misc-const-correctness): the probe's adds write it ("+r")
+            uint64_t x = 0;
+            const boolean_t enabled = ml_set_interrupts_enabled(FALSE);
+            for (int pass = 0; pass < 2; ++pass) {
+                uint64_t n = pass ? switch_dfll_landing::kProbeBurstLoops : switch_dfll_landing::kProbeWarmupLoops;
+                t0 = mach_absolute_time();
+                __asm__ volatile("1:\n"
+                                 "add %1, %1, #1\n"
+                                 "add %1, %1, #1\n"
+                                 "add %1, %1, #1\n"
+                                 "add %1, %1, #1\n"
+                                 "add %1, %1, #1\n"
+                                 "add %1, %1, #1\n"
+                                 "add %1, %1, #1\n"
+                                 "add %1, %1, #1\n"
+                                 "subs %0, %0, #1\n"
+                                 "b.ne 1b\n"
+                                 : "+r"(n), "+r"(x)
+                                 :
+                                 : "cc");
+                t1 = mach_absolute_time();
+            }
+            ml_set_interrupts_enabled(enabled);
+            return t1 > t0 ? t1 - t0 : 0;
+        },
+        [](uint64_t ticks) -> uint64_t {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(ticks, &ns);
+            return ns;
+        });
 }
 
 namespace {

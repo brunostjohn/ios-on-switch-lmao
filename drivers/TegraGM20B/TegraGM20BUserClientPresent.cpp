@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // The display's present: scanout copies and fences on the GPU.
+#include <kern/thread_call.h>
 #include "TegraGM20BUserClientInternal.h"
 #include "SwitchGpuSmmu.h"
 #include "SwitchGpuSurfaceComp.h"
@@ -20,7 +21,8 @@
 namespace
 {
 constexpr uint64_t kPresentTarget = 0x10000000, kPresentTargetSpan = 4ULL << 20;
-constexpr uint64_t kPresentSurface = 0x40000000, kPresentSurfaceSpan = 16ULL << 20;
+// Placed above kReadbackVa (0x50000000..0x51000000) so 64 VA slots stay disjoint from read-back.
+constexpr uint64_t kPresentSurface = 0x60000000, kPresentSurfaceSpan = 16ULL << 20;
 
 struct PresentTarget {
 	uint64_t pa, bytes;
@@ -31,12 +33,13 @@ struct PresentTarget {
 struct PresentSurface {
 	IOMemoryDescriptor *memory;
 	switch_gpu_backing *backing;
-	uint64_t bytes, used;
+	uint64_t bytes, used, va;
 	uint32_t npages, kind;
 	uint64_t *pas;
 	tgm_vm *vm;
 	tgm_mem *mem;
 	switch_gpu_mapping *mapping;
+	uint8_t vaSlot;
 	bool ownsMemory;
 #if DEVELOPMENT || DEBUG
 	// the content generation its last accepted present showed, and that present
@@ -44,11 +47,24 @@ struct PresentSurface {
 #endif
 };
 
+struct PresentFenceBacking {
+	IOMemoryDescriptor *memory;
+	switch_gpu_backing *backing;
+	uint64_t bytes, used;
+};
+
 // TegraScanoutCopy.h: the boot framebuffer and the display's two other buffers
-constexpr unsigned kPresentTargets = 3, kPresentSurfaces = 8;
+constexpr unsigned kPresentTargets = 3, kPresentSurfaces = 32, kPresentSurfaceVaSlots = 64;
+constexpr unsigned kPresentFenceBackings = 32, kPresentRetiredCapacity = 32;
 PresentTarget gTargets[kPresentTargets];
 PresentSurface gSurfaces[kPresentSurfaces];
-uint64_t gSurfaceUses;
+PresentFenceBacking gFenceBackings[kPresentFenceBackings];
+PresentSurface gRetiredSurfaces[kPresentRetiredCapacity];
+uint64_t gSurfaceUses, gFenceBackingUses;
+uint64_t gSurfaceVaFree = ~0ULL;
+uint32_t gRetiredHead, gRetiredTail, gRetiredCount;
+bool gPresentOpened;
+thread_call_t gRetireCall;
 IOLock *gPresentLock;
 SwitchGpuScanoutSnapshot gPresentSnapshot;
 
@@ -63,12 +79,56 @@ void releasePresentBacking(void *owner)
 void logUnshown(int status);
 #endif
 
+void dropSurface(PresentSurface &s);
+
+void retireSurfacesWork(thread_call_param_t, thread_call_param_t)
+{
+	for (;;) {
+		IOLockLock(gPresentLock);
+		if (!__atomic_load_n(&gRetiredCount, __ATOMIC_RELAXED) ||
+		    tgm_present_outstanding(nullptr) ||
+		    __atomic_load_n(&gPresentSnapshot.active, __ATOMIC_ACQUIRE)) {
+			IOLockUnlock(gPresentLock);
+			return;
+		}
+		PresentSurface victim = gRetiredSurfaces[gRetiredHead];
+		gRetiredSurfaces[gRetiredHead] = {};
+		gRetiredHead = (gRetiredHead + 1) % kPresentRetiredCapacity;
+		__atomic_store_n(&gRetiredCount, gRetiredCount - 1, __ATOMIC_RELEASE);
+		const uint8_t vaSlot = victim.vaSlot;
+		const bool hasVa = victim.va != 0;
+		IOLockUnlock(gPresentLock);
+		dropSurface(victim);
+		if (hasVa && vaSlot < kPresentSurfaceVaSlots) {
+			IOLockLock(gPresentLock);
+			gSurfaceVaFree |= 1ULL << vaSlot;
+			IOLockUnlock(gPresentLock);
+		}
+	}
+}
+
+bool ensureRetireCall()
+{
+	if (!gRetireCall)
+		gRetireCall = thread_call_allocate_with_options(retireSurfacesWork, nullptr,
+								THREAD_CALL_PRIORITY_KERNEL,
+								THREAD_CALL_OPTIONS_ONCE);
+	return gRetireCall != nullptr;
+}
+
+void kickRetireWork()
+{
+	if (__atomic_load_n(&gRetiredCount, __ATOMIC_ACQUIRE) && gRetireCall)
+		thread_call_enter(gRetireCall);
+}
+
 void presentDone(void *display, int status)
 {
 #if DEVELOPMENT || DEBUG
 	logUnshown(status);
 #endif
 	native_legacy_gpu_complete(display, status);
+	kickRetireWork();
 }
 
 void dropSurface(PresentSurface &s)
@@ -86,6 +146,43 @@ void dropSurface(PresentSurface &s)
 	s.memory->release();
 	IODelete(s.pas, uint64_t, s.npages);
 	s = {};
+}
+
+void releaseSurfaceImmediate(PresentSurface &s)
+{
+	const uint8_t vaSlot = s.vaSlot;
+	const bool hasVa = s.va != 0;
+	dropSurface(s);
+	if (hasVa && vaSlot < kPresentSurfaceVaSlots)
+		gSurfaceVaFree |= 1ULL << vaSlot;
+}
+
+void deferDropSurface(PresentSurface &s)
+{
+	if (!s.memory)
+		return;
+	if (!s.mapping && !s.ownsMemory) {
+		releaseSurfaceImmediate(s);
+		return;
+	}
+	if (gRetiredCount < kPresentRetiredCapacity && ensureRetireCall()) {
+		gRetiredSurfaces[gRetiredTail] = s;
+		gRetiredTail = (gRetiredTail + 1) % kPresentRetiredCapacity;
+		__atomic_store_n(&gRetiredCount, gRetiredCount + 1, __ATOMIC_RELEASE);
+		s = {};
+		return;
+	}
+	releaseSurfaceImmediate(s);
+}
+
+bool allocSurfaceVaSlot(uint8_t &vaSlot, uint64_t &va)
+{
+	if (!gSurfaceVaFree)
+		return false;
+	vaSlot = static_cast<uint8_t>(__builtin_ctzll(gSurfaceVaFree));
+	gSurfaceVaFree &= ~(1ULL << vaSlot);
+	va = kPresentSurface + static_cast<uint64_t>(vaSlot) * kPresentSurfaceSpan;
+	return true;
 }
 
 // The GPU address of the target at pa (one of the display's scanout buffers), mapped on first use.
@@ -158,9 +255,9 @@ uint64_t presentSurface(IOMemoryDescriptor *memory, uint64_t bytes, bool blockLi
 				gSurfaces[i].used = ++gSurfaceUses;
 				*pa = gSurfaces[i].pas[0];
 				*backing = gSurfaces[i].backing;
-				return kPresentSurface + i * kPresentSurfaceSpan;
+				return gSurfaces[i].va;
 			}
-			dropSurface(gSurfaces[i]);
+			deferDropSurface(gSurfaces[i]);
 			slot = i;
 			replaceSlot = true;
 			continue;
@@ -172,9 +269,15 @@ uint64_t presentSurface(IOMemoryDescriptor *memory, uint64_t bytes, bool blockLi
 	if (bytes > kPresentSurfaceSpan || bytes > fullBytes)
 		return 0;
 	PresentSurface &s = gSurfaces[slot];
-	dropSurface(s);
-	if (memory->prepare(kIODirectionOut) != kIOReturnSuccess)
+	deferDropSurface(s);
+	uint8_t vaSlot = 0;
+	uint64_t va = 0;
+	if (!allocSurfaceVaSlot(vaSlot, va))
 		return 0;
+	if (memory->prepare(kIODirectionOut) != kIOReturnSuccess) {
+		gSurfaceVaFree |= 1ULL << vaSlot;
+		return 0;
+	}
 	memory->retain();
 	IOByteCount firstLen = 0;
 	const addr64_t firstPa = memory->getPhysicalSegment(0, &firstLen, kIOMemoryMapperNone);
@@ -199,6 +302,7 @@ uint64_t presentSurface(IOMemoryDescriptor *memory, uint64_t bytes, bool blockLi
 			memory->complete();
 			memory->release();
 			s = {};
+			gSurfaceVaFree |= 1ULL << vaSlot;
 			return 0;
 		}
 	}
@@ -208,14 +312,17 @@ uint64_t presentSurface(IOMemoryDescriptor *memory, uint64_t bytes, bool blockLi
 		memory->complete();
 		memory->release();
 		s = {};
+		gSurfaceVaFree |= 1ULL << vaSlot;
 		return 0;
 	}
 	s.memory = memory;
 	s.bytes = mapBytes;
 	s.npages = mapPages;
 	s.kind = kind;
+	s.vaSlot = vaSlot;
+	s.va = va;
 	if (collectPages(memory, mapBytes, s.pas)) {
-		dropSurface(s);
+		releaseSurfaceImmediate(s);
 		return 0;
 	}
 	if (compressed) {
@@ -225,7 +332,7 @@ uint64_t presentSurface(IOMemoryDescriptor *memory, uint64_t bytes, bool blockLi
 		    memcmp(s.pas, info.pages, static_cast<size_t>(mapPages) * sizeof(uint64_t)) !=
 			    0 ||
 		    switch_gpu_surface_adopt(memory, s.backing)) {
-			dropSurface(s);
+			releaseSurfaceImmediate(s);
 			return 0;
 		}
 	} else {
@@ -246,29 +353,29 @@ uint64_t presentSurface(IOMemoryDescriptor *memory, uint64_t bytes, bool blockLi
 			memory->retain();
 			if (memory->prepare(kIODirectionOut) != kIOReturnSuccess) {
 				memory->release();
-				dropSurface(s);
+				releaseSurfaceImmediate(s);
 				return 0;
 			}
 			s.backing = switch_gpu_backing_register(s.pas, s.npages, 0, memory,
 								releasePresentBacking);
 			if (!s.backing) {
 				releasePresentBacking(memory);
-				dropSurface(s);
+				releaseSurfaceImmediate(s);
 				return 0;
 			}
 		}
 		if (switch_gpu_surface_adopt(memory, s.backing)) {
-			dropSurface(s);
+			releaseSurfaceImmediate(s);
 			return 0;
 		}
 	}
 	tgm_vm *vm = nullptr;
 	if (tgm_present_open(&vm)) {
-		dropSurface(s);
+		releaseSurfaceImmediate(s);
 		return 0;
 	}
+	gPresentOpened = true;
 	s.vm = vm;
-	const uint64_t va = kPresentSurface + slot * kPresentSurfaceSpan;
 	int mapped = 0;
 	if (compressed) {
 		s.ownsMemory = false;
@@ -277,7 +384,7 @@ uint64_t presentSurface(IOMemoryDescriptor *memory, uint64_t bytes, bool blockLi
 			memRet = switch_gpu_backing_tgm_mem(s.backing, s.npages, &s.mem);
 		if (memRet || !tgm_mem_can_compress(s.mem)) {
 			s.mem = nullptr;
-			dropSurface(s);
+			releaseSurfaceImmediate(s);
 			return 0;
 		}
 		mapped = switch_gpu_vm_map(vm, va, mapBytes, s.mem, 0, static_cast<uint8_t>(kind),
@@ -299,7 +406,7 @@ uint64_t presentSurface(IOMemoryDescriptor *memory, uint64_t bytes, bool blockLi
 		} else {
 			s.ownsMemory = true;
 			if (tgm_mem_new(vm, s.pas, s.npages, &s.mem)) {
-				dropSurface(s);
+				releaseSurfaceImmediate(s);
 				return 0;
 			}
 		}
@@ -307,7 +414,7 @@ uint64_t presentSurface(IOMemoryDescriptor *memory, uint64_t bytes, bool blockLi
 						    static_cast<uint8_t>(kind), 0, 1, &s.mapping);
 	}
 	if (mapped) {
-		dropSurface(s);
+		releaseSurfaceImmediate(s);
 		return 0;
 	}
 	s.used = ++gSurfaceUses;
@@ -316,22 +423,75 @@ uint64_t presentSurface(IOMemoryDescriptor *memory, uint64_t bytes, bool blockLi
 	return va;
 }
 
+void dropFenceBacking(PresentFenceBacking &f)
+{
+	if (!f.memory)
+		return;
+	switch_gpu_backing_release(f.backing);
+	f.memory->release();
+	f = {};
+}
+
+void invalidateFenceBacking(IOMemoryDescriptor *memory)
+{
+	for (unsigned i = 0; i < kPresentFenceBackings; i++) {
+		if (gFenceBackings[i].memory == memory) {
+			dropFenceBacking(gFenceBackings[i]);
+			return;
+		}
+	}
+}
+
 switch_gpu_backing *presentFenceBacking(IOMemoryDescriptor *memory, uint64_t bytes)
 {
 	bytes = (bytes + 0xfff) & ~0xfffULL;
 	const uint64_t fullBytes = (memory->getLength() + 0xfff) & ~0xfffULL;
 	if (!bytes || bytes > fullBytes)
 		return nullptr;
-	tgm_vm *vm = nullptr;
-	if (tgm_present_open(&vm))
-		return nullptr;
+	if (!gPresentOpened) {
+		tgm_vm *vm = nullptr;
+		if (tgm_present_open(&vm))
+			return nullptr;
+		gPresentOpened = true;
+	}
+	unsigned slot = 0;
+	for (unsigned i = 0; i < kPresentFenceBackings; i++) {
+		if (gFenceBackings[i].memory == memory && gFenceBackings[i].backing) {
+			gFenceBackings[i].used = ++gFenceBackingUses;
+			switch_gpu_backing_retain(gFenceBackings[i].backing);
+			return gFenceBackings[i].backing;
+		}
+		if (gFenceBackings[i].used < gFenceBackings[slot].used)
+			slot = i;
+	}
 	if (memory->prepare(kIODirectionOut) != kIOReturnSuccess)
 		return nullptr;
 	IOByteCount firstLen = 0;
 	const addr64_t firstPa = memory->getPhysicalSegment(0, &firstLen, kIOMemoryMapperNone);
 	memory->complete();
-	return firstPa ? switch_gpu_backing_find_pa(firstPa & ~0xfffULL) : nullptr;
+	auto *backing = firstPa ? switch_gpu_backing_find_pa(firstPa & ~0xfffULL) : nullptr;
+	if (!backing)
+		return nullptr;
+	PresentFenceBacking &f = gFenceBackings[slot];
+	dropFenceBacking(f);
+	memory->retain();
+	switch_gpu_backing_retain(backing);
+	f.memory = memory;
+	f.backing = backing;
+	f.bytes = fullBytes;
+	f.used = ++gFenceBackingUses;
+	return backing;
 }
+
+#if TGM_DEBUG_PROBES
+bool presentReadbackActive()
+{
+	TegraGM20BAbiReadback q = {TegraGM20BReadbackQuery, 0};
+	TegraGM20BAbiReadbackReply reply = {};
+	return tgm_readback_call(nullptr, &q, &reply) == kIOReturnSuccess &&
+	       reply.state != TegraGM20BReadbackIdle;
+}
+#endif
 
 // The display's direct frame with its producer still running: the producer's interrupt pass completes it, no job.
 int presentWatched()
@@ -416,7 +576,7 @@ PresentShown presentLooks(int ret, uint32_t dependencies, bool alsoWritten)
 	if (ret)
 		return shown;
 	for (; shown.looked < gPresentSnapshot.leaseCount; ++shown.looked)
-		switch_gpu_cpu_lease_look(gPresentSnapshot.leases[shown.looked],
+		switch_gpu_cpu_lease_look(gPresentSnapshot.leases[shown.looked].lease,
 					  &shown.looks[shown.looked]);
 	shown.dependencies = dependencies;
 	shown.alsoWritten = alsoWritten;
@@ -441,7 +601,16 @@ void presentShown(PresentShown &shown, int ret, uint64_t source, switch_gpu_back
 	shown.present = __atomic_add_fetch(&gPresents, 1u, __ATOMIC_RELAXED);
 	if (!source)
 		return;
-	PresentSurface &s = gSurfaces[(source - kPresentSurface) / kPresentSurfaceSpan];
+	PresentSurface *surface = nullptr;
+	for (unsigned i = 0; i < kPresentSurfaces; i++) {
+		if (gSurfaces[i].va == source && gSurfaces[i].memory) {
+			surface = &gSurfaces[i];
+			break;
+		}
+	}
+	if (!surface)
+		return;
+	PresentSurface &s = *surface;
 	const switch_gpu_scanout_look &look = shown.looks[0];
 	if (s.shownAt && s.shownContent == look.content && !look.promised) {
 		shown.lastShown = s.shownAt;
@@ -524,18 +693,37 @@ extern "C" int tegra_gm20b_scanout_copy(const struct TegraScanoutCopy *copy)
 	switch_gpu_backing *sourceBacking = nullptr;
 	switch_gpu_backing *ownedSourceBacking = nullptr;
 	uint64_t sourcePa = 0;
-	// fence only: no target; the source is still imported (its first page names the channels that write it)
+	// fence only: no GPU copy or VM map unless debug read-back needs a source VA
 	const uint64_t target = fenceOnly ? 0 : presentTarget(copy->target, copy->targetBytes);
-	const uint64_t source = target || fenceOnly
-					? presentSurface(memory, copy->sourceBytes, sourceBlock,
-							 &sourcePa, &sourceBacking)
-					: 0;
-	if (fenceOnly && !source) {
+	const bool needSurfaceVa = !fenceOnly
+#if TGM_DEBUG_PROBES
+				   || presentReadbackActive()
+#endif
+		;
+	uint64_t source = 0;
+	if (fenceOnly && !needSurfaceVa) {
 		ownedSourceBacking = presentFenceBacking(memory, copy->sourceBytes);
 		sourceBacking = ownedSourceBacking;
 	}
+	if (needSurfaceVa || (fenceOnly && !sourceBacking)) {
+		source = target || fenceOnly
+				 ? presentSurface(memory, copy->sourceBytes, sourceBlock, &sourcePa,
+						  &sourceBacking)
+				 : 0;
+		if (fenceOnly && !source && !sourceBacking) {
+			ownedSourceBacking = presentFenceBacking(memory, copy->sourceBytes);
+			sourceBacking = ownedSourceBacking;
+		}
+	}
 	const bool haveSource = fenceOnly ? sourceBacking != nullptr : (target != 0 && source != 0);
 	ret = haveSource ? gPresentSnapshot.add(sourceBacking) : -12;
+	if (ownedSourceBacking && (ret == SWITCH_GPU_BACKING_STALE || ret == -19)) {
+		invalidateFenceBacking(memory);
+		switch_gpu_backing_release(ownedSourceBacking);
+		ownedSourceBacking = presentFenceBacking(memory, copy->sourceBytes);
+		sourceBacking = ownedSourceBacking;
+		ret = sourceBacking ? gPresentSnapshot.add(sourceBacking) : -12;
+	}
 	if (!ret && copy->alsoWritten) {
 		auto *also = switch_gpu_backing_find_pa(copy->alsoWritten & ~0xfffULL);
 		ret = also ? gPresentSnapshot.add(also) : -19;
@@ -579,6 +767,8 @@ extern "C" int tegra_gm20b_scanout_copy(const struct TegraScanoutCopy *copy)
 	presentShown(shown, ret, source, sourceBacking);
 #endif
 	IOLockUnlock(gPresentLock);
+	if (ret)
+		kickRetireWork();
 #if DEVELOPMENT || DEBUG
 	logPresentShown(shown);
 #endif
@@ -596,6 +786,7 @@ extern "C" void tegra_gm20b_scanout_bypassed(void)
 	IOLockLock(gPresentLock);
 	tgm_readback_bypassed();
 	IOLockUnlock(gPresentLock);
+	kickRetireWork();
 }
 #endif
 

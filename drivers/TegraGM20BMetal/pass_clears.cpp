@@ -26,6 +26,11 @@ void RenderEncoder::continuePass(uint8_t stores, uint8_t discards)
         clearsSealed_ = true;
     }
     for (uint32_t i = 0; i < 8; ++i) {
+        if (elidedMemorylessMask_ >> i & 1) {
+            pass_.color[i].store = false;
+            pass_.color[i].discard = true;
+            continue;
+        }
         pass_.color[i].store = stores & (1u << i);
         pass_.color[i].discard = discards & (1u << i);
     }
@@ -50,7 +55,7 @@ bool RenderEncoder::continueClearPass(const PassDesc &next)
     if (called_ || drew_ || clearsSealed_)
         return false;
     for (uint32_t i = 0; i < pass_.count && i < 8; ++i) {
-        if (!pass_.color[i].texture)
+        if (!pass_.color[i].texture || (elidedMemorylessMask_ >> i & 1))
             continue;
         if (next.color[i].load == ColorAttachment::Clear) {
             pass_.color[i].load = ColorAttachment::Clear;
@@ -80,6 +85,8 @@ bool RenderEncoder::continueClearPass(const PassDesc &next)
 
 bool RenderEncoder::takeStorage(uint8_t storage, uint8_t arrayed)
 {
+    if ((storage | arrayed) & elidedMemorylessMask_)
+        return false;
     if ((storage & ~pass_.storageMask) && !dev_->storageCompressedOk())
         return false;
     for (uint32_t j = 0; j < 8; j++)
@@ -108,6 +115,8 @@ void RenderEncoder::clears(std::vector<Clear> &out, bool fused)
 
     bool clearStored = false;
     for (uint32_t j = 0; j < pass_.count && j < 8; j++) {
+        if (elidedMemorylessMask_ >> j & 1)
+            continue;
         const ColorAttachment &a = pass_.color[j];
         clearStored |= a.texture && a.load == ColorAttachment::Clear && a.store && !memoryless_[j];
     }
@@ -145,7 +154,7 @@ void RenderEncoder::clears(std::vector<Clear> &out, bool fused)
     static const float zero[4] = {};
     for (uint32_t j = 0; j < pass_.count && j < 8; j++) {
         const ColorAttachment &a = pass_.color[j];
-        if (!a.texture)
+        if (!a.texture || (elidedMemorylessMask_ >> j & 1))
             continue;
         const uint32_t w = areaW_, h = areaH_;  // NVK's clears cover the render area (nvk_CmdBeginRendering)
         if (a.load == ColorAttachment::Clear) {

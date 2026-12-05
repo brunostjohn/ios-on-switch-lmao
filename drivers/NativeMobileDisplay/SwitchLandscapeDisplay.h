@@ -88,7 +88,7 @@ bool landscapeHolds(PlaneSet &p)
 // What keeps this frame end from taking a change of mode, or nullptr.
 const char *landscapeBusy()
 {
-    if (transferred || copyQueued || planeFencePending)
+    if (transferred || asyncPresentBusy() || copyQueued || planeFencePending)
         return "a swap is in flight";
     if (ring.pending != kNoBuffer || ring.drawing != kNoBuffer || ring.held != kNoBuffer ||
         ring.superseded != kNoBuffer)

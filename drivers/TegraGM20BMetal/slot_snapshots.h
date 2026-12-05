@@ -24,6 +24,12 @@ public:
     static_assert(kChunks <= 32 && 32 % K == 0, "a capture's chunks are one word, a mask word's slots whole chunks");
     using Header = std::array<uint32_t, kChunks>;
 
+    struct Entry {
+        Header header;
+        Mask changed;
+        Mask bound;
+    };
+
     class View {
     public:
         View(const Chunk *chunks, const Header &header) : chunks_(chunks), header_(&header)
@@ -85,9 +91,14 @@ public:
         return current_;
     }
 
+    Mask edited() const
+    {
+        return edited_;
+    }
+
     View operator[](uint32_t index) const
     {
-        return View(chunks_.data(), headers_[index]);
+        return View(chunks_.data(), entries_[index].header);
     }
 
     const Chunk *chunksData(bool own) const
@@ -95,9 +106,9 @@ public:
         return own ? chunks_.ownData() : chunks_.data();
     }
 
-    const Header *headersData(bool own) const
+    const Entry *entriesData(bool own) const
     {
-        return own ? headers_.ownData() : headers_.data();
+        return own ? entries_.ownData() : entries_.data();
     }
 
     bool hasEdits() const
@@ -112,13 +123,12 @@ public:
 
     size_t size() const
     {
-        return headers_.size();
+        return entries_.size();
     }
 
     size_t storageBytes() const
     {
-        return headers_.capacity() * sizeof(Header) + chunks_.capacity() * sizeof(Chunk) +
-               changed_.capacity() * sizeof(Mask) + boundMasks_.capacity() * sizeof(Mask);
+        return entries_.capacity() * sizeof(Entry) + chunks_.capacity() * sizeof(Chunk);
     }
 
     template <typename Edit> bool update(Edit edit)
@@ -126,7 +136,7 @@ public:
         if (!edit(current_))
             return false;
         ++generation_;
-        pending_ = edited_ = bound_ = kAllSlots;
+        pending_ = edited_ = kAllSlots;
         return true;
     }
 
@@ -136,10 +146,8 @@ public:
         if (slot >= N || !edit(current_))
             return false;
         ++generation_;
-        const Mask bit = oneSlot<Mask>(slot);
-        pending_ |= bit;
-        edited_ |= bit;
-        bound_ |= bit;
+        addSlot(pending_, slot);
+        addSlot(edited_, slot);
         return true;
     }
 
@@ -149,36 +157,51 @@ public:
             return;
         edit(current_[slot]);
         ++generation_;
-        const Mask bit = oneSlot<Mask>(slot);
-        pending_ |= bit;
-        edited_ |= bit;
-        bound_ |= bit;
+        addSlot(pending_, slot);
+        addSlot(edited_, slot);
+    }
+
+    template <typename Edit> void setSlotFast(uint32_t slot, Edit edit)
+    {
+        edit(current_[slot]);
+        ++generation_;
+        addSlot(pending_, slot);
+        addSlot(edited_, slot);
     }
 
     uint32_t capture()
     {
         if (captured_ == generation_)
             return index_;
-        Header header;
-        uint32_t chunks = kAllChunks;
-        if (!headers_.empty()) {
-            header = headers_.back();
+        Entry *entry = entries_.emplaceUninit();
+        uint32_t chunks;
+        if (entries_.size() == 1) {
+            chunks_.emplace_back();
+            entry->header.fill(0);
+            chunks = editedChunks(edited_);
+        } else {
+            entry->header = entries_.own(entries_.size() - 2).header;
             chunks = editedChunks(pending_);
         }
         for (; chunks; chunks &= chunks - 1) {
             const size_t c = size_t(__builtin_ctz(chunks));
-            header[c] = static_cast<uint32_t>(chunks_.size());
+            entry->header[c] = static_cast<uint32_t>(chunks_.size());
             Chunk *chunk = chunks_.emplaceUninit();
             const size_t base = c * K;
-            const size_t take = base + K <= N ? K : N - base;
-            std::memcpy(static_cast<void *>(chunk->data()), current_.data() + base, take * sizeof(Slot));
-            for (size_t k = take; k < K; ++k)
-                (*chunk)[k] = Slot{};
+            if constexpr (N % K == 0) {
+                std::memcpy(static_cast<void *>(chunk->data()), current_.data() + base, K * sizeof(Slot));
+            } else if (__builtin_expect(c < N / K, 1)) {
+                std::memcpy(static_cast<void *>(chunk->data()), current_.data() + base, K * sizeof(Slot));
+            } else {
+                constexpr size_t tail = N % K;
+                std::memcpy(static_cast<void *>(chunk->data()), current_.data() + base, tail * sizeof(Slot));
+                for (size_t k = tail; k < K; ++k)
+                    (*chunk)[k] = Slot{};
+            }
         }
-        index_ = static_cast<uint32_t>(headers_.size());
-        headers_.push_back(header);
-        changed_.push_back(pending_ & kAllSlots);
-        boundMasks_.push_back(bound_ & kAllSlots);
+        entry->changed = pending_ & kAllSlots;
+        entry->bound = edited_ & kAllSlots;
+        index_ = static_cast<uint32_t>(entries_.size() - 1);
         pending_ = Mask{};
         captured_ = generation_;
         return index_;
@@ -188,20 +211,20 @@ public:
     // next after `from`, every slot otherwise
     Mask changedFrom(uint32_t from, uint32_t index, bool own = false) const
     {
-        return index == from + 1 ? (own ? changed_.own(index) : changed_[index]) : kAllSlots;
+        return index == from + 1 ? (own ? entries_.own(index).changed : entries_[index].changed) : kAllSlots;
     }
 
     Mask boundAt(uint32_t index, bool own = false) const
     {
-        return own ? boundMasks_.own(index) : boundMasks_[index];
+        return own ? entries_.own(index).bound : entries_[index].bound;
     }
 
     // Only the slots edited since the last reset differ from the empty table
-    void resetCurrent()
+    bool resetCurrent()
     {
         const Mask edited = edited_ & kAllSlots;
         if (!anySlot(edited))
-            return;
+            return false;
         forEachSlot(edited, [&](uint32_t slot) {
             if (slot < N)
                 current_[slot] = Slot{};
@@ -209,18 +232,15 @@ public:
         ++generation_;
         pending_ = (pending_ | edited) & kAllSlots;
         edited_ = Mask{};
-        bound_ = Mask{};
+        return true;
     }
 
     void clear()
     {
-        headers_.clear();
+        entries_.clear();
         chunks_.clear();
-        changed_.clear();
-        boundMasks_.clear();
         pending_ = kAllSlots;
         edited_ = Mask{};
-        bound_ = Mask{};
         if (generation_)
             current_ = {};
         generation_ = 0;
@@ -231,10 +251,8 @@ public:
     // Both snapshots must be freshly constructed or cleared (generation_ == 0, current_ zeroed).
     void swapClean(SlotSnapshots &other) noexcept
     {
-        headers_.swap(other.headers_);
+        entries_.swap(other.entries_);
         chunks_.swap(other.chunks_);
-        changed_.swap(other.changed_);
-        boundMasks_.swap(other.boundMasks_);
     }
 
 private:
@@ -266,7 +284,8 @@ private:
     {
         uint32_t chunks = 0;
         for (size_t w = 0; w < Words; ++w)
-            chunks |= wordChunks(slots.words[w]) << (w * 32 / K);
+            if (const uint32_t bits = slots.words[w])
+                chunks |= wordChunks(bits) << (w * 32 / K);
         return chunks & kAllChunks;
     }
 
@@ -274,13 +293,10 @@ private:
     uint64_t generation_ = 0;
     uint64_t captured_ = std::numeric_limits<uint64_t>::max();
     uint32_t index_ = std::numeric_limits<uint32_t>::max();
-    GrowList<Header> headers_;
+    GrowList<Entry> entries_;
     GrowList<Chunk> chunks_;
-    GrowList<Mask> changed_;
-    GrowList<Mask> boundMasks_;
     Mask pending_ = kAllSlots;
     Mask edited_{};
-    Mask bound_{};
 };
 
 // A table of N object slots (textures, samplers) kept as SlotSnapshots keeps a buffer table, each capture with its mask of
@@ -291,6 +307,7 @@ template <size_t N> class ObjectSnapshots {
 
 public:
     using Mask = SlotMask<N>;
+    using Entry = typename Objects::Entry;
 
     struct View {
         typename Objects::View objects;
@@ -304,12 +321,12 @@ public:
 
     Current current() const
     {
-        return {objects_.current(), set_};
+        return {objects_.current(), objects_.edited()};
     }
 
     View operator[](uint32_t index) const
     {
-        return {objects_[index], sets_[index]};
+        return {objects_[index], objects_.boundAt(index)};
     }
 
     const typename Objects::Chunk *chunksData(bool own) const
@@ -317,14 +334,9 @@ public:
         return objects_.chunksData(own);
     }
 
-    const typename Objects::Header *headersData(bool own) const
+    const Entry *entriesData(bool own) const
     {
-        return objects_.headersData(own);
-    }
-
-    const Mask *setsData(bool own) const
-    {
-        return own ? sets_.ownData() : sets_.data();
+        return objects_.entriesData(own);
     }
 
     uint64_t generation() const
@@ -339,7 +351,7 @@ public:
 
     size_t storageBytes() const
     {
-        return objects_.storageBytes() + sets_.capacity() * sizeof(Mask);
+        return objects_.storageBytes();
     }
 
     // `object` at `slot`; false where the slot held it bound already or there is no such slot
@@ -347,9 +359,8 @@ public:
     {
         if (slot >= N)
             return false;
-        if (hasSlot(set_, slot) && objects_.current()[slot] == object)
+        if (hasSlot(objects_.edited(), slot) && objects_.current()[slot] == object)
             return false;
-        addSlot(set_, slot);
         return objects_.update(slot, [&](typename Objects::Table &table) {
             table[slot] = object;
             return true;
@@ -358,10 +369,7 @@ public:
 
     uint32_t capture()
     {
-        const uint32_t index = objects_.capture();
-        if (index == sets_.size())
-            sets_.push_back(set_);
-        return index;
+        return objects_.capture();
     }
 
     Mask changedFrom(uint32_t from, uint32_t index, bool own = false) const
@@ -369,31 +377,23 @@ public:
         return objects_.changedFrom(from, index, own);
     }
 
-    void resetCurrent()
+    bool resetCurrent()
     {
-        if (!anySlot(set_) && !objects_.hasEdits())
-            return;
-        objects_.resetCurrent();
-        set_ = Mask{};
+        return objects_.resetCurrent();
     }
 
     void clear()
     {
         objects_.clear();
-        sets_.clear();
-        set_ = Mask{};
     }
 
     void swapClean(ObjectSnapshots &other) noexcept
     {
         objects_.swapClean(other.objects_);
-        sets_.swap(other.sets_);
     }
 
 private:
     Objects objects_;
-    GrowList<Mask> sets_;
-    Mask set_{};
 };
 
 }  // namespace gm20b

@@ -545,6 +545,11 @@ pub(crate) struct LocalRules {
     /// one deep. Every region of its dispatches carries it as the nominal threadgroup
     /// (`MultiRegion` 1) and the grid of its tiles, whatever threads per tile run.
     pub tile_threadgroup: Option<[u32; 3]>,
+    /// The pipeline was compiled under `VariantKey::mask_grid` (`RuntimeFact::MaskGrid`):
+    /// `Dispatch::Threads` runs whole nominal threadgroups with `MultiRegion` 1 instead of
+    /// shrunken edge regions.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mask_grid: bool,
 }
 
 /// A region of `N` threads takes `fixed + ⌈N / 32⌉ · per_simdgroup` bytes of threadgroup memory,

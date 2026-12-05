@@ -6,7 +6,7 @@ namespace switch_smmu {
 constexpr uint32_t kPtbAsid = 0x1c, kPtbData = 0x20, kTlbFlush = 0x30, kPtcFlush = 0x34, kPtcFlushHi = 0x9b8;
 constexpr uint32_t kAsidEnable = 1u << 31, kTlbAsidMatch = 1u << 31, kTlbMatchSection = 2, kTlbSectionField = 0xffc00;
 constexpr uint32_t kPtcFlushAddress = 1, kPtcGroup = 32, kPtcSixteenEntries = 64;
-constexpr uint32_t kFlushCollapseLines = 128, kTlbCollapseSections = 8;
+constexpr uint32_t kFlushCollapseLines = 128, kTlbCollapseSections = 8, kPtcChunkLines = 16;
 constexpr uint64_t kTlbSection = 4ULL << 20;
 // T210 TRM 18.11.1.11: neither flush type needs to wait for the hit FIFO to go idle (bit 3 kept at reset value, 1).
 constexpr uint32_t kPtcNoWaitIdle = 1u << 3;
@@ -53,8 +53,9 @@ inline uint32_t parked(const tegra_smmu_attachment &a, uint32_t faultAsid)
 // PTEs (64 bytes). The steps are 32 bytes from the 64-byte boundary below the range, so each group is named at its
 // own aligned address under either reading. PA[33:32] goes in PTC_FLUSH_1 once: the range never crosses 4 GiB (the
 // domain's tables are below it). The read makes the flushes reach the MC before the caller lets the engine run.
-template <class Registers>
-void flushRange(Registers &io, uint32_t asid, uint64_t pa, uint64_t bytes, uint64_t iova, uint64_t iovaBytes)
+template <class Registers, class Yield>
+void flushRange(Registers &io, uint32_t asid, uint64_t pa, uint64_t bytes, uint64_t iova, uint64_t iovaBytes,
+                Yield &&yield)
 {
     const uint64_t ptcStart = pa & ~uint64_t{kPtcSixteenEntries - 1};
     const uint64_t ptcEnd = pa + bytes;
@@ -66,9 +67,20 @@ void flushRange(Registers &io, uint32_t asid, uint64_t pa, uint64_t bytes, uint6
         flush(io, asid);
         return;
     }
-    io.write(kPtcFlushHi, static_cast<uint32_t>(pa >> 32) & 3);
-    for (uint64_t at = ptcStart; at < ptcEnd; at += kPtcGroup)
+    const uint32_t ptcHi = static_cast<uint32_t>(pa >> 32) & 3;
+    io.write(kPtcFlushHi, ptcHi);
+    uint32_t inChunk = 0;
+    for (uint64_t at = ptcStart; at < ptcEnd; at += kPtcGroup) {
+        if (inChunk == kPtcChunkLines) {
+            if (yield())
+                io.write(kPtcFlushHi, ptcHi);
+            inChunk = 0;
+        }
         io.write(kPtcFlush, static_cast<uint32_t>(at) | kPtcNoWaitIdle | kPtcFlushAddress);
+        ++inChunk;
+    }
+    if (inChunk + (tlbSteps > kTlbCollapseSections ? 1u : tlbSteps) > kPtcChunkLines)
+        (void)yield();
     if (tlbSteps > kTlbCollapseSections) {
         io.write(kTlbFlush, kTlbAsidMatch | (asid << 24));
     } else {
@@ -79,10 +91,18 @@ void flushRange(Registers &io, uint32_t asid, uint64_t pa, uint64_t bytes, uint6
     (void)io.read(kPtbAsid);
 }
 
+template <class Registers>
+void flushRange(Registers &io, uint32_t asid, uint64_t pa, uint64_t bytes, uint64_t iova, uint64_t iovaBytes)
+{
+    flushRange(io, asid, pa, bytes, iova, iovaBytes, [] {
+        return false;
+    });
+}
+
 // flushRange for each table's groups (both 32-byte steps of each) and its section, then one read. Every table lies
-// below 4 GiB (TegraSMMUDomain::kLimit), so PTC_FLUSH_1 is written once.
-template <class Registers, class Table>
-void flushTables(Registers &io, uint32_t asid, const Table *tables, uint32_t count)
+// below 4 GiB (TegraSMMUDomain::kLimit), so PTC_FLUSH_1 is written once per lock hold.
+template <class Registers, class Table, class Yield>
+void flushTables(Registers &io, uint32_t asid, const Table *tables, uint32_t count, Yield &&yield)
 {
     if (!count)
         return;
@@ -93,23 +113,43 @@ void flushTables(Registers &io, uint32_t asid, const Table *tables, uint32_t cou
         flush(io, asid);
         return;
     }
-    io.write(kPtcFlushHi, static_cast<uint32_t>(tables[0].pa >> 32) & 3);
+    const uint32_t ptcHi = static_cast<uint32_t>(tables[0].pa >> 32) & 3;
+    io.write(kPtcFlushHi, ptcHi);
     const bool wholeTlb = count > kTlbCollapseSections;
+    uint32_t inChunk = 0;
     for (uint32_t i = 0; i < count; ++i) {
         for (uint64_t groups = tables[i].groups; groups; groups &= groups - 1) {
+            if (inChunk + 2u > kPtcChunkLines) {
+                if (yield())
+                    io.write(kPtcFlushHi, ptcHi);
+                inChunk = 0;
+            }
             const uint32_t at = static_cast<uint32_t>(tables[i].pa) +
                                 static_cast<uint32_t>(__builtin_ctzll(groups)) * kPtcSixteenEntries;
             io.write(kPtcFlush, at | kPtcNoWaitIdle | kPtcFlushAddress);
             io.write(kPtcFlush, (at + kPtcGroup) | kPtcNoWaitIdle | kPtcFlushAddress);
+            inChunk += 2u;
         }
-        if (!wholeTlb) {
+    }
+    if (inChunk + (wholeTlb ? 1u : count) > kPtcChunkLines)
+        (void)yield();
+    if (wholeTlb) {
+        io.write(kTlbFlush, kTlbAsidMatch | (asid << 24));
+    } else {
+        for (uint32_t i = 0; i < count; ++i) {
             io.write(kTlbFlush,
                      kTlbAsidMatch | (asid << 24) | ((tables[i].iova >> 12) & kTlbSectionField) | kTlbMatchSection);
         }
     }
-    if (wholeTlb)
-        io.write(kTlbFlush, kTlbAsidMatch | (asid << 24));
     (void)io.read(kPtbAsid);
+}
+
+template <class Registers, class Table>
+void flushTables(Registers &io, uint32_t asid, const Table *tables, uint32_t count)
+{
+    flushTables(io, asid, tables, count, [] {
+        return false;
+    });
 }
 
 enum class ProgramStatus : uint8_t {
@@ -150,7 +190,6 @@ inline int formatProgramResult(const ProgramResult &r, char *line, size_t size)
     }
     return -1;
 }
-
 template <class Registers>
 ProgramResult programRaw(Registers &io, const tegra_smmu_attachment &a,
                          const tegra_smmu_attachments *attachments = nullptr)

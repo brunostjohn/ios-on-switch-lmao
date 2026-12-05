@@ -1,42 +1,70 @@
 ---
 title: "iPadOS on the Switch OLED"
 description: "iPadOS, booting natively on a Nintendo Switch OLED."
+mode: custom
 ---
 
-{/* TODO(photo): a photo of the Switch running iOS, e.g.
-<img src="/images/switch.jpg" alt="A Switch OLED showing the iPadOS Home Screen" /> */}
+<div className="port-home">
+  <div className="port-intro">
+    <div className="port-intro-copy">
+      <h1>iPadOS on the Switch OLED.</h1>
+      <p>Apple’s operating system, running directly on the console’s Tegra hardware.</p>
+      <div className="port-actions">
+        <a className="port-cta" href="/installation">Installation <span aria-hidden="true">→</span></a>
+        <a className="port-secondary" href="/how-it-works">How it works</a>
+      </div>
+    </div>
 
-This project boots iPadOS 26 and 27 on a Nintendo Switch OLED, running directly on the console's hardware. The kernel
-is Apple's XNU, built from the source Apple publishes, with drivers written for the Switch's chips. Everything above
-the kernel is Apple's own iPadOS, which your Mac downloads from Apple while it builds the install image.
+    <div className="port-stack-card" aria-label="Native boot stack">
+      <div className="port-stack-head">
+        <span>Native boot stack</span>
+        <img src="/assets/click-in.svg" alt="" width="34" height="34" />
+      </div>
+      <div className="port-stack-layer" data-tier="userland">
+        <strong>iPadOS 26 &amp; 27</strong>
+        <span>arm64e → arm64</span>
+      </div>
+      <div className="port-stack-layer" data-tier="kernel">
+        <strong>XNU + Switch drivers</strong>
+        <span>Metal → Vulkan</span>
+      </div>
+      <div className="port-stack-layer" data-tier="hardware">
+        <strong>Switch OLED · Tegra X1+</strong>
+        <span>hekate</span>
+      </div>
+    </div>
+  </div>
 
-You start it from hekate, the way people boot Android or Linux on a Switch. It lives on its own partition of the SD
-card, and the installer leaves the rest of the card alone.
+  <div className="port-links" role="navigation" aria-label="Inside the port">
+    <a href="/what-works">
+      <strong>What works and what doesn't <span aria-hidden="true">→</span></strong>
+      <span>OLED display, touch, GPU, Wi-Fi, and current gaps.</span>
+    </a>
+    <a href="/how-it-works">
+      <strong>How it works <span aria-hidden="true">→</span></strong>
+      <span>Boot chain, arm64e translation, and Metal on Maxwell.</span>
+    </a>
+    <a href="/contributing">
+      <strong>Contributing <span aria-hidden="true">→</span></strong>
+      <span>Building from source, tests, and pull request rules.</span>
+    </a>
+  </div>
 
-<Warning>
-  **This is a hobby project with no support, and you take all the risk.**
+  <div className="port-details">
+    {/* TODO(photo): add a photo of the Switch running iPadOS. */}
+    <p>
+      The kernel is XNU, built from Apple’s published source with drivers written for the Switch. Your Mac downloads iPadOS from Apple
+      while it builds the install image. You start it from hekate, the same way you boot Android or Linux.
+      iPadOS lives on its own partition, and the installer leaves the rest of the SD card alone.
+    </p>
 
-  - There's no warranty. If you break your console, that's on you.
-  - It runs on the Switch OLED only. No other model is supported, and none is planned.
-  - Issues are disabled on GitHub. Don't message or email the author about it.
-  - Pull requests are the only thing accepted, and there's no timeline for reviewing them.
-</Warning>
+    <Warning>
+      **This is a hobby project with no support, and you take all the risk.**
 
-<div className="contents-list">
-  <a href="/installation">
-    <span>Installation</span>
-    <span>What you need, and every step from an empty partition to the Home Screen.</span>
-  </a>
-  <a href="/what-works">
-    <span>What works and what doesn't</span>
-    <span>The hardware and features that work, and the ones that don't.</span>
-  </a>
-  <a href="/how-it-works">
-    <span>How it works</span>
-    <span>How iPadOS ends up running on a console Apple never made it for.</span>
-  </a>
-  <a href="/contributing">
-    <span>Contributing</span>
-    <span>Building from source and sending a pull request.</span>
-  </a>
+      - There's no warranty. If you break your console, that's on you.
+      - It runs on the Switch OLED only. No other model is supported, and none is planned.
+      - Issues are disabled on GitHub. Don't message or email the author about it.
+      - Pull requests are the only thing accepted, and there's no timeline for reviewing them.
+    </Warning>
+  </div>
 </div>

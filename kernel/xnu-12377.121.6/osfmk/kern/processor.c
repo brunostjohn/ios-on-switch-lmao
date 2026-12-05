@@ -656,6 +656,7 @@ processor_state_update_idle(processor_t processor)
 #endif /* CONFIG_SCHED_SMT */
 	processor->current_is_bound = false;
 	processor->current_is_eagerpreempt = false;
+	processor->current_is_switch_ui = false;
 #if CONFIG_SCHED_EDGE
 	os_atomic_store(&processor->processor_set->cpu_running_buckets[processor->cpu_id], TH_BUCKET_SCHED_MAX, relaxed);
 	atomic_bit_clear(&processor->processor_set->cpu_running_foreign, processor->cpu_id, memory_order_relaxed);
@@ -687,7 +688,11 @@ processor_state_update_from_thread(processor_t processor, thread_t thread,
 #endif /* !CONFIG_SCHED_EDGE */
 
 #if CONFIG_THREAD_GROUPS
-	processor->current_thread_group = thread_group_get(thread);
+	struct thread_group *tg = thread_group_get(thread);
+	processor->current_thread_group = tg;
+	processor->current_is_switch_ui = thread_group_is_switch_ui(tg);
+#else
+	processor->current_is_switch_ui = false;
 #endif
 	processor->current_perfctl_class = thread_get_perfcontrol_class(thread);
 	processor->current_urgency = thread_get_urgency(thread, NULL, NULL);

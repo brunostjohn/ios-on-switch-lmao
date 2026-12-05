@@ -94,7 +94,8 @@ TEST_F(ClientRetirement, MultipleBindingsKeepTheirBoUntilLastRetirement)
 	auto *bo = client.add(4);
 	auto *record = new AGXDeviceUserClient::RetiredBinding{
 		nullptr, 0x20000, 4096, bo, new switch_gpu_mapping{5, 0x20000, 4096},
-		{},      0,       0,    0,  false};
+		{},      0,       0,    0,  0,
+		0,       false,   false};
 	client.binds_[client.nbinds_++] = {0x20000, 4096, bo, 0, record};
 	++bo->bindings;
 	free(4);
@@ -727,7 +728,7 @@ TEST_F(ClientRetirement, RetirementNeverWaitsForASubmitLock)
 	EXPECT_EQ(client.releases, 1u);
 }
 
-TEST_F(ClientRetirement, BoundSharedBoFreeWaitsForTheResolvedJobsDoorbell)
+TEST_F(ClientRetirement, BoundSharedBoFreeWaitsForTheResolvedJobsDoorbellWithoutGating)
 {
 	constexpr uint64_t va = 0x40000;
 	auto bytes = bytesOf(0x6d);
@@ -738,45 +739,35 @@ TEST_F(ClientRetirement, BoundSharedBoFreeWaitsForTheResolvedJobsDoorbell)
 	IOLockUnlock(client.lock_);
 	ASSERT_TRUE(client.submitGate_.enterFast());
 	IOLockLock(client.submitLocks_[0]);
-	EXPECT_NE(client.bindTable_.find(va, bytes.size()), nullptr);
-	std::mutex progressLock;
-	std::condition_variable progress;
-	bool sleeping = false, finished = false;
-	client.storage.sleeping = [&] {
-		std::lock_guard held(progressLock);
-		sleeping = true;
-		progress.notify_all();
-	};
-	auto freeing = std::async(std::launch::async, [&] {
-		IOLockLock(client.lock_);
-		const TegraGM20BAbiBoFree request{70};
-		const IOReturn result = client.boFree(&request);
-		IOLockUnlock(client.lock_);
-		std::lock_guard held(progressLock);
-		finished = true;
-		progress.notify_all();
-		return result;
-	});
-	{
-		std::unique_lock held(progressLock);
-		EXPECT_TRUE(progress.wait_for(held, 2s, [&] {
-			return sleeping || finished;
-		}));
-	}
-	client.retireBatch();
-	EXPECT_EQ(gpuRead(va), 0x6d);
+	const auto *snap = client.bindTable_.snapshot();
+	ASSERT_NE(snap, nullptr);
+	__atomic_store_n(&client.submitActive_[0], (snap->gen << 1) | 1u, __ATOMIC_RELEASE);
+	EXPECT_NE(AGXDeviceUserClient::BindingTable::findIn(snap, va, bytes.size()), nullptr);
+
 	IOLockLock(client.lock_);
-	EXPECT_EQ(client.nbinds_, 1u);
+	const TegraGM20BAbiBoFree request{70};
+	EXPECT_EQ(client.boFree(&request), kIOReturnSuccess);
+	EXPECT_EQ(client.submitGate_.mutations, 0u) << "boFree must not stall on submitGate_";
+	EXPECT_EQ(client.nbinds_, 0u);
+	EXPECT_EQ(client.submitRetireWaitMask_, 1u)
+		<< "only slot 0 has an active pre-free submitter waiting for retirement";
 	IOLockUnlock(client.lock_);
+
+	client.retireBatch();
+	EXPECT_EQ(client.submitRetireWaitMask_, 1u);
+	EXPECT_EQ(gpuRead(va), 0x6d)
+		<< "PTEs must stay mapped while the pre-free submitter is still active";
 	const uint32_t submitted = ++chan.submitted;
+	__atomic_store_n(&client.submitActive_[0], 0u, __ATOMIC_RELEASE);
 	client.submitGate_.leaveFast(client.lock_);
 	IOLockUnlock(client.submitLocks_[0]);
-	EXPECT_EQ(freeing.get(), kIOReturnSuccess);
-	client.storage.sleeping = {};
-	EXPECT_NE(client.retired_, nullptr);
-	if (client.retired_)
-		EXPECT_EQ(client.retired_->snapshots[0].value, submitted);
+
 	client.retireBatch();
+	EXPECT_EQ(client.submitRetireWaitMask_, 0u)
+		<< "wait mask clears once slot 0's fence is snapshotted, even while GPU work is "
+		   "pending";
+	ASSERT_NE(client.retired_, nullptr);
+	EXPECT_EQ(client.retired_->snapshots[0].value, submitted);
 	EXPECT_EQ(gpuRead(va), 0x6d);
 	EXPECT_EQ(client.releases, 0u);
 	chan.completed = submitted;
@@ -786,7 +777,7 @@ TEST_F(ClientRetirement, BoundSharedBoFreeWaitsForTheResolvedJobsDoorbell)
 	EXPECT_EQ(client.releases, 1u);
 }
 
-TEST_F(ClientRetirement, FreeDrainsSubmissionsForBindingsOrSetMembership)
+TEST_F(ClientRetirement, FreeNeverClosesSubmitGate)
 {
 	auto *member = reinterpret_cast<switch_gpu_backing *>(uintptr_t(0x1000));
 	auto *other = reinterpret_cast<switch_gpu_backing *>(uintptr_t(0x2000));
@@ -800,11 +791,9 @@ TEST_F(ClientRetirement, FreeDrainsSubmissionsForBindingsOrSetMembership)
 	client.retireBatch();
 	ASSERT_EQ(unbound->bindings, 0u);
 	free(2);
-	EXPECT_EQ(client.submitGate_.mutations, 0u);
 	free(3);
-	EXPECT_EQ(client.submitGate_.mutations, 1u);
 	free(1);
-	EXPECT_EQ(client.submitGate_.mutations, 2u);
+	EXPECT_EQ(client.submitGate_.mutations, 0u);
 	EXPECT_FALSE(client.submitGate_.mutating());
 	setMembers.clear();
 }

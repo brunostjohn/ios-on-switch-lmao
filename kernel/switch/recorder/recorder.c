@@ -38,17 +38,17 @@
 #if SWITCH_RECORDER
 
 /*
- * Scheduler, interrupts, Mach traps and BSD system calls, VM faults, file system reads and disk I/O (page-ins with
- * their vnodes), shared-region events, turnstiles, kperf's samples, our display and GPU tracepoints, the signpost
- * classes Apple's processes may emit, and new threads, execs and thread names (DBG_TRACE's data and strings: they name
- * the ring's threads that ended before its stackshot). Left out: Mach IPC (MACH_IPC_KMSG_INFO takes the destination
+ * Scheduler, SFI's parks and timers, interrupts, Mach traps and BSD system calls, VM faults, file system reads and disk
+ * I/O (page-ins with their vnodes), shared-region events, turnstiles, kperf's samples, our display and GPU
+ * tracepoints, the signpost classes Apple's processes may emit, and new threads, execs and thread names (DBG_TRACE's
+ * data and strings: they name the ring's threads that ended before its stackshot). Left out: Mach IPC (MACH_IPC_KMSG_INFO takes the destination
  * port's lock on every send in every process) and the Metal plugin's DBG_APPS 'S' points (they would turn into system
  * calls on its render thread); the kernel's flip and job tracepoints carry the frame instead. QuartzCore's window-server subclass (0x31ca)
  * is in: 0x31ca02c8 is its presentation latency, logged where it changes (IOMFBDisplay::can_update_, finish_update,
  * set_presentation_latency), which decides how many frame ends ahead it stamps a swap.
  */
-char switch_recorder_filter[] = "S0x0140,S0x0105,S0x010c,S0x0130,S0x01a8,S0x040c,S0x0301,S0x0302,C0x25,S0x0612,"
-                                "S0x210a,C0x2b,C0x35,S0x0700,S0x0701,S0x31ca";
+char switch_recorder_filter[] = "S0x0140,S0x0105,S0x010c,S0x0130,S0x01a2,S0x01a8,S0x040c,S0x0301,S0x0302,C0x25,"
+                                "S0x0612,S0x210a,C0x2b,C0x35,S0x0700,S0x0701,S0x31ca";
 bool switch_recorder_own_filter;
 
 extern struct kd_control kd_control_trace;
@@ -61,6 +61,7 @@ static struct {
     bool owns_ring;  /* the ring is the one kdebug_startup started for the recorder, never taken since */
     bool taken_logged;
     uint32_t triggers[SWITCH_RECORDER_REASONS], refused[SWITCH_RECORDER_REFUSALS_KINDS], taken; /* atomic */
+    uint64_t clocks[SWITCH_RECORDER_CLOCKS];                                                    /* atomic */
     uint64_t expect_tid, expect_until;
     /* Under the trigger lock. */
     struct switch_recorder_asks asks;
@@ -253,9 +254,31 @@ void switch_recorder_late_frame(uint64_t interval_us)
     (void)switch_recorder_trigger(SWITCH_RECORDER_LATE_FRAME, 0, interval_us);
 }
 
+void switch_recorder_slow_pacing(uint64_t presents_slow)
+{
+    (void)switch_recorder_trigger(SWITCH_RECORDER_SLOW_PACING, 0, presents_slow);
+}
+
 void switch_recorder_mark(void)
 {
     (void)switch_recorder_trigger(SWITCH_RECORDER_MARK, 0, 0);
+}
+
+/* Any context, the drivers' clock changes: one exchange, and a tracepoint when the value moved. */
+void switch_recorder_clock(unsigned int clock, uint64_t value)
+{
+    if (clock >= SWITCH_RECORDER_CLOCKS) {
+        return;
+    }
+    const uint64_t before = os_atomic_xchg(&switch_recorder.clocks[clock], value, relaxed);
+    if (before != value) {
+        KDBG(SWITCH_RECORDER_KDBG(SWITCH_RECORDER_KDBG_CLOCK), clock, value, before);
+    }
+}
+
+uint64_t switch_recorder_clock_now(unsigned int clock)
+{
+    return clock < SWITCH_RECORDER_CLOCKS ? os_atomic_load(&switch_recorder.clocks[clock], relaxed) : 0;
 }
 
 uint64_t switch_recorder_expected(void)

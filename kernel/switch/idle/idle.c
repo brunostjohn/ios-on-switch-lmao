@@ -23,6 +23,11 @@
 #include <machine/machine_cpc.h>
 #endif
 
+#if SWITCH_RECORDER
+#include <switch/recorder.h>
+#include <sys/kdebug.h>
+#endif
+
 #include "../../../kits/SwitchIdle/switch_idle_governor.h"
 
 struct idle_core {
@@ -54,6 +59,7 @@ static struct idle_gpu_state idle_gpu;
 static const struct switch_idle_platform *idle_platform;
 static bool idle_c7;
 static bool idle_c7_paused;
+static bool idle_interactive;
 static uint64_t idle_frame_at;
 static uint32_t idle_frame_cpu = SWITCH_SMP_CORE_COUNT - 1u;
 static void (*idle_frames_started)(void);
@@ -105,6 +111,20 @@ static void idle_pmu_returned(struct cpu_data *cdp)
 #endif
 }
 
+enum idle_c7_end { IDLE_C7_INTERRUPT, IDLE_C7_TIMER, IDLE_C7_RETURNED };
+
+static inline void idle_trace_c7(const struct idle_core *core, uint64_t now, enum idle_c7_end how, uint64_t cost)
+{
+#if SWITCH_RECORDER
+    KDBG(SWITCH_RECORDER_KDBG(SWITCH_RECORDER_KDBG_IDLE), how, now - core->entered, core->lead, cost);
+#else
+    (void)core;
+    (void)now;
+    (void)how;
+    (void)cost;
+#endif
+}
+
 static void idle_exit(struct idle_core *core, uint64_t now)
 {
     const uint64_t idle = now - core->entered;
@@ -143,7 +163,8 @@ void switch_idle_wfi(struct cpu_data *cdp)
         c7 = os_atomic_load(&idle_c7, acquire);
         core->c7_seen = c7;
     }
-    const bool c7_allowed = c7 && !os_atomic_load(&idle_c7_paused, acquire);
+    const bool c7_allowed =
+        c7 && !os_atomic_load(&idle_c7_paused, acquire) && !os_atomic_load(&idle_interactive, relaxed);
     const bool is_frame_core = cpu == os_atomic_load(&idle_frame_cpu, relaxed);
     core->state = c7_allowed
                       ? switch_idle_choose_core(core->predicted, now, deadline, os_atomic_load(&idle_frame_at, relaxed),
@@ -188,7 +209,11 @@ void switch_idle_wfi(struct cpu_data *cdp)
         core->wake_at = deadline;
         __builtin_arm_wfi();
     }
-    idle_exit(core, mach_absolute_time());
+    const uint64_t back = mach_absolute_time();
+    if (core->state == SWITCH_IDLE_C7) {
+        idle_trace_c7(core, back, IDLE_C7_RETURNED, back - core->entered);
+    }
+    idle_exit(core, back);
 }
 
 void switch_idle_resumed(struct cpu_data *cdp)
@@ -201,6 +226,7 @@ void switch_idle_resumed(struct cpu_data *cdp)
     __atomic_store_n(&core->in_c7, false, __ATOMIC_RELEASE);
     const uint64_t now = mach_absolute_time();
     const uint64_t exit_latency = switch_idle_c7_exit(now, core->wake_at);
+    idle_trace_c7(core, now, exit_latency != 0 ? IDLE_C7_TIMER : IDLE_C7_INTERRUPT, exit_latency);
 #if DEVELOPMENT || DEBUG
     if (exit_latency != 0) {
         core->counts.timer_exits++;
@@ -232,6 +258,11 @@ void switch_idle_start(const struct switch_idle_platform *platform)
 void switch_idle_set_c7_paused(bool paused)
 {
     os_atomic_store(&idle_c7_paused, paused, release);
+}
+
+void switch_idle_set_interactive(bool active)
+{
+    os_atomic_store(&idle_interactive, active, relaxed);
 }
 
 static void idle_wake_frame_core(void)

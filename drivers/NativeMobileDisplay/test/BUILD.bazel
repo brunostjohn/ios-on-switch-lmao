@@ -109,6 +109,38 @@ host_test(
 )
 
 host_test(
+    name = "switch_frame_miss_test",
+    srcs = [
+        "switch_frame_miss_test.cpp",
+        "//drivers/NativeMobileDisplay:SwitchFrameMiss.h",
+    ],
+)
+
+host_test(
+    name = "switch_frame_timeline_recorder_test",
+    srcs = [
+        "switch_frame_timeline_recorder_test.cpp",
+        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
+    ],
+    data = [
+        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
+        "//drivers/SwitchTouch:SwitchTouch.cpp",
+    ],
+    defines = [
+        "DEVELOPMENT=1",
+        "SWITCH_RECORDER=1",
+    ],
+)
+
+host_test(
+    name = "switch_recorder_pacing_test",
+    srcs = [
+        "switch_recorder_pacing_test.cpp",
+        "//drivers/NativeMobileDisplay:SwitchRecorderPacing.h",
+    ],
+)
+
+host_test(
     name = "switch_slow_present_test",
     srcs = [
         "switch_slow_present_test.cpp",
@@ -142,12 +174,53 @@ host_test(
 )
 
 host_test(
+    name = "switch_kind_check_test",
+    srcs = ["switch_kind_check_test.cpp"],
+    data = ["//drivers/NativeMobileDisplay:all_files"],
+)
+
+host_test(
     name = "switch_relbuf_info_test",
     srcs = [
         "switch_relbuf_info_test.cpp",
         "//drivers/NativeMobileDisplay:SwitchRelbufInfo.h",
     ],
-    data = ["//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp"],
+    data = [
+        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
+        "//drivers/NativeMobileDisplay:SwitchCompletionFlipDisplay.h",
+        "//drivers/NativeMobileDisplay:SwitchRetireDisplay.h",
+    ],
+)
+
+host_test(
+    name = "switch_async_present_test",
+    srcs = [
+        "switch_async_present_test.cpp",
+        "//drivers/NativeMobileDisplay:SwitchAsyncPresent.h",
+        "//drivers/NativeMobileDisplay:SwitchDirectSlotOwner.h",
+    ],
+    data = [
+        "//drivers/NativeMobileDisplay:SwitchAsyncPresentDisplay.h",
+        "//drivers/NativeMobileDisplay:SwitchLandscapeRunDisplay.h",
+        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
+    ],
+)
+
+host_test(
+    name = "switch_async_present_tsan_test",
+    srcs = [
+        "switch_async_present_test.cpp",
+        "//drivers/NativeMobileDisplay:SwitchAsyncPresent.h",
+        "//drivers/NativeMobileDisplay:SwitchDirectSlotOwner.h",
+    ],
+    copts = ["-fsanitize=thread"],
+    data = [
+        "//drivers/NativeMobileDisplay:SwitchAsyncPresentDisplay.h",
+        "//drivers/NativeMobileDisplay:SwitchLandscapeRunDisplay.h",
+        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
+    ],
+    linkopts = ["-fsanitize=thread"],
+    sanitize = False,
 )
 
 host_test(
@@ -321,12 +394,14 @@ host_test(
         "//drivers/NativeMobileDisplay:SwitchDcHost1xClassProbe.h",
         "//drivers/NativeMobileDisplay:SwitchHeldHeadDisplay.h",
         "//drivers/NativeMobileDisplay:SwitchPlaneSlots.h",
+        "//drivers/NativeMobileDisplay:SwitchAsyncPresentDisplay.h",
         "//drivers/NativeMobileDisplay:SwitchScanoutStart.h",
         "//drivers/NativeMobileDisplay:SwitchDisplayResume.h",
         "//drivers/NativeMobileDisplay:SwitchDirectSlots.h",
         "//drivers/NativeMobileDisplay:SwitchRetireDisplay.h",
         "//drivers/NativeMobileDisplay:SwitchScanoutSetup.h",
         "//drivers/NativeMobileDisplay:SwitchLandscapeSelection.h",
+        "//drivers/TegraGM20B:TegraGM20BUserClientPresent.cpp",
         "//kits/SwitchABI:kinds/21H461/IOMobileFramebufferLegacy.json",
         "//kits/SwitchABI:kinds/24B119/IOMobileFramebufferLegacy.json",
     ],
@@ -566,6 +641,8 @@ host_test(
 host_test(
     name = "switch_completion_flip_test",
     srcs = [
+        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
+        "//drivers/NativeMobileDisplay:SwitchSwapStage.h",
         "switch_completion_flip_harness.h",
         "switch_completion_flip_test.cpp",
         "switch_completion_flip_walk.h",
@@ -602,6 +679,8 @@ host_test(
 host_test(
     name = "switch_page_return_test",
     srcs = [
+        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
+        "//drivers/NativeMobileDisplay:SwitchSwapStage.h",
         "switch_completion_flip_harness.h",
         "switch_completion_flip_walk.h",
         "switch_page_return_test.cpp",
@@ -644,6 +723,8 @@ host_test(
 host_test(
     name = "switch_completion_flip_filter_test",
     srcs = [
+        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
+        "//drivers/NativeMobileDisplay:SwitchSwapStage.h",
         "switch_completion_flip_filter_test.cpp",
         "switch_completion_flip_harness.h",
         "//drivers/NativeMobileDisplay:SwitchCompletionFlip.h",
@@ -699,6 +780,8 @@ host_test(
 host_test(
     name = "switch_completion_flip_proof_test",
     srcs = [
+        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
+        "//drivers/NativeMobileDisplay:SwitchSwapStage.h",
         "switch_completion_flip_harness.h",
         "switch_completion_flip_proof_test.cpp",
         "switch_completion_flip_walk.h",
@@ -855,6 +938,8 @@ host_test(
     srcs = [
         "switch_direct_slots_test.cpp",
         "//drivers/NativeMobileDisplay:SwitchDirectSlots.h",
+        "//drivers/NativeMobileDisplay:SwitchAsyncPresent.h",
+        "//drivers/NativeMobileDisplay:SwitchDirectSlotOwner.h",
         "//drivers/TegraVIC:SwitchNativeScanout.h",
         "//drivers/TegraVIC:SwitchNativeSurface.h",
         "//drivers/TegraVIC:TegraVICColor.h",
@@ -1578,6 +1663,8 @@ host_library(
 host_test(
     name = "switch_display_period_test",
     srcs = [
+        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
+        "//drivers/NativeMobileDisplay:SwitchSwapStage.h",
         "display_filter_context.h",
         "switch_completion_flip_harness.h",
         "switch_display_period_test.cpp",
@@ -1625,6 +1712,8 @@ host_test(
 host_test(
     name = "switch_display_promise_test",
     srcs = [
+        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
+        "//drivers/NativeMobileDisplay:SwitchSwapStage.h",
         "switch_display_promise_harness.h",
         "switch_display_promise_kernel.h",
         "switch_display_promise_test.cpp",

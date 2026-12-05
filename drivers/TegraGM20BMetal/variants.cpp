@@ -88,19 +88,16 @@ void publishVariants(Pipeline &pl, std::unique_ptr<VariantTable> t)
 {
     if (pl.ownedVariantTable)
         return;
+    for (const auto &vp : t->pipelines)
+        if (vp && (vp->splitSource || (vp->variantTable && vp->variantTable->hasSplit))) {
+            t->hasSplit = true;
+            break;
+        }
     pl.ownedVariantTable = std::move(t);
     __atomic_store_n(&pl.variantTable, pl.ownedVariantTable.get(), __ATOMIC_RELEASE);
 }
 
 }  // namespace
-
-void RenderEncoder::setPipeline(Pipeline *p)
-{
-    alphaWanted_ = 0;
-    if (pipeline_ == p)
-        return;
-    pipeline_ = p;
-}
 
 bool Device::placeRequiredVariants(const PackPipeline &pp, uint64_t &slm)
 {
@@ -309,6 +306,67 @@ bool Device::placePackWindowProgram(uint32_t index, PlacedProgram &out)
     out.farUbos = pack_.farUbos(programs[index]);
     SWITCH_METAL_DIAGNOSTIC(stats.packSlotsInBoundGrains.fetch_add(1, std::memory_order_relaxed));
     return true;
+}
+
+// A tier-0 record in its slot with no lock taken, its stride twin first; nullptr: it takes the device lock to place
+Pipeline *Device::placeTier0LockFree(uint32_t recIndex, bool caTransform)
+{
+    if (Pipeline *placed = tier0Pipelines_.slots[recIndex].load(std::memory_order_acquire))
+        return placed;
+    const PackPipeline &pp = pack_.section<PackPipeline>(PackPipelines)[recIndex];
+    if (pp.strideTwin &&
+        (pp.strideTwin - 1 >= tier0Pipelines_.count || !placeTier0LockFree(pp.strideTwin - 1, caTransform)))
+        return nullptr;
+    std::unique_ptr<Pipeline> built = tryBuildTier0LockFree(pp, recIndex, caTransform);
+    return built ? publishTier0(recIndex, std::move(built)) : nullptr;
+}
+
+uint32_t Device::placeServerStates(const std::atomic<bool> &stop)
+{
+    ensurePackWindow();
+    // without the window a placement imports its programs' pages, which only a state that is drawn should pay
+    if (!packWindowBytes_)
+        return 0;
+    const PackPipeline *records = pack_.section<PackPipeline>(PackPipelines);
+    uint32_t placed = 0;
+    for (uint32_t i = 0; i < tier0Pipelines_.count && !stop.load(std::memory_order_relaxed); i++)
+        if ((records[i].flags & PipelineQuartzCore) && !tier0Pipelines_.slots[i].load(std::memory_order_acquire) &&
+            placeTier0LockFree(i, (records[i].flags & PipelineCaTransform) != 0))
+            placed++;
+    return placed;
+}
+
+// nullptr: the record takes the device lock to place, and stays as it was
+Pipeline *Device::placeTier0Again(uint32_t recIndex, bool caTransform)
+{
+    std::atomic<Pipeline *> &slot = tier0Pipelines_.slots[recIndex];
+    Pipeline *placed = slot.load(std::memory_order_acquire);
+    if (!placed || placed->caTransform == caTransform)
+        return placed;
+    const PackPipeline &pp = pack_.section<PackPipeline>(PackPipelines)[recIndex];
+    if (pp.strideTwin && pp.strideTwin - 1 < tier0Pipelines_.count)
+        placeTier0Again(pp.strideTwin - 1, caTransform);
+    std::unique_ptr<Pipeline> built = tryBuildTier0LockFree(pp, recIndex, caTransform);
+    if (!built)
+        return nullptr;
+    Pipeline *again = built.get();
+    if (!slot.compare_exchange_strong(placed, again, std::memory_order_acq_rel, std::memory_order_acquire))
+        return placed;
+    built.release();
+    std::lock_guard<gm20b::UnfairMutex> l(pipelineLock_);
+    replacedTier0_.emplace_back(placed);
+    return again;
+}
+
+Pipeline *Device::pipelineOfTransform(const PackRun &run, uint64_t keyHash, bool caTransform)
+{
+    ensurePackWindow();
+    transformMismatches.fetch_add(1, std::memory_order_relaxed);
+    const PackPipeline *records = pack_.section<PackPipeline>(PackPipelines);
+    for (uint32_t i = 0; i < run.records; i++)
+        if (const uint32_t index = uint32_t(run.first + i - records); index < tier0Pipelines_.count)
+            placeTier0Again(index, caTransform);
+    return pipeline(run, keyHash, PackForm::Default, caTransform);
 }
 
 // lock_ held: pack program `index` placed in the heap; false: the heap is full

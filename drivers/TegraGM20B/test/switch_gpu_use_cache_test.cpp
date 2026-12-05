@@ -274,8 +274,8 @@ TEST(SwitchGpuUseCacheSource, SubmitJobChecksGenerationsAndRecomputesScanoutWrit
 {
 	const CodeText job = Block(SourceText("../TegraGM20BUserClientJobSubmit.cpp"),
 				   "IOReturn AGXDeviceUserClient::runJobUses(");
-	EXPECT_TRUE(job.before("snapBindGen = __atomic_load_n(&bindGen_, __ATOMIC_ACQUIRE);",
-			       "bindTable_.find(use.handle, bytes ? bytes : 1)"));
+	EXPECT_TRUE(job.before("snapBindGen = bindSnap ? bindSnap->gen : 1u;",
+			       "BindingTable::findIn(bindSnap, use.handle, bytes ? bytes : 1)"));
 	EXPECT_TRUE(job.before("snapBoGen = __atomic_load_n(&boGen_, __ATOMIC_ACQUIRE);",
 			       "findBo(use.handle)"));
 	EXPECT_TRUE(job.has("SwitchGpuRefusal::StaleUses, kIOReturnNotReady"));
@@ -287,10 +287,11 @@ TEST(SwitchGpuUseCacheSource, SubmitJobChecksGenerationsAndRecomputesScanoutWrit
 	EXPECT_TRUE(job.has("if (!sameUses && !nativeReads) { job.useCache.save("));
 	EXPECT_TRUE(job.has("unlockedWrites, usesHostWritten);"));
 
-	EXPECT_TRUE(
-		Block(SourceText("../SwitchGpuClientRetirement.h"),
-		      "void AGXDeviceUserClient::publishBindings(")
-			.before("bindTable_.publish(made, binds_, nbinds_);", "bumpBindGen();"));
+	EXPECT_TRUE(Block(SourceText("../SwitchGpuClientRetirement.h"),
+			  "void AGXDeviceUserClient::publishBindings(")
+			    .before("bindTable_.publish(made, binds_, nbinds_, nextGen, "
+				    "bindIssued_);",
+				    "bumpBindGen();"));
 	EXPECT_TRUE(Block(SourceText("../SwitchGpuClientRetirement.h"),
 			  "IOReturn AGXDeviceUserClient::freeBo(Bo **p)")
 			    .before("boIndex_.erase(bo->handle);", "bumpBoGen();"));
@@ -298,7 +299,7 @@ TEST(SwitchGpuUseCacheSource, SubmitJobChecksGenerationsAndRecomputesScanoutWrit
 			  "IOReturn AGXDeviceUserClient::publishBo(")
 			    .before("boIndex_.insert(bo->handle, bo);", "bumpBoGen();"));
 	EXPECT_TRUE(Block(SourceText("../TegraGM20BUserClientJob.cpp"),
-			  "IOReturn AGXDeviceUserClient::attachSet(")
+			  "IOReturn AGXDeviceUserClient::resourceSetCreate(")
 			    .has("bumpBoGen();"));
 	EXPECT_TRUE(Block(SourceText("../TegraGM20BUserClientPark.cpp"),
 			  "IOReturn AGXDeviceUserClient::boPark(")

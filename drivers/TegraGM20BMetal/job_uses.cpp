@@ -30,7 +30,11 @@ bool CommandBuffer::useMember(uint64_t va, uint64_t bytes, bool write, bool host
         return false;
     if (write && !(m->access & TegraGM20BSurfaceWrite))
         dev_->set_.promote(dev_->k_, m->handle);
-    memberUses_.push_back({m->handle, write ? uint32_t(TegraGM20BSurfaceWrite) : uint32_t(TegraGM20BSurfaceRead)});
+    const uint32_t access = write ? uint32_t(TegraGM20BSurfaceWrite) : uint32_t(TegraGM20BSurfaceRead);
+    if (!memberUses_.empty() && memberUses_.back().handle == m->handle)
+        memberUses_.back().access |= access;
+    else
+        memberUses_.push_back({m->handle, access});
     memberHostWritten_ |= hostWritten;
     return true;
 }
@@ -178,13 +182,13 @@ void CommandBuffer::noteArenaKindSlow(const ArenaStorage *arena)
     cbRanges.record(arena->offset, bytes, arena->kind, kindSwitchGen_);
 }
 
-void CommandBuffer::use(const Buffer &buffer, bool write, bool noted)
+void CommandBuffer::useBufferSlow(const Buffer &buffer, bool write, bool noted)
 {
     SWITCH_METAL_ENCODE_COUNT(Uses);
     // Ahead of the memo: a buffer named once is written again after a release, which then has host-visible data to flush
     publication_.wrote(write && buffer.hostVisible);
     // ahead of the memo too: a buffer named written by a draw that writes nothing is written by a later one
-    if (write && noted) {
+    if (write && noted && !namingResources_) {
         scratch_->bufferWrites.note(buffer.va, buffer.length);
         if (inRender_)
             passBufferWrites_ = true;
@@ -232,16 +236,17 @@ void CommandBuffer::use(const Buffer &buffer, bool write, bool noted)
     useStorage(buffer.va, buffer.length, write, hostWritten, buffer.span.storage);
 }
 
-void CommandBuffer::use(const Texture &texture, bool write)
+void CommandBuffer::useTextureSlow(const Texture &texture, bool write)
 {
     SWITCH_METAL_ENCODE_COUNT(Uses);
     const auto range = texture.storageRange();
     if (write) {
         publication_.wrote(range.hostVisible || (texture.import && !texture.import->id) || texture.callerPages);
-        if (!namingResources_)
+        if (!namingResources_) {
             scratch_->zcullPlanes.wrote(range.va ? range.va : texture.va, range.bytes ? range.bytes : 1);
-        if (range.va || texture.va)
-            scratch_->textureWrites.note(range.va ? range.va : texture.va, range.bytes ? range.bytes : 1);
+            if (range.va || texture.va)
+                scratch_->textureWrites.note(range.va ? range.va : texture.va, range.bytes ? range.bytes : 1);
+        }
     }
     if (named_.named(&texture, texture.va, range.bytes, texture.import, write)) {
         noteArenaKind(range.arena);
@@ -250,7 +255,7 @@ void CommandBuffer::use(const Texture &texture, bool write)
     noteArenaKind(range.arena);
     SWITCH_METAL_ENCODE_SPAN(Use);
     const Texture *view = write ? writeTexture(&texture) : readTexture(&texture);
-    const auto storage = view->storageRange();
+    const auto storage = view == &texture ? range : view->storageRange();
     const bool hostVisible = storage.hostVisible || (view->import && !view->import->id);
     const bool gpuVolatile = storage.gpuVolatile && !(view->import && !view->import->id);
     const bool cachedHost = hostVisible && !gpuVolatile;
@@ -263,11 +268,15 @@ void CommandBuffer::use(const Texture &texture, bool write)
             return;
         }
         const uint64_t dirty = __atomic_load_n(&t->cpuDirtyGen, __ATOMIC_ACQUIRE);
+        if (dirty == t->cpuSeenGen.gen)
+            return;
         const auto it = dev_->textureCpuSeen_.find(t->dirtyId);
         const uint64_t seen = it == dev_->textureCpuSeen_.end() ? 0 : it->second;
         if (dirty != seen) {
             dirtyTextures_.push_back({t->dirtyId, dirty});
             hostWritten = true;
+        } else {
+            t->cpuSeenGen.gen = seen;
         }
     };
     if (cachedHost) {

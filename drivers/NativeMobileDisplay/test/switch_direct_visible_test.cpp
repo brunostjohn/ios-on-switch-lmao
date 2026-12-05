@@ -172,7 +172,7 @@ protected:
     {
         visible = 1;
         promiseVisible = 1;
-        display.reads[1].lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
+        display.reads[1].lease.lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
         display.reads[1].view.native = &backing;
         display.reads[1].view.producer = {7, 1, SWITCH_GPU_ENGINE_GM20B, 3};
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
@@ -238,7 +238,7 @@ TEST_F(DirectVisible, NoEngineWriterFlipsAndNoLeaseDoesNot)
     display.reads[1].view.producer = {};
     visible = 0;
     EXPECT_TRUE(display.presentDirectVisible(&request, NativeLegacyDisplay::kSlot0 + 1, 1280, 720, 5));
-    display.reads[1].lease = nullptr;
+    display.reads[1].lease = {};
     EXPECT_FALSE(display.presentDirectVisible(&request, NativeLegacyDisplay::kSlot0 + 1, 1280, 720, 5));
 }
 

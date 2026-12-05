@@ -30,33 +30,36 @@ SparePool *gSpares;
 extern "C" int memorystatus_vm_pressure_level;
 #if XNU_12377_121_6
 extern "C" uint32_t memorystatus_available_pages;
-extern "C" uint32_t memstat_reaper_threshold;
+extern "C" uint32_t memstat_idle_threshold;
 #endif
 
-// Within `capPages` of the reaper's threshold (xnu-12377), or at a raised pressure level
-bool belowReaperBy(uint64_t capPages)
+// Below `memstat_idle_threshold + marginPages` (xnu-12377), or at a raised VM pressure level.
+// `memstat_reaper_threshold` sits around 750 MiB on a 3.7 GiB Switch where `memorystatus_available_pages`
+// (excluding internal/anonymous pages) routinely rests at kVMPressureNormal, so keying off the idle-exit
+// threshold keeps spares and parked BOs warm under normal operation while still draining ahead of jetsam.
+bool belowIdleBy(uint64_t marginPages)
 {
 	const int level = __atomic_load_n(&memorystatus_vm_pressure_level, __ATOMIC_RELAXED);
 #if XNU_12377_121_6
 	return switch_gpu_spares_give_back(
 		level, __atomic_load_n(&memorystatus_available_pages, __ATOMIC_RELAXED),
-		__atomic_load_n(&memstat_reaper_threshold, __ATOMIC_RELAXED), capPages);
+		__atomic_load_n(&memstat_idle_threshold, __ATOMIC_RELAXED), marginPages);
 #else
-	(void)capPages;
+	(void)marginPages;
 	return switch_gpu_spares_give_back(level, 0, 0, 0);
 #endif
 }
 
-// Spares go back within one cap of the reaper's threshold, and none is kept or made again until available pages are two
-// caps above it: what a give-back frees cannot by itself bring the refill back
+// Spares go back below the idle-exit threshold (or on raised VM pressure), and refill/keeping resumes
+// only one spare-cap above it so a give-back cannot by itself restart the refill.
 bool memoryPressure()
 {
-	return belowReaperBy(kSpareCapBytes / PAGE_SIZE);
+	return belowIdleBy(0);
 }
 
 bool spareRoom()
 {
-	return !belowReaperBy(2 * (kSpareCapBytes / PAGE_SIZE));
+	return !belowIdleBy(kSpareCapBytes / PAGE_SIZE);
 }
 
 uint32_t spareSlot(const Spare *s)
@@ -433,13 +436,7 @@ Spare *spareTake(uint64_t bytes, switch_gpu_spare_kind kind, bool critical)
 	if (kickFill || kickRecycle)
 		p->fillFailed = false;
 	IOLockUnlock(p->lock);
-	bool kickReclaim = false;
-	// the parked BOs a demand reclaims are cached ones
-	if (!s && kind == SWITCH_GPU_SPARE_CACHED && !pressure && room &&
-	    parkedNotifyDemand(classBytes(c)))
-		kickReclaim = true;
-	else if (pressure && parkedHasAny())
-		kickReclaim = true;
+	const bool kickReclaim = pressure && parkedHasAny();
 	if (kickRecycle || kickFill || kickReclaim)
 		thread_call_enter(p->call);
 	return s;

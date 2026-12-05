@@ -430,6 +430,43 @@ TEST_F(DeviceSparseWindow, RowsPastTheLastPageAreReadThroughAWindowWhoseTailIsSp
     free(base);
 }
 
+TEST_F(DeviceSparseWindow, RowStraddlingSparseBoundaryPoolsPlaneThroughCopyEngine)
+{
+    addOwnState("raw.ycbcr.ycbcr_packed_plane_frag", 90);
+    const size_t page = size_t(getpagesize());
+    const uint64_t offset = page - 480;
+    void *base = aligned_alloc(page, page);
+    gm20b::YcbcrFacts f;
+    f.pixelFormat = 589;
+    f.fourcc = 'p420';
+    f.planes = 2;
+    f.plane = 1;
+    f.width = 16;
+    f.height = 8;
+    f.surfaceWidth = 32;
+    f.surfaceHeight = 16;
+    f.pitch[0] = f.pitch[1] = 64;
+    f.offset[0] = 0;
+    f.offset[1] = offset;
+    f.allocBytes = page;
+    f.mappedBytes = page;
+    f.simple = true;
+    f.sparseTail = true;
+    gm20b::YcbcrPlan plan;
+    ASSERT_EQ(gm20b::planYcbcr(f, plan), nullptr);
+    ASSERT_TRUE(plan.window);
+    gm20b::Texture t;
+    ASSERT_TRUE(dev.createYcbcrTexture(0, base, page, nullptr, plan, 16, 8, t));
+    ASSERT_TRUE(t.luma && t.luma->sampled);
+    EXPECT_EQ(t.luma->tic, t.luma->sampled->tic);
+    EXPECT_EQ(t.luma->va, t.window.va + offset);
+    EXPECT_EQ(t.luma->storage.va, t.luma->va);
+    EXPECT_EQ(t.luma->storage.bytes, 480u);
+    EXPECT_GT(t.window.bytes, t.window.pages);
+    dev.destroyTexture(t);
+    free(base);
+}
+
 // Where it does not, a plan of such rows makes no texture and asks no sparse map
 TEST_F(DeviceViews, RowsPastTheLastPageMakeNoTextureWithoutSparseMaps)
 {

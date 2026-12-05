@@ -40,6 +40,11 @@ int switch_gpu_set_create(volatile uint32_t *mirror, struct switch_gpu_resource_
 int switch_gpu_set_attach(struct switch_gpu_resource_set *set,
 			  const struct switch_gpu_set_member *members, uint32_t count,
 			  uint32_t *generation, struct switch_gpu_backing **refused);
+void switch_gpu_set_retain(struct switch_gpu_resource_set *set);
+void switch_gpu_set_put(struct switch_gpu_resource_set *set);
+void switch_gpu_set_detach_mirror(struct switch_gpu_resource_set *set);
+void switch_gpu_set_retire(struct switch_gpu_resource_set *set);
+struct switch_gpu_resource_set **switch_gpu_set_retired_link(struct switch_gpu_resource_set *set);
 void switch_gpu_set_destroy(struct switch_gpu_resource_set *set);
 
 uint32_t switch_gpu_set_generation(const struct switch_gpu_resource_set *set);

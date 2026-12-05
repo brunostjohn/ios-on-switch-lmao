@@ -93,7 +93,11 @@ fn settle(
         Some(artifact) => artifact.pipeline(key, budget).map(|p| (*p).clone()),
         None => compiled(compile, descriptor, key, budget),
     };
-    let base = pipeline(&VariantKey::new())?;
+    let mut base_key = VariantKey::new();
+    if ask.region_mode == 2 {
+        base_key.mask_grid = true;
+    }
+    let base = pipeline(&base_key)?;
     let access = |slot: u32| match base
         .interface
         .slots
@@ -107,7 +111,7 @@ fn settle(
     let shape = state.shape();
     let plan = base.plan(compile, &shape).map_err(e("plan"))?;
     let wanted = plan.dispatch_variant(dispatch).map_err(e("dispatch variant"))?;
-    let (pipeline, plan) = if wanted == VariantKey::new() {
+    let (pipeline, plan) = if wanted == base_key {
         (base, plan)
     } else {
         let pipeline = pipeline(&wanted)?;
@@ -160,10 +164,10 @@ pub fn compute_offline<F: DescriptorFunction>(
 
 /// The answers the runtime's compute prepare gives a state of offline functions (nmb_compute_artifact_new's metal_info,
 /// on the compile profile's native device), into `facts`: maxTotalThreadsPerThreadgroup, threadExecutionWidth,
-/// staticThreadgroupMemoryLength
+/// staticThreadgroupMemoryLength, flags (bit 0: edge_maskable)
 ///
 /// # Safety
-/// The descriptor and its function handles are live for this call; `facts` holds three words.
+/// The descriptor and its function handles are live for this call; `facts` holds four words.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nmb_offline_compute_pipeline_facts(
     descriptor: *const NmbOfflineComputePipelineDescriptor,
@@ -181,11 +185,13 @@ pub unsafe extern "C" fn nmb_offline_compute_pipeline_facts(
             &crate::compile_budget(),
         )?;
         let info = &made.metal_info;
-        // SAFETY: the caller's three words.
-        unsafe { std::slice::from_raw_parts_mut(facts, 3) }.copy_from_slice(&[
+        let flags = u32::from(info.edge_maskable && descriptor.stage_input.is_none());
+        // SAFETY: the caller's four words.
+        unsafe { std::slice::from_raw_parts_mut(facts, 4) }.copy_from_slice(&[
             info.max_total_threads_per_threadgroup,
             info.thread_execution_width,
             info.static_threadgroup_memory_length,
+            flags,
         ]);
         Ok(true)
     })
@@ -201,7 +207,16 @@ pub fn direct(
     ctx: *mut c_void,
 ) -> Result<bool, String> {
     let budget = crate::compile_budget();
-    let call = if ask.region_mode != 0 {
+    let call = if ask.region_mode == 2 {
+        Dispatch::Threads {
+            threads: [
+                ask.threads[0].saturating_mul(GRID[0]).saturating_add(1),
+                ask.threads[1].saturating_mul(GRID[1]).saturating_add(1),
+                ask.threads[2].saturating_mul(GRID[2]),
+            ],
+            threads_per_group: ask.threads,
+        }
+    } else if ask.region_mode != 0 {
         Dispatch::ThreadgroupRange {
             groups: GRID,
             first: [0; 3],

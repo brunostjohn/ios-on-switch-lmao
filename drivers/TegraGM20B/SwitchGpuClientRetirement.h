@@ -111,8 +111,90 @@ void AGXDeviceUserClient::retireChannels()
 	}
 }
 
-bool AGXDeviceUserClient::bindingIdle(const RetiredBinding *binding) const
+void AGXDeviceUserClient::snapshotBindingSlotLocked(RetiredBinding *record, uint32_t slot) const
 {
+	record->snapshots[slot] = {};
+	if (chans_[slot]) {
+		switch_gpu_chan_next_token(chans_[slot], &record->snapshots[slot]);
+		record->snapshots[slot].value = uint32_t(record->snapshots[slot].value - 1);
+		// its retirement (and the bind epoch behind it) waits for that seqno's interrupt
+		tgm_chan_need(chans_[slot], uint32_t(record->snapshots[slot].value));
+	} else if (retiringChans_[slot].active) {
+		record->snapshots[slot] = {0, retiringChans_[slot].resetGeneration,
+					   SWITCH_GPU_ENGINE_GM20B, retiringChans_[slot].queue};
+	}
+}
+
+void AGXDeviceUserClient::sealRetiredLocked(uint64_t publishedGen)
+{
+	uint32_t newlyWaiting = 0;
+	for (auto *record = retired_; record; record = record->next) {
+		if (!record->unsealed)
+			continue;
+		record->unsealed = false;
+		record->submitWaitGen = publishedGen;
+		record->submitWaitMask = 0;
+		for (uint32_t slot = 0; slot < kMaxChannels; ++slot) {
+			const uint64_t active =
+				__atomic_load_n(&submitActive_[slot], __ATOMIC_ACQUIRE);
+			if ((active & 1u) && (active >> 1) < publishedGen) {
+				record->submitWaitMask |= (1u << slot);
+				newlyWaiting |= (1u << slot);
+				continue;
+			}
+			if (chans_[slot]) {
+				switch_gpu_backing_token current = {};
+				switch_gpu_chan_next_token(chans_[slot], &current);
+				const uint32_t last = uint32_t(current.value - 1);
+				if (record->snapshots[slot].engine != SWITCH_GPU_ENGINE_GM20B ||
+				    record->snapshots[slot].queue != current.queue ||
+				    record->snapshots[slot].reset_generation !=
+					    current.reset_generation ||
+				    uint32_t(record->snapshots[slot].value) != last)
+					snapshotBindingSlotLocked(record, slot);
+			} else if (retiringChans_[slot].active) {
+				snapshotBindingSlotLocked(record, slot);
+			}
+		}
+	}
+	if (newlyWaiting) {
+		// Dekker pair with SubmitJob exit: publish wait bits before re-checking submitActive_.
+		__atomic_fetch_or(&submitRetireWaitMask_, newlyWaiting, __ATOMIC_RELEASE);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		uint32_t waitMask = 0;
+		for (auto *record = retired_; record; record = record->next) {
+			uint32_t pending = record->submitWaitMask & newlyWaiting;
+			while (pending) {
+				const uint32_t slot = uint32_t(__builtin_ctz(pending));
+				pending &= pending - 1;
+				const uint64_t active =
+					__atomic_load_n(&submitActive_[slot], __ATOMIC_ACQUIRE);
+				if (!((active & 1u) && (active >> 1) < record->submitWaitGen)) {
+					snapshotBindingSlotLocked(record, slot);
+					record->submitWaitMask &= ~(1u << slot);
+				}
+			}
+			waitMask |= record->submitWaitMask;
+		}
+		__atomic_store_n(&submitRetireWaitMask_, waitMask, __ATOMIC_RELEASE);
+	}
+}
+
+bool AGXDeviceUserClient::bindingIdle(RetiredBinding *binding)
+{
+	while (binding->submitWaitMask) {
+		uint32_t pending = binding->submitWaitMask;
+		while (pending) {
+			const uint32_t slot = uint32_t(__builtin_ctz(pending));
+			pending &= pending - 1;
+			const uint64_t active =
+				__atomic_load_n(&submitActive_[slot], __ATOMIC_ACQUIRE);
+			if ((active & 1u) && (active >> 1) < binding->submitWaitGen)
+				return false;
+			snapshotBindingSlotLocked(binding, slot);
+			binding->submitWaitMask &= ~(1u << slot);
+		}
+	}
 	for (uint32_t slot = 0; slot < kMaxChannels; ++slot) {
 		const auto &snapshot = binding->snapshots[slot];
 		if (!snapshot.engine)
@@ -134,6 +216,38 @@ bool AGXDeviceUserClient::bindingIdle(const RetiredBinding *binding) const
 	}
 	return true;
 }
+
+void AGXDeviceUserClient::finishRetiredLocked(RetiredBinding *ready)
+{
+	while (ready) {
+		auto *next = ready->next;
+		noteBind(TGM_BIND_GONE, ready->va, ready->range, ready->bo, 0, ready->kind);
+		if (ready->bo) {
+			--ready->bo->bindings;
+			readyBo(ready->bo);
+		}
+		IODelete(ready, RetiredBinding, 1);
+		ready = next;
+	}
+}
+
+#ifdef KERNEL
+void AGXDeviceUserClient::l2FlushDone(void *arg, int status)
+{
+	auto *batch = static_cast<L2FlushBatch *>(arg);
+	auto *client = batch->client;
+	auto *ready = batch->ready;
+	IODelete(batch, L2FlushBatch, 1);
+	if (status < 0)
+		tgm_ltc_flush();
+	IOLockLock(client->lock_);
+	client->finishRetiredLocked(ready);
+	--client->pendingL2Flushes_;
+	IOLockWakeup(client->lock_, &client->pendingL2Flushes_, false);
+	client->scheduleRetirement();
+	IOLockUnlock(client->lock_);
+}
+#endif
 
 void AGXDeviceUserClient::retireBatch()
 {
@@ -184,8 +298,47 @@ void AGXDeviceUserClient::retireBatch()
 	logFaultBindings();
 	releasePromises(false);
 	IOLockUnlock(lock_);
-	bool flushed = false;
 	uint32_t idx = readyCount;
+#ifdef KERNEL
+	bool needsL2Flush = false;
+	IOLockLock(unmapLock_);
+	for (auto *record = ready; record; record = record->next) {
+		const bool external = idx ? clean[--idx] : false;
+		if (external)
+			switch_gpu_mapping_mark_l2_clean(record->mapping);
+		if (switch_gpu_mapping_needs_ltc_flush(record->mapping))
+			needsL2Flush = true;
+		switch_gpu_mapping_mark_l2_flushed(record->mapping);
+		switch_gpu_vm_unmap(vm_, &record->mapping);
+	}
+	IOLockUnlock(unmapLock_);
+	bool deferredFlush = false;
+	if (needsL2Flush && ready) {
+		auto *flushBatch = IONew(L2FlushBatch, 1);
+		if (flushBatch) {
+			*flushBatch = {this, ready};
+			IOLockLock(lock_);
+			++pendingL2Flushes_;
+			IOLockUnlock(lock_);
+			if (switch_gpu_copy_l2_flush_queued(l2FlushDone, flushBatch, 0) == 0) {
+				deferredFlush = true;
+			} else {
+				IOLockLock(lock_);
+				--pendingL2Flushes_;
+				IOLockWakeup(lock_, &pendingL2Flushes_, false);
+				IOLockUnlock(lock_);
+				IODelete(flushBatch, L2FlushBatch, 1);
+			}
+		}
+		if (!deferredFlush)
+			tgm_ltc_flush();
+	}
+	IOLockLock(lock_);
+	unmapping_ = nullptr;
+	if (!deferredFlush)
+		finishRetiredLocked(ready);
+#else
+	bool flushed = false;
 	IOLockLock(unmapLock_);
 	for (auto *record = ready; record; record = record->next) {
 		const bool external = idx ? clean[--idx] : false;
@@ -200,16 +353,8 @@ void AGXDeviceUserClient::retireBatch()
 	IOLockUnlock(unmapLock_);
 	IOLockLock(lock_);
 	unmapping_ = nullptr;
-	while (ready) {
-		auto *next = ready->next;
-		noteBind(TGM_BIND_GONE, ready->va, ready->range, ready->bo, 0, ready->kind);
-		if (ready->bo) {
-			--ready->bo->bindings;
-			readyBo(ready->bo);
-		}
-		IODelete(ready, RetiredBinding, 1);
-		ready = next;
-	}
+	finishRetiredLocked(ready);
+#endif
 	installPendingBinds();
 	Bo *release = nullptr;
 	for (uint32_t count = 0; readyBos_ && count < batch; ++count) {
@@ -218,11 +363,20 @@ void AGXDeviceUserClient::retireBatch()
 		bo->next = release;
 		release = bo;
 	}
-	Left left = {release, boIndex_.takeRetired(), bindTable_.takeRetired()};
+	Left left = {release, boIndex_.takeRetired(), bindTable_.takeRetired()
+#ifdef KERNEL
+							      ,
+		     nullptr
+#endif
+	};
 #ifdef KERNEL
 	BoIndex::Table *retiredTokens = tokenIndex_.takeRetired();
 #endif
 	const bool mutation = submitGate_.mutating();
+	uint32_t waitMask = 0;
+	for (auto *record = retired_; record; record = record->next)
+		waitMask |= record->submitWaitMask;
+	__atomic_store_n(&submitRetireWaitMask_, waitMask, __ATOMIC_RELEASE);
 	__atomic_store_n(&retirementPending_, unsigned(retired_ || readyBos_), __ATOMIC_RELEASE);
 	const bool again = readyBos_ || retireRemaining_ ||
 			   retireScanEpoch_ != __atomic_load_n(&retirementEpoch_, __ATOMIC_ACQUIRE);
@@ -274,6 +428,14 @@ void AGXDeviceUserClient::dropLeft(const Left &left)
 	}
 	boIndex_.releaseRetired(left.indexes);
 	BindingTable::releaseRetired(left.bindings);
+#ifdef KERNEL
+	for (switch_gpu_resource_set *set = left.sets; set;) {
+		switch_gpu_resource_set *next = *switch_gpu_set_retired_link(set);
+		*switch_gpu_set_retired_link(set) = nullptr;
+		switch_gpu_set_put(set);
+		set = next;
+	}
+#endif
 }
 
 // lock_ held: `left` waits for releaseLeft
@@ -288,6 +450,12 @@ void AGXDeviceUserClient::keepLeft(const Left &left)
 	append(left_.bos, left.bos, &Bo::next);
 	append(left_.indexes, left.indexes, &BoIndex::Table::retired);
 	append(left_.bindings, left.bindings, &BindingTable::Snapshot::retired);
+#ifdef KERNEL
+	auto **at = &left_.sets;
+	while (*at)
+		at = switch_gpu_set_retired_link(*at);
+	*at = left.sets;
+#endif
 }
 
 // releaseCall_'s: what retireBatch could not give back without waiting, for a submit lock or for a gated method, which
@@ -298,11 +466,11 @@ void AGXDeviceUserClient::releaseLeft()
 	const Left left = left_;
 	left_ = {};
 #ifdef KERNEL
-	if (left.bos || left.indexes || left.bindings || reclaimDeferredCount_)
+	if (left.bos || left.indexes || left.bindings || left.sets || reclaimDeferredCount_)
 		submitGate_.waitMutationEnd(lock_);
 	const uint64_t reclaimSeq = reclaimDeferredCount_ ? reclaimSeq_ : 0u;
 	IOLockUnlock(lock_);
-	if (!left.bos && !left.indexes && !left.bindings && !reclaimSeq)
+	if (!left.bos && !left.indexes && !left.bindings && !left.sets && !reclaimSeq)
 		return;
 	passSubmitters(true);
 	dropLeft(left);
@@ -327,8 +495,11 @@ void AGXDeviceUserClient::releaseWork(thread_call_param_t owner, thread_call_par
 // lock_ held: the bindings as they are now become what SubmitJob reads; the copy they replace waits for retireBatch.
 void AGXDeviceUserClient::publishBindings(BindingTable::Snapshot *made)
 {
-	bindTable_.publish(made, binds_, nbinds_);
+	const uint64_t nextGen = bindGen_ + 1;
+	bindTable_.publish(made, binds_, nbinds_, nextGen, bindIssued_);
 	bumpBindGen();
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	sealRetiredLocked(nextGen);
 	__atomic_store_n(&retirementPending_, 1u, __ATOMIC_RELEASE);
 	scheduleRetirement();
 }
@@ -362,7 +533,6 @@ void AGXDeviceUserClient::retire(RetiredBinding *record)
 		if (chans_[slot]) {
 			switch_gpu_chan_next_token(chans_[slot], &record->snapshots[slot]);
 			record->snapshots[slot].value = uint32_t(record->snapshots[slot].value - 1);
-			// its retirement (and the bind epoch behind it) waits for that seqno's interrupt
 			tgm_chan_need(chans_[slot], uint32_t(record->snapshots[slot].value));
 		} else if (retiringChans_[slot].active) {
 			record->snapshots[slot] = {0, retiringChans_[slot].resetGeneration,
@@ -370,6 +540,9 @@ void AGXDeviceUserClient::retire(RetiredBinding *record)
 						   retiringChans_[slot].queue};
 		}
 	}
+	record->submitWaitMask = 0;
+	record->submitWaitGen = 0;
+	record->unsealed = true;
 	record->next = nullptr;
 	*retiredTail_ = record;
 	retiredTail_ = &record->next;
@@ -403,6 +576,7 @@ void AGXDeviceUserClient::reap(bool force)
 		readyBos_ = bo->next;
 		releaseBo(bo);
 	}
+	__atomic_store_n(&submitRetireWaitMask_, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&retirementPending_, 0u, __ATOMIC_RELEASE);
 }
 
@@ -448,6 +622,12 @@ void AGXDeviceUserClient::drainResources()
 	}
 	if (retireCall_)
 		thread_call_cancel_wait(retireCall_);
+#ifdef KERNEL
+	IOLockLock(lock_);
+	while (pendingL2Flushes_)
+		IOLockSleep(lock_, &pendingL2Flushes_, THREAD_UNINT);
+	IOLockUnlock(lock_);
+#endif
 	if (wakeCall_)
 		thread_call_cancel_wait(wakeCall_);
 	if (releaseCall_)
@@ -475,9 +655,8 @@ void AGXDeviceUserClient::drainResources()
 	scheduleOrphanRelease();
 }
 
-// lock_ held. The BO leaves the index and the published bindings at once, and goes only after its bindings retire and
-// every job that may have found it left (retireBatch). Bound BOs drain submissions before their retirement snapshots
-// are taken; resource set members also end the set's generation and rewrite its member list.
+// lock_ held. The BO leaves the index and published bindings without closing submitGate_: any SubmitJob in flight that
+// resolved an older bind generation is tracked via submitActive_ until it finishes and its GPU fence retires.
 IOReturn AGXDeviceUserClient::boFree(const TegraGM20BAbiBoFree *in)
 {
 #if TGM_STATS
@@ -486,15 +665,7 @@ IOReturn AGXDeviceUserClient::boFree(const TegraGM20BAbiBoFree *in)
 	Bo **p = findLink(in->handle);
 	if (!*p)
 		return kIOReturnBadArgument;
-	const bool mutation = (*p)->bindings || switch_gpu_backing_set((*p)->backing) != nullptr;
-	if (mutation) {
-		if (!submitGate_.beginMutation(lock_))
-			return kIOReturnNotOpen;
-		p = findLink(in->handle);
-	}
-	const IOReturn freed = *p ? freeBo(p) : kIOReturnBadArgument;
-	if (mutation)
-		submitGate_.endMutation(lock_);
+	const IOReturn freed = freeBo(p);
 #if TGM_STATS
 	if (!freed)
 		tgm_stats_bo_free(nowNs() - start);
@@ -530,8 +701,9 @@ IOReturn AGXDeviceUserClient::freeBo(Bo **p)
 	bo->parkedVa = 0;
 	if (bo->token)
 		tokenIndex_.erase(bo->token);
-#endif
+#else
 	switch_gpu_backing_member_freed(bo->backing);
+#endif
 	boIndex_.erase(bo->handle);
 	bumpBoGen();
 	for (uint32_t i = 0; i < nbinds_;) {

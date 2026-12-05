@@ -665,6 +665,21 @@ void flushUnlockedWrite(tgm_coh *c)
 }
 }  // namespace
 
+extern "C" int tgm_views_job_writes_needed(struct tgm_coh *const *written, uint32_t count)
+{
+	if (__builtin_expect(__atomic_load_n(&gUnlockedWrites, __ATOMIC_ACQUIRE) != 0u, 0))
+		return 1;
+	for (uint32_t i = 0; i < count; ++i) {
+		const tgm_tiled *seen =
+			written[i] ? __atomic_load_n(tgm_coh_tiled(written[i]), __ATOMIC_ACQUIRE)
+				   : nullptr;
+		if (seen && (__atomic_load_n(&seen->locks, __ATOMIC_ACQUIRE) ||
+			     __atomic_load_n(&seen->unlockedViews, __ATOMIC_ACQUIRE)))
+			return 1;
+	}
+	return 0;
+}
+
 extern "C" void tgm_views_job_writes(struct tgm_coh *const *written, uint32_t count)
 {
 	if (__builtin_expect(__atomic_load_n(&gUnlockedWrites, __ATOMIC_ACQUIRE) != 0u, 0))

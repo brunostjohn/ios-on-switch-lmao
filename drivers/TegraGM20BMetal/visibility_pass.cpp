@@ -36,7 +36,7 @@ bool RenderEncoder::setVisibility(uint32_t mode, const Buffer *results, uint64_t
     return visibility_->set(p_, mode, resultVa, slotVa, accumulate) == VisibilityQueries::Set::Done;
 }
 
-void RenderEncoder::finishVisibility()
+void RenderEncoder::finishVisibilitySlow()
 {
     if (!visibility_ || !visibility_->any())
         return;

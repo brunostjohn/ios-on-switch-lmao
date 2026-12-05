@@ -17,6 +17,9 @@ enum Tests27 {
         [
             GPUSceneTest(scene: Scenes.glass), GPUSceneTest(scene: Scenes.glassAxes), CAGlassSplitTest(),
             GPUSceneTest(scene: CAFetchRouteScene()),
+            VariableBlurRoutesTest(target: VariableBlurRoutesTest.bgra8),
+            VariableBlurRoutesTest(target: VariableBlurRoutesTest.extendedRange),
+            VariableBlurRoutesTest(target: VariableBlurRoutesTest.halfFloat),
             Metal4Test(), BinaryArchiveTest(), UIGlassABTest(), UIGlassTest(), UIGlassMotionTest(),
             UIGlassFirstFrameTest(), UIGlassLiveTest(), UIGlassSidebarTest(), UIGlassSettingsTest(),
             PocketStripTest(), PocketKeylineTest(),

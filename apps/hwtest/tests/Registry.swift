@@ -78,6 +78,8 @@ public enum Registry {
         X1ViewportsTest(), X1ThreadsPerThreadgroupTest(), X1Mme2Test(),
         DecodePvrtcTest(), DecodeAstcNarrowTest(), DecodeAstcHdrTest(), DecodeNativeAstcPrecisionTest(),
         DecodeFreshTest(), DecodeReadbackTest(), DecodeViewsTest(), DecodeViewLifetimeTest(), DecodeUploadCostTest(),
+        ThreeDPipelineTest(), ThreeDShadowsLightingTest(), ThreeDInstancedMsaaTest(), ThreeDDeferredMrtTest(),
+        ThreeDPacingTest(),
     ]
 
     /// Routes the m2v removal moved onto the driver, each against Apple's GPU
@@ -87,7 +89,7 @@ public enum Registry {
             BorderTableFullTest(), XrSrgbTest.bgr, XrSrgbTest.bgra, XrBesideNativeTest(), Argb8SrgbFormsTest(),
             ComputeInvalidTest(),
             FillShapesTest(), WordMipmapsTest(), StencilByteCopiesTest(), KernelYcbcrOnePlaneTest(),
-            KernelConvertedWriteTest(),
+            KernelConvertedWriteTest(), LevelViewStoresTest(),
             DynamicStridesTest(), ReachShapesTest(), ResolveCodesTest(), ResolveOneSampleSwapTest(),
             SeparateStencilResolveTest(), P3YcbcrStoreTest(), Depth16ShaderTestsTest(), PlanesBlitsTest(),
             IcbComputeFormsTest(), StandInResolveTest(), StandInLayeredTest(), ResolveOtherCountTest(),
@@ -200,8 +202,10 @@ public enum Registry {
         UISceneTests.all + [VideoAlphaTest()] + PacingTests.all
             + [
                 ScalePacingTest(), TitleScrollTest(), AnimTimingTest(), GPUCompositorBreakdownTest(),
-                CCWidgetsPacingTest(), TouchScrollABTest(),
+                CCWidgetsPacingTest(),
             ]
+            + HitchTheoryTests.all
+            + [TouchScrollABTest()]
 
     public static let all: [any HWTest] =
         [CPUAsyncTimersTest(), RegDumpQuietTest()] + gpuScenes + metal + gm20bRoutes + GPUPathTests.all

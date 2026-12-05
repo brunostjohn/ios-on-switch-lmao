@@ -236,6 +236,10 @@ extern "C" int switch_gpu_vm_map(tgm_vm *vm, uint64_t va, uint64_t bytes, tgm_me
 	return switch_gpu_vm_map_volatile(vm, va, bytes, mem, offset, kind, readOnly, 0, out);
 }
 
+extern "C" void switch_gpu_mapping_mark_l2_flushed(switch_gpu_mapping *)
+{
+}
+
 extern "C" void switch_gpu_vm_unmap(tgm_vm *, switch_gpu_mapping **mapping)
 {
 	if (*mapping == &pushWindow) {
@@ -542,7 +546,7 @@ TEST_F(CachedZero, ChangedAllocationCannotReuseAnOldPageMapping)
 
 TEST_F(CachedZero, MappedByteBudgetIsBoundedAndReleasedMappingsRestoreCapacity)
 {
-	Allocation a(16384), b(16384), c(1);
+	Allocation a(32768), b(32768), c(1);
 	ASSERT_EQ(a.submit(), 0);
 	ASSERT_EQ(b.submit(), 0);
 	EXPECT_EQ(c.submit(), -28);

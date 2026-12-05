@@ -350,17 +350,18 @@ TEST(GM20BCompiler, IndependentColdKeysOverlapWhileWarmKeysRemainReady)
         record = madeUp(2);
         return gm20b::Compiler::Outcome::Made;
     });
-    gm20b::CacheKey cold[3];
-    for (unsigned i = 0; i < 3; ++i) {
+    constexpr unsigned kSlots = 4;
+    gm20b::CacheKey cold[kSlots + 1];
+    for (unsigned i = 0; i < kSlots + 1; ++i) {
         cold[i].stack = 0x98;
         cold[i].key = "cold-" + std::to_string(i);
     }
-    for (unsigned i = 0; i < 2; ++i)
+    for (unsigned i = 0; i < kSlots; ++i)
         EXPECT_EQ(compiler.ask(cold[i], nullptr), gm20b::Compiler::State::Pending);
     {
         std::unique_lock<std::mutex> guard(lock);
         EXPECT_TRUE(changed.wait_for(guard, std::chrono::seconds(5), [&] {
-            return entered == 2;
+            return entered == kSlots;
         }));
     }
     // A warm lookup and an asynchronous warm ask both bypass the occupied compile slots.
@@ -384,22 +385,22 @@ TEST(GM20BCompiler, IndependentColdKeysOverlapWhileWarmKeysRemainReady)
             return warmDone.load();
         }));
     }
-    // Repeated requests share the running key, and a third cold key cannot exceed the worker bound.
+    // Repeated requests share the running key, and an extra cold key cannot exceed the worker bound.
     for (unsigned i = 0; i < 32; ++i)
         compiler.ask(cold[0], [&](std::shared_ptr<const gm20b::RuntimeRecord> record, const std::string &) {
             EXPECT_NE(record, nullptr);
             callbacks++;
         });
-    compiler.ask(cold[2], nullptr);
+    compiler.ask(cold[kSlots], nullptr);
     {
         std::lock_guard<std::mutex> guard(lock);
         release = true;
         changed.notify_all();
     }
     compiler.drain();
-    EXPECT_EQ(makes.load(), 3u);
+    EXPECT_EQ(makes.load(), kSlots + 1);
     EXPECT_EQ(callbacks.load(), 32u);
-    EXPECT_EQ(maximum, 2u);
+    EXPECT_EQ(maximum, kSlots);
     // Drain includes background persistence, not just callback publication.
     gm20b::RecordCache reopened;
     ASSERT_TRUE(reopened.open(dir, 0x98, 1 << 20));
@@ -428,12 +429,13 @@ TEST(GM20BCompiler, ComputeTasksShareTheRenderWorkerLimitAndDrain)
         record = madeUp(1);
         return gm20b::Compiler::Outcome::Made;
     });
-    compiler.enqueue(work);
-    compiler.enqueue(work);
+    constexpr unsigned kSlots = 4;
+    for (unsigned i = 0; i < kSlots; ++i)
+        compiler.enqueue(work);
     {
         std::unique_lock<std::mutex> guard(lock);
         EXPECT_TRUE(changed.wait_for(guard, std::chrono::seconds(5), [&] {
-            return entered == 2;
+            return entered == kSlots;
         }));
     }
     gm20b::CacheKey key;
@@ -443,15 +445,15 @@ TEST(GM20BCompiler, ComputeTasksShareTheRenderWorkerLimitAndDrain)
     {
         std::unique_lock<std::mutex> guard(lock);
         EXPECT_FALSE(changed.wait_for(guard, std::chrono::milliseconds(50), [&] {
-            return entered > 2;
+            return entered > kSlots;
         }));
         release = true;
         changed.notify_all();
     }
     compiler.drain();
-    EXPECT_EQ(entered, 4u);
+    EXPECT_EQ(entered, kSlots + 2u);
     EXPECT_EQ(active, 0u);
-    EXPECT_EQ(maximum, 2u);
+    EXPECT_EQ(maximum, kSlots);
 }
 
 int scheduledPriority()
@@ -464,10 +466,11 @@ int scheduledPriority()
     return kr == KERN_SUCCESS ? info.pth_curpri : -1;
 }
 
-// Two utility-class compiles hold both slots; a user-interactive creation that waits for one raises them both until a
+// Utility-class compiles hold all slots; a user-interactive creation that waits for one raises them all until a
 // slot is free, and then makes its own state.
 TEST(GM20BCompiler, AWaitingCreationLendsItsClassToTheSlotHolders)
 {
+    constexpr unsigned kSlots = 4;
     std::mutex lock;
     std::condition_variable changed;
     unsigned holding = 0, raised = 0;
@@ -489,14 +492,14 @@ TEST(GM20BCompiler, AWaitingCreationLendsItsClassToTheSlotHolders)
         std::unique_lock<std::mutex> guard(lock);
         raised += scheduledPriority() > own;
         changed.notify_all();
-        // the first to give its slot back ends the lending: both hold theirs until both were raised
+        // the first to give its slot back ends the lending: all hold theirs until all were raised
         changed.wait_until(guard, deadline, [&] {
-            return raised == 2;
+            return raised == kSlots;
         });
         return gm20b::Compiler::Outcome::Made;
     });
-    gm20b::CacheKey held[2], waiter;
-    for (unsigned i = 0; i < 2; ++i)
+    gm20b::CacheKey held[kSlots], waiter;
+    for (unsigned i = 0; i < kSlots; ++i)
         held[i].key = "held-" + std::to_string(i);
     waiter.key = "waiter";
     for (const auto &k : held)
@@ -504,7 +507,7 @@ TEST(GM20BCompiler, AWaitingCreationLendsItsClassToTheSlotHolders)
     {
         std::unique_lock<std::mutex> guard(lock);
         ASSERT_TRUE(changed.wait_for(guard, std::chrono::seconds(5), [&] {
-            return holding == 2;
+            return holding == kSlots;
         }));
     }
     std::thread creation([&] {
@@ -516,7 +519,7 @@ TEST(GM20BCompiler, AWaitingCreationLendsItsClassToTheSlotHolders)
     creation.join();
     compiler.drain();
     EXPECT_TRUE(waiterMade.load());
-    EXPECT_EQ(raised, 2u);
+    EXPECT_EQ(raised, kSlots);
 }
 
 // A state's creation while an ask of it is being made waits for that make, lending it its class, and takes its record:

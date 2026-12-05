@@ -1307,6 +1307,7 @@ host_test(
         "//drivers/TegraGM20B:nouveau/nvkm/subdev/instmem/base.c",
         "//drivers/TegraGM20B:nouveau/nvkm/subdev/instmem/gk20a.c",
         "//drivers/TegraGM20B:nouveau/nvkm/subdev/ltc/base.c",
+        "//drivers/TegraGM20B:nouveau/nvkm/subdev/mmu/base.c",
         "//drivers/TegraGM20B:nouveau/nvkm/subdev/mmu/vmmgf100.c",
         "//drivers/TegraGM20B:nouveau/nvkm/subdev/privring/gk20a.c",
         "//drivers/TegraGM20B:sched.c",
@@ -2022,6 +2023,8 @@ host_test(
         "//drivers/TegraGM20B:SwitchGpuSubmitGate.h",
         "//drivers/TegraGM20B:SwitchGpuInheritorSleep.h",
         "//drivers/TegraGM20B:TegraGM20BABI.h",
+        "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
+        "//drivers/TegraGM20B:TegraGM20BJobABI.h",
     ],
     deps = [":submit_gate_kernel"],
 )
@@ -3599,6 +3602,7 @@ host_test(
     srcs = ["gm20b_frame_cpu_source_test.cpp"],
     data = [
         "//drivers/TegraGM20B:SwitchGpuChannelCompletion.h",
+        "//drivers/TegraGM20B:TegraGM20BGpu.h",
         "//drivers/TegraGM20B:gpu_sources",
         "//drivers/TegraGM20B:nouveau/nvkm/engine/fifo/gk104.c",
         "//drivers/TegraGM20B:shim/linux.c",

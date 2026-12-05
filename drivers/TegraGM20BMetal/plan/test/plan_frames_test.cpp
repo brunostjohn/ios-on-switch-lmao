@@ -79,6 +79,36 @@ TEST(Frames, GlassFirstFrame)
     expectCounts(f.relaxed, {3, 0, 3, 7, 7}, "edges and the barrier probes");
 }
 
+// The same frame with the pyramid's three passes as three dispatches of one compute encoder: what the compute class
+// costs in barriers where the frame enters and leaves it
+TEST(Frames, GlassFirstFrameWithAComputedPyramid)
+{
+    const Frame f = planFrame(glassFrame0Compute(), "glass frame 0, pyramid computed");
+    const WorkGraph &g = f.built.graph;
+    ASSERT_EQ(g.nodes.size(), 7u);
+    EXPECT_EQ(g.nodes[0].kind, NodeKind::RenderPass);
+    EXPECT_EQ(g.nodes[1].kind, NodeKind::RenderPass);
+    for (uint32_t i = 2; i < 5; ++i)
+        EXPECT_EQ(g.nodes[i].kind, NodeKind::Dispatch) << i;
+    EXPECT_EQ(g.nodes[5].kind, NodeKind::RenderPass);
+    EXPECT_EQ(g.nodes[6].kind, NodeKind::Present);
+    EXPECT_EQ(g.nodes[2].before, TiledCacheFlush | WaitForIdle | InvalidateTextureData | EngineSwitch)
+        << "the frame enters the compute class once, where the copy reads the capture";
+    for (uint32_t i = 3; i < 5; ++i)
+        EXPECT_EQ(g.nodes[i].before, FlushShaderData | InvalidateShaderData | InvalidateTextureData)
+            << i << ": a level reads what the dispatch before it stored";
+    EXPECT_EQ(g.nodes[5].before, FlushShaderData | InvalidateTextureData | EngineSwitch)
+        << "and leaves it once, where the glass pass samples the pyramid";
+    // against GlassFirstFrame's {9, 6, 9, 8, 7}, {8, 4, 4, 7, 7} and {3, 0, 3, 7, 7}: two idle waits and three tiled
+    // cache flushes fewer under the rules in use, and three drains more once passes are ordered by the pixel barrier
+    expectCounts(f.today, {9, 4, 9, 8, 4}, "today");
+    expectCounts(f.edges, {8, 2, 6, 7, 4}, "edges");
+    expectCounts(f.relaxed, {6, 0, 5, 7, 4}, "edges and the barrier probes");
+    EXPECT_EQ(f.today.switchDrains, 0u);
+    EXPECT_EQ(f.edges.switchDrains, 0u) << "each switch falls on a drain the frame makes anyway";
+    EXPECT_EQ(f.relaxed.switchDrains, 1u);
+}
+
 TEST(Frames, GlassSteadyFrame)
 {
     const Recording r = glassFrame1();

@@ -82,7 +82,7 @@ PolicyList mac_policy_list;
 proc switch_current;
 constexpr unsigned SWITCH_BOOTSTRAP_EXEC_CALLER = 1u, SWITCH_BOOTSTRAP_EXEC_LAUNCHER = 2u;
 unsigned candidate;
-bool native_resources, tweak_read, signed_mapping, dynamic_busy;
+bool native_resources, tweak_read, signed_mapping, dynamic_busy, gpu_addon_bundle, gpu_addon_read;
 int busy_calls, unbusy_calls, validation_error, translated_error, exec_mapping_calls;
 int sandbox_slot = 1;
 std::array<int, 3> results, exec_calls, mmap_calls;
@@ -155,6 +155,16 @@ bool switch_bootstrap_access(vnode *, int)
 bool switch_bootstrap_app_access(vnode *, int)
 {
     return native_resources;
+}
+
+bool switch_gpu_addon_bundle(vnode *)
+{
+    return gpu_addon_bundle;
+}
+
+bool switch_gpu_addon_access(vnode *, int)
+{
+    return gpu_addon_read;
 }
 
 bool switch_bootstrap_exec_mapping(proc_t, vnode *, uint64_t, int)
@@ -270,7 +280,7 @@ protected:
     void reset(bool dynamic)
     {
         candidate = 0;
-        native_resources = tweak_read = signed_mapping = false;
+        native_resources = tweak_read = signed_mapping = gpu_addon_bundle = gpu_addon_read = false;
         dynamic_busy = dynamic;
         busy_calls = unbusy_calls = validation_error = translated_error = exec_mapping_calls = 0;
         switch_current = {};
@@ -449,6 +459,47 @@ TEST_F(SwitchBootstrapAppsMac, OrdinaryNonExecOrNonPackageMmapsSkipExecMappingCh
             EXPECT_EQ(version.mmap(&cred, &file, VM_PROT_READ | VM_PROT_EXECUTE, MAP_PRIVATE, 0, &maxprot), 0);
             EXPECT_EQ(exec_mapping_calls, 1);
             EXPECT_EQ(mmap_calls[0], 2);
+        }
+    }
+}
+
+TEST_F(SwitchBootstrapAppsMac, GpuAddonBundleAndDataMmapKeepAmfiAndBlockSharedWrites)
+{
+    for (auto version : versions) {
+        for (bool dynamic : {false, true}) {
+            reset(dynamic);
+            target.package = false;
+            gpu_addon_bundle = true;
+            gpu_addon_read = true;
+            int maxprot = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
+            EXPECT_EQ(version.mmap(&cred, &file, VM_PROT_READ | VM_PROT_EXECUTE, MAP_PRIVATE, 0, &maxprot), 0);
+            EXPECT_EQ(maxprot, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+            EXPECT_EQ(mmap_calls, (std::array<int, 3>{0, 1, 1}));
+
+            EXPECT_EQ(version.mmap(&cred, &file, VM_PROT_READ | VM_PROT_WRITE, MAP_PRIVATE, 0, &maxprot), 0);
+            EXPECT_EQ(mmap_calls, (std::array<int, 3>{0, 2, 2}));
+
+            results[1] = EACCES;
+            EXPECT_EQ(version.mmap(&cred, &file, VM_PROT_READ | VM_PROT_EXECUTE, MAP_PRIVATE, 0, &maxprot), EACCES);
+            results[1] = 0;
+
+            EXPECT_EQ(version.mmap(&cred, &file, VM_PROT_READ | VM_PROT_WRITE, MAP_SHARED, 0, &maxprot), EPERM);
+            EXPECT_EQ(mmap_calls[0], 1);
+
+            reset(dynamic);
+            target.package = false;
+            gpu_addon_read = true;
+            maxprot = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
+            EXPECT_EQ(version.mmap(&cred, &file, VM_PROT_READ, MAP_PRIVATE, 0, &maxprot), 0);
+            EXPECT_EQ(maxprot, VM_PROT_READ);
+            EXPECT_EQ(mmap_calls, (std::array<int, 3>{0, 1, 1}));
+
+            for (int protection : {VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_EXECUTE}) {
+                maxprot = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
+                EXPECT_EQ(version.mmap(&cred, &file, protection, MAP_PRIVATE, 0, &maxprot), EPERM);
+                EXPECT_EQ(maxprot, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+            }
+            EXPECT_EQ(mmap_calls[0], 3);
         }
     }
 }

@@ -362,6 +362,52 @@ TEST(SwitchPmapHint, UnfoldFullAndSubrangeAndSetNgLifecycle)
     EXPECT_NE(h.ptes[0] & SWITCH_PMAP_PTE_NG_BIT, 0ULL);
 }
 
+TEST(SwitchPmapHint, InstallInvalidatesTheEmptySlotsBeforeMakingThem)
+{
+    const uint64_t kVa = 0x280010000ULL;
+    const uint64_t kBase = 0x90040000ULL | kAttrRoNxNonGlobal | SWITCH_PMAP_HINT_BIT;
+
+    BbmHarness h;
+    h.resetLog(true);
+    ASSERT_TRUE(switch_pmap_hint_install_block(h.ptes, kVa, kBase, &BbmHarness::kOps, &h));
+    EXPECT_FALSE(h.conflict_detected);
+    EXPECT_EQ(h.phases, kExpectedBbmPhases);
+    EXPECT_EQ(h.tlbi_count, 1u);
+    EXPECT_EQ(h.last_tlbi_va, kVa);
+    EXPECT_EQ(h.make_writes, SWITCH_PMAP_HINT_HW_PTES);
+    EXPECT_TRUE(switch_pmap_hint_block_valid_hinted(h.ptes, nullptr));
+    for (uint32_t i = 0; i < SWITCH_PMAP_HINT_HW_PTES; ++i) {
+        EXPECT_EQ(h.ptes[i], kBase + ((uint64_t)i << SWITCH_PMAP_HINT_HW_SHIFT));
+    }
+
+    BbmHarness occupied;
+    occupied.resetLog(true);
+    occupied.ptes[5] = 0x90045000ULL | kAttrRoNxNonGlobal;
+    EXPECT_FALSE(switch_pmap_hint_install_block(occupied.ptes, kVa, kBase, &BbmHarness::kOps, &occupied));
+    EXPECT_TRUE(occupied.phases.empty());
+    EXPECT_EQ(occupied.ptes[0], SWITCH_PMAP_PTE_EMPTY);
+
+    BbmHarness bad;
+    bad.resetLog(true);
+    EXPECT_FALSE(switch_pmap_hint_install_block(bad.ptes, kVa, kBase & ~SWITCH_PMAP_HINT_BIT, &BbmHarness::kOps, &bad));
+    EXPECT_FALSE(switch_pmap_hint_install_block(bad.ptes, kVa, kBase + 0x4000ULL, &BbmHarness::kOps, &bad));
+    EXPECT_TRUE(bad.phases.empty());
+}
+
+TEST(SwitchPmapHintSource, HintedInstallGoesThroughTheTransitionInBothTrees)
+{
+    for (const char *tree : {"../xnu-12377.121.6", "../xnu-10063.141.1"}) {
+        SCOPED_TRACE(tree);
+        const std::string pmapC = SourceText(std::string(tree) + "/osfmk/arm/pmap/pmap.c");
+        const std::string install = Between(
+            pmapC, "(void)pmap; (void)va; (void)pa; (void)prot; (void)attr; (void)wired;", "#endif /* !XNU_MONITOR */");
+        ASSERT_FALSE(install.empty());
+        EXPECT_NE(install.find("switch_pmap_hint_install_block("), std::string::npos);
+        EXPECT_EQ(install.find("os_atomic_store("), std::string::npos);
+        EXPECT_EQ(install.find("write_pte"), std::string::npos);
+    }
+}
+
 TEST(SwitchPmapHintSource, DualXnuAndSwitchWiring)
 {
     for (const char *tree : {"../xnu-12377.121.6", "../xnu-10063.141.1"}) {
@@ -397,7 +443,31 @@ TEST(SwitchPmapHintSource, DualXnuAndSwitchWiring)
         EXPECT_NE(pmapC.find("switch_pmap_hint_promote_locked("), std::string::npos);
         EXPECT_NE(pmapC.find("switch_pmap_hint_set_ng_locked("), std::string::npos);
         EXPECT_NE(pmapC.find("switch_pmap_pv_unfold_hints("), std::string::npos);
+        EXPECT_NE(pmapC.find("switch_pmap_pv_unfold_hints_ex("), std::string::npos);
         EXPECT_NE(pmapC.find("switch_pmap_hint_preempt_safe("), std::string::npos);
+
+        // Regression guards: PV unfold never pins/destroys pmaps or drops inflight_disconnect;
+        // arm_fast_fault_internal never re-promotes live hinted blocks; arm_clear_fast_fault asserts !HINT.
+        EXPECT_EQ(pmapC.find("switch_pmap_try_ref"), std::string::npos);
+        EXPECT_EQ(pmapC.find("switch_pmap_drop_ref"), std::string::npos);
+        const std::string unfoldEx = Between(pmapC, "switch_pmap_pv_unfold_hints_ex(",
+                                             "\nstatic MARK_AS_PMAP_TEXT void\nswitch_pmap_pv_unfold_hints(");
+        EXPECT_FALSE(unfoldEx.empty());
+        EXPECT_EQ(unfoldEx.find("inflight_disconnect"), std::string::npos);
+        EXPECT_EQ(unfoldEx.find("pmap_destroy_internal"), std::string::npos);
+        const std::string fastFault = Between(pmapC, "arm_fast_fault_internal(", "\nkern_return_t\narm_fast_fault(");
+        EXPECT_FALSE(fastFault.empty());
+        EXPECT_EQ(fastFault.find("switch_pmap_hint_promote_locked"), std::string::npos);
+        EXPECT_NE(fastFault.find("switch_pmap_pv_fast_fault_needs_unfold_locked("), std::string::npos);
+        const std::string clearFf =
+            Between(pmapC, "arm_clear_fast_fault(", "\nMARK_AS_PMAP_TEXT kern_return_t\narm_fast_fault_internal(");
+        EXPECT_FALSE(clearFf.empty());
+        EXPECT_NE(clearFf.find("assert((spte & ARM_PTE_HINT) == 0ULL);"), std::string::npos);
+        const std::string discBatch =
+            Between(pmapC, "pmap_disconnect_batch(", "\nunsigned int\npmap_cache_attributes(");
+        EXPECT_FALSE(discBatch.empty());
+        EXPECT_NE(discBatch.find("switch_pmap_pv_unfold_hints_ex(pai, SWITCH_PV_UNFOLD_ALL, 0, true)"),
+                  std::string::npos);
 
         EXPECT_NE(vmRes.find("switch_contig64_queue"), std::string::npos);
         EXPECT_NE(vmRes.find("switch_vm_contig64_ctx_enter("), std::string::npos);

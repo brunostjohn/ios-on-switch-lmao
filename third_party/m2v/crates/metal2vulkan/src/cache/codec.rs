@@ -1179,6 +1179,7 @@ codec_enum! {
         HeapHalfTexelWrites { stage, packed },
         MovableStorageWrites { early_variant },
         LayeredStorage,
+        MaskGrid,
     }
     UniformViewChoice { Viewed, Spare, Kept }
     Mechanism {
@@ -1216,6 +1217,7 @@ codec_struct! {
     TextureReferenceType { data_type, texture_type, access, depth }
     KernelFacts {
         max_total_threads, flat_local_size, static_threadgroup_bytes, partition_oblivious,
+        edge_maskable,
     }
     StrategyCensus { entries }
     StrategyUse { uses, words }
@@ -1241,7 +1243,7 @@ codec_struct! {
     ComputePipelineMetalInfo {
         max_total_threads_per_threadgroup, thread_execution_width,
         static_threadgroup_memory_length, support_indirect_command_buffers,
-        metal_max_total_threads_per_threadgroup,
+        metal_max_total_threads_per_threadgroup, edge_maskable,
     }
     PipelineInterface {
         slots, threadgroup, needs_pointer_translation, needs_handle_translation, push,

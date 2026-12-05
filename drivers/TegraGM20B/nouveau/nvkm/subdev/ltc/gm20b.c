@@ -86,6 +86,13 @@ gm20b_ltc_oneinit(struct nvkm_ltc *ltc)
 	return nvkm_mm_init(&fb->tags.mm, 0, 1, ltc->num_tags ? ltc->num_tags - 1 : 0, 1);
 }
 
+static void
+gm20b_tags_clear_async(struct nvkm_device *device)
+{
+	(void)device;
+	nvxnu_tags_clear_schedule();
+}
+
 /* nvgpu's gm20b_ltc_init_fs_state, fb_gm20b_init_fs_state (FBHUB's active LTCs) and gm20b_ltc_init_cbc. */
 static void
 gm20b_ltc_init(struct nvkm_ltc *ltc)
@@ -104,6 +111,15 @@ gm20b_ltc_init(struct nvkm_ltc *ltc)
 	if (ltc->num_tags) {
 		nvkm_mask(device, 0x17e26c, 0, CBC_CTRL1_INVALIDATE);
 		gm20b_ltc_cbc_done(ltc, CBC_CTRL1_INVALIDATE, "invalidate");
+		/* Clear the entire CBC once on initial boot so allocation never polls CBC clear on bind.
+		 * DRAM preserves active CBC entries across SC7, so resume must not wipe them. */
+		if (!ltc->tags_cleared_once && ltc->num_tags > 1) {
+			ltc->func->cbc_clear(ltc, 1, ltc->num_tags - 1);
+			ltc->func->cbc_wait(ltc);
+			ltc->tags_cleared_once = true;
+			device->fb->tags.clear_async = gm20b_tags_clear_async;
+			device->fb->tags.precleared = true;
+		}
 	}
 }
 

@@ -752,6 +752,7 @@ fn plan(p: &ComputePipeline, device: &Device, shape: &BindShape) -> Result<Bindi
         }),
         tile: is_tile_function(p),
         tile_threadgroup: tile_threadgroup(p, shape)?,
+        mask_grid: p.dependencies.iter().any(|d| d.fact == RuntimeFact::MaskGrid),
     };
 
     // Uses: every bound buffer slot, with its proven access and window, and the used resources
@@ -805,6 +806,10 @@ fn plan(p: &ComputePipeline, device: &Device, shape: &BindShape) -> Result<Bindi
         .dependencies
         .iter()
         .any(|d| d.fact == RuntimeFact::FoldedGroups);
+    variant.mask_grid = p
+        .dependencies
+        .iter()
+        .any(|d| d.fact == RuntimeFact::MaskGrid);
     // A tile function's explicit imageblock standing alone in a pass that keeps fewer of its
     // cells' bytes: the variant that reads the others as zero and drops their writes.
     variant.kept_imageblock_bytes = kept_imageblock_bytes(p, shape);

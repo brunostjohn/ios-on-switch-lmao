@@ -50,7 +50,7 @@ template <class Env> struct TegraSMMUIdentityCore {
     static constexpr uint64_t kSpan = TegraSMMUDomain::kSpan;
     static constexpr uint32_t kTables = static_cast<uint32_t>((kRamEnd - kRamBase) / kSpan);
     static constexpr uint32_t kEntries = TegraSMMUDomain::kEntries, kMaxUsers = UINT16_MAX;
-    static constexpr uint32_t kGroup = 16, kTablesAtOnce = 8;
+    static constexpr uint32_t kGroup = 16, kTablesAtOnce = 8, kFlushCollapseGroups = 128;
 
     struct Half {
         uint32_t asid;
@@ -199,11 +199,19 @@ template <class Env> struct TegraSMMUIdentityCore {
             if (halves[i].directoryDirty)
                 env->clean(halves[i].directory, kPage);
         }
-        for (TegraSMMUIdentityTable *t = dirty; t; t = t->nextDirty)
+        uint32_t staleGroups[2] = {0, 0};
+        for (TegraSMMUIdentityTable *t = dirty; t; t = t->nextDirty) {
             env->clean(t->entries + t->dirtyLow, (t->dirtyHigh - t->dirtyLow) * sizeof(uint32_t));
+            const uint32_t i = static_cast<uint32_t>(t->base >> 32);
+            const uint64_t groups = t->touched & t->published;
+            if (groups && !halves[i].directoryDirty)
+                staleGroups[i] += static_cast<uint32_t>(__builtin_popcountll(groups));
+        }
         env->sync();
+        const bool fullFlush[2] = {halves[0].directoryDirty || staleGroups[0] > kFlushCollapseGroups,
+                                   halves[1].directoryDirty || staleGroups[1] > kFlushCollapseGroups};
         for (uint32_t i = 0; i < 2; ++i) {
-            if (halves[i].directoryDirty)
+            if (fullFlush[i])
                 env->flushAsid(halves[i].asid);
         }
         switch_smmu_table_flush stale[2][kTablesAtOnce];
@@ -212,7 +220,7 @@ template <class Env> struct TegraSMMUIdentityCore {
             dirty = t->nextDirty;
             const uint32_t i = static_cast<uint32_t>(t->base >> 32);
             const uint64_t groups = t->touched & t->published;
-            if (groups && !halves[i].directoryDirty) {
+            if (groups && !fullFlush[i]) {
                 stale[i][count[i]++] = {t->pa, groups, static_cast<uint32_t>(t->base)};
                 if (count[i] == kTablesAtOnce) {
                     env->flush(halves[i].asid, stale[i], count[i]);

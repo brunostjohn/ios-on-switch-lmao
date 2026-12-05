@@ -315,7 +315,8 @@ extern "C" int switch_gpu_backing_cpu_transfer_owned(switch_gpu_backing *backing
 	auto *held = const_cast<switch_gpu_cpu_lease *>(
 		switch_gpu_backing_find_lease_locked(backing, *owned));
 	const uint64_t bytes = uint64_t(backing->pages->count) << 12;
-	int result = !held || !(held->access & kNoCache) || held->offset || held->bytes != bytes ||
+	int result = !held || held->snapshot || !(held->access & kNoCache) || held->offset ||
+				     held->bytes != bytes ||
 				     ((access & kWrite) && !(held->access & kWrite)) ||
 				     !valid_range(backing, 0, bytes, access)
 			     ? -22

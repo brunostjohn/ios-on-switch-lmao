@@ -174,7 +174,7 @@ int switch_native_scanout_pitch_wait(OSObject *, SwitchNativeScanout *scanout)
 {
     ++snapshots;
     *scanout = {};
-    scanout->lease = &sourceLease;
+    scanout->lease.lease = &sourceLease;
     scanout->view.native = &sourceBacking;
     scanout->view.producer = {41, 1, SWITCH_GPU_ENGINE_GM20B, 3};
     scanout->allocation.page_count = sourceBacking.pages;
@@ -200,7 +200,7 @@ int switch_vic_scanout_place(const SwitchNativeScanout *source, const TegraVICIm
     placedTarget = destination;
     if (placeError)
         return placeError;
-    output->lease = &targetLease;
+    output->lease.lease = &targetLease;
     output->view.producer = {(uint64_t(5) << 32) + 77, 1, SWITCH_GPU_ENGINE_VIC, 161};
     return 0;
 }
@@ -329,7 +329,7 @@ struct Display {
         ++taken;
     }
 
-    bool retireSwap(const OriginalLegacySwapRequest *, bool)
+    bool retireSwap(const OriginalLegacySwapRequest *, bool, uint64_t = 0)
     {
         ++retired;
         return true;
@@ -528,7 +528,7 @@ TEST_F(VicScanout, EverySurfaceHeldDefersToTheFrameEndThatFreesOne)
 TEST_F(VicScanout, TheWindowBSurfacesTheFlipShowsAreWaitedForByTheJob)
 {
     SwitchNativeScanout shown = {};
-    shown.lease = &sourceLease;
+    shown.lease.lease = &sourceLease;
     shown.view.native = &windowB;
     shown.view.producer = {12, 1, SWITCH_GPU_ENGINE_GM20B, 4};
     display.planeSlots[2].native = &shown;
@@ -604,7 +604,7 @@ TEST_F(VicScanout, AJobOnALostSourceOrVicsOwnFailurePanics)
 TEST_F(VicScanout, AJobBehindAGoneWindowBWriterRetiresItsSwapUnshown)
 {
     SwitchNativeScanout shown = {};
-    shown.lease = &sourceLease;
+    shown.lease.lease = &sourceLease;
     shown.view.native = &windowB;
     shown.view.producer = {12, 1, SWITCH_GPU_ENGINE_GM20B, 4};
     display.planeSlots[2].native = &shown;
@@ -654,14 +654,18 @@ TEST_F(VicScanout, TheKickTriesVicAfterTheGpuCopyAndBeforeTheCpu)
 {
     const std::string source = switch_ios::test::SourceText("../NativeLegacyDisplay.cpp");
     const std::string kick = switch_ios::test::Between(source, "    void kickOnce()", "\n    }\n");
+    const std::string fallback = switch_ios::test::Between(source, "    bool kickCpuOrVicFallback(", "\n    }\n");
     const auto gpu = kick.find("offerGpuCopy(request, memory");
-    const auto vic = kick.find("if (offerVicCopy(request, surface, sourceStride, allocation, width, height, blockLog2, "
-                               "kickAt))");
-    const auto refused = kick.find("if (cpuCopyRefused(request, kickAt))");
-    const auto cpu = kick.find("sourceMapping(memory, ownedSource)");
+    const auto fall = kick.find("kickCpuOrVicFallback(");
+    const auto vic = fallback.find("if (offerVicCopy(request, surface, sourceStride, allocation, width, height, "
+                                   "blockLog2, kickAt))");
+    const auto refused = fallback.find("if (cpuCopyRefused(request, kickAt))");
+    const auto cpu = fallback.find("sourceMapping(memory, ownedSource)");
+    ASSERT_NE(gpu, std::string::npos);
+    ASSERT_NE(fall, std::string::npos);
     ASSERT_NE(vic, std::string::npos);
     ASSERT_NE(refused, std::string::npos);
-    EXPECT_LT(gpu, vic);
+    EXPECT_LT(gpu, fall);
     EXPECT_LT(vic, refused);
     EXPECT_LT(refused, cpu);
     EXPECT_THAT(source,

@@ -252,6 +252,8 @@ struct tgm_chan {
 	struct switch_gpu_timeline *timeline;
 	struct tgm_vm *vm;
 	struct tgm_tlb_chan tlb; /* the space's GPU-ordered maps this channel has invalidated for */
+	u32 bind_cap;
+	u8 bind_capped;
 	struct nvif_object user;
 	struct nvif_object obj[5];
 	struct nvif_event kill;
@@ -324,9 +326,11 @@ struct tgm_chan {
 	u32 wake_tag;
 	void (*fenced)(void *arg); /* tgm_chan_on_fence */
 	void *fenced_arg;
+#if TGM_JOB_STAMPS
+	u32 stat_done; /* the last seqno whose stamps were read (gpu_fenced.h stats_fences) */
+#endif
 #if TGM_STATS
-	u32 stat_done; /* stats: last seqno whose latency was counted, submit times by seqno */
-	u64 stat_sub_ns[CHAN_NSTAMPS];
+	u64 stat_sub_ns[CHAN_NSTAMPS]; /* stats: submit times by seqno */
 	u64 stat_sub_ptimer[CHAN_NSTAMPS];
 	u8 stat_kick[CHAN_NSTAMPS];    /* stats: what each high kick found (tgm_sched_kick) */
 	u8 stat_foreign[CHAN_NSTAMPS]; /* TGM_STAT_* per-seqno marks */
@@ -589,7 +593,10 @@ extern u64 tgm_high_end_ns, tgm_high_end_pt;
 static void present_fenced(struct tgm_chan *chan);
 static void scrub_fenced(struct tgm_chan *chan);
 void tgm_chan_ramfc_due(struct tgm_chan *chan);
-/* gpu_chan_level.c, chan_new under tgm_gpu.lock: the new channel's timeslice (high when critical) and acquire timeout */
+void tgm_chan_ramfc_kick(struct tgm_chan *chan);
+void tgm_chan_ramfc_drain(void);
+void tgm_chan_ramfc_suspend(void);
+/* gpu_chan_level.c, chan_new: the new channel's timeslice (high when critical) and acquire timeout */
 int tgm_chan_ramfc_open(struct tgm_chan *chan, int critical);
 
 static int chan_push_wait(struct tgm_chan *chan, u32 push_nr);

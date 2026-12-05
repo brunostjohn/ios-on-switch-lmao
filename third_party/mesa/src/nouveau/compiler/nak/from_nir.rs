@@ -3918,7 +3918,7 @@ impl<'a> ShaderFromNir<'a> {
                     _ => panic!("Unhandled execution scope"),
                 }
                 if let Some(mem_scope) =
-                    barrier_mem_scope(intrin.memory_scope())
+                    barrier_mem_scope(intrin.memory_scope(), modes)
                 {
                     b.push_op(OpMemBar {
                         scope: mem_scope,
@@ -4950,11 +4950,23 @@ pub(crate) fn sm_load_mem_order(access: gl_access_qualifier) -> MemOrder {
     }
 }
 
-pub(crate) fn barrier_mem_scope(scope: mesa_scope) -> Option<MemScope> {
+pub(crate) fn barrier_mem_scope(
+    scope: mesa_scope,
+    modes: nir_variable_mode,
+) -> Option<MemScope> {
+    let global_modes = nir_var_image | nir_var_mem_global | nir_var_mem_ssbo;
     match scope {
         SCOPE_NONE => None,
-        SCOPE_INVOCATION | SCOPE_SUBGROUP | SCOPE_WORKGROUP => {
-            Some(MemScope::CTA)
+        SCOPE_INVOCATION => Some(MemScope::CTA),
+        // Maxwell MEMBAR.CTA orders shared memory only; barriers covering global,
+        // SSBO, or storage-image memory require MEMBAR.GL even at subgroup or
+        // workgroup scope.
+        SCOPE_SUBGROUP | SCOPE_WORKGROUP => {
+            if (modes & global_modes) != 0 {
+                Some(MemScope::GPU)
+            } else {
+                Some(MemScope::CTA)
+            }
         }
         SCOPE_QUEUE_FAMILY | SCOPE_DEVICE => Some(MemScope::GPU),
         _ => panic!("Unhandled memory scope"),
@@ -4966,9 +4978,10 @@ pub(crate) fn barrier_needs_global_ivall(
     modes: nir_variable_mode,
     semantics: nir_memory_semantics,
 ) -> bool {
-    (modes & nir_var_mem_global) != 0
+    let global_modes = nir_var_image | nir_var_mem_global | nir_var_mem_ssbo;
+    (modes & global_modes) != 0
         && (semantics & NIR_MEMORY_ACQUIRE) != 0
-        && matches!(scope, SCOPE_QUEUE_FAMILY | SCOPE_DEVICE)
+        && !matches!(scope, SCOPE_NONE | SCOPE_INVOCATION)
 }
 
 pub fn nak_shader_from_nir<'a>(

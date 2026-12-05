@@ -84,7 +84,14 @@ bool Device::createSurfaceTexture(uint64_t surfaceId, void *base, uint64_t alloc
         surfaceRefusal = "a format, size, offset or rows its texture header does not take, or rows past the surface";
         return false;
     }
-    const bool unaligned = pooled || ((pitch | (uintptr_t(base) + offset)) & 31) || pitch < t.width * t.bpp;
+    const bool straddlesMapped = [&] {
+        if (!readsPast || readable <= mapped || offset >= mapped || !pitch)
+            return false;
+        const uint64_t row = (mapped - offset - 1) / pitch;
+        return row < t.height && offset + row * pitch + uint64_t(t.width) * t.bpp > mapped;
+    }();
+    const bool unaligned =
+        pooled || straddlesMapped || ((pitch | (uintptr_t(base) + offset)) & 31) || pitch < t.width * t.bpp;
     const bool blocks = t.blockW > 1 || t.blockH > 1;
     Texture *sampled = nullptr;
     if (unaligned) {

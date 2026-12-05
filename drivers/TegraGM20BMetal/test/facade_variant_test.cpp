@@ -296,8 +296,9 @@ void packedTestClass()
     drawsDepthWrite(device, state, compiler, 2);
 }
 
-// A state this process makes, of a Depth32Float attachment, whose record fetches: its creation makes the variant of
-// each test class a draw can take (Pass, ReadOnly, DepthWrite, StencilWrite) before it returns, so its draws ask nothing
+// A state this process makes, of a Depth32Float attachment, whose record fetches: its creation kicks off the variant of
+// each test class a draw can take (Pass, ReadOnly, DepthWrite, StencilWrite) asynchronously without blocking creation,
+// and once settled its draws ask nothing further.
 void madeTestClasses()
 {
     RenderCompiler compiler;
@@ -311,19 +312,26 @@ void madeTestClasses()
     ASSERT_TRUE(state != nil);
     __unsafe_unretained SwitchMetalPipeline *pipeline = (SwitchMetalPipeline *)state;
     ASSERT_TRUE(pipeline->_raw && !pipeline->_packed) << "the shader compiler makes the state at its creation";
+    const std::set<uint8_t> expected{uint8_t(gm20b::FragmentTests::Pass), uint8_t(gm20b::FragmentTests::ReadOnly),
+                                     uint8_t(gm20b::FragmentTests::DepthWrite),
+                                     uint8_t(gm20b::FragmentTests::StencilWrite)};
+    for (const uint8_t tests : expected) {
+        gm20b::RenderVariant forms;
+        forms.fragmentTests = tests;
+        ASSERT_NE(variantOf(pipeline, forms), nullptr) << unsigned(tests) << ": enqueued during creation";
+    }
+    ASSERT_TRUE(compiler.wait(1 + expected.size()));
     std::set<uint8_t> classes;
     for (const auto &request : compiler.captured())
         if (request.variant.fragmentTests)
             classes.insert(request.variant.fragmentTests);
-    EXPECT_EQ(classes, (std::set<uint8_t>{uint8_t(gm20b::FragmentTests::Pass), uint8_t(gm20b::FragmentTests::ReadOnly),
-                                          uint8_t(gm20b::FragmentTests::DepthWrite),
-                                          uint8_t(gm20b::FragmentTests::StencilWrite)}));
+    EXPECT_EQ(classes, expected);
     for (const uint8_t tests : classes) {
         gm20b::RenderVariant forms;
         forms.fragmentTests = tests;
         gm20b::Variant<gm20b::Pipeline> *variant = variantOf(pipeline, forms);
         ASSERT_NE(variant, nullptr) << unsigned(tests);
-        EXPECT_EQ(variant->state(), State::Ready) << unsigned(tests) << ": made before its creation returned";
+        EXPECT_TRUE(ready(*variant)) << unsigned(tests) << ": settled asynchronously";
     }
     drawsDepthWrite(device, state, compiler, compiler.captured().size());
 }
@@ -434,13 +442,15 @@ void depth16StencilTestClasses()
     ASSERT_TRUE(state != nil);
     __unsafe_unretained SwitchMetalPipeline *pipeline = (SwitchMetalPipeline *)state;
     ASSERT_TRUE(pipeline->_raw);
+    using gm20b::FragmentTests;
+    const std::set<uint8_t> expected{uint8_t(FragmentTests::Pass), uint8_t(FragmentTests::ReadOnly),
+                                     uint8_t(FragmentTests::DepthWrite), uint8_t(FragmentTests::StencilWrite)};
+    ASSERT_TRUE(compiler.wait(1 + expected.size()));
     std::set<uint8_t> classes;
     for (const auto &request : compiler.captured())
         if (request.variant.fragmentTests)
             classes.insert(request.variant.fragmentTests);
-    using gm20b::FragmentTests;
-    EXPECT_EQ(classes, (std::set<uint8_t>{uint8_t(FragmentTests::Pass), uint8_t(FragmentTests::ReadOnly),
-                                          uint8_t(FragmentTests::DepthWrite), uint8_t(FragmentTests::StencilWrite)}));
+    EXPECT_EQ(classes, expected);
     const auto programOf = [&](FragmentTests tests) {
         gm20b::RenderVariant forms;
         forms.fragmentTests = uint8_t(tests);

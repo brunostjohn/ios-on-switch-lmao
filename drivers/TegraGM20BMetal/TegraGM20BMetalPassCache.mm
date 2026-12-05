@@ -10,7 +10,9 @@
 #include "attachment_target.h"
 #include "format_standin.h"
 #include "objc_layout.h"
+#include "plain_rows.h"
 #include "xr.h"
+#include "xr_pools.h"
 
 namespace {
 
@@ -207,9 +209,13 @@ bool descriptorHasCounters(const Layout &l, const uint8_t *base, bool &valid)
         valid = false;
         return false;
     }
+    const auto *sbase = static_cast<const uint8_t *>(samples) + l.samplesAt;
+    const uintptr_t any = readPod<uintptr_t>(sbase, 0) | readPod<uintptr_t>(sbase, sizeof(void *)) |
+                          readPod<uintptr_t>(sbase, 2 * sizeof(void *)) | readPod<uintptr_t>(sbase, 3 * sizeof(void *));
+    if (__builtin_expect(any == 0, 1))
+        return false;
     for (size_t i = 0; i < 4; i++) {
-        void *sample =
-            readPod<void *>(static_cast<const uint8_t *>(samples), l.samplesAt + ptrdiff_t(i * sizeof(void *)));
+        void *sample = readPod<void *>(sbase, ptrdiff_t(i * sizeof(void *)));
         if (!sample)
             continue;
         if (object_getClass((__bridge id)sample) != l.sample) {
@@ -270,10 +276,27 @@ bool readAttachmentPod(const Layout &l, const uint8_t *att, size_t kind, SwitchM
     return true;
 }
 
+bool passTextureSimple(__unsafe_unretained SwitchMetalTexture *x)
+{
+    uint8_t state = x->_passSimple.load(std::memory_order_relaxed);
+    if (__builtin_expect(state != 0, 1))
+        return state == 1;
+    const gm20b::Texture &raw = x->_raw;
+    const bool simple = x->_gm20bOk && raw.renderable && !raw.zeta && !raw.planar && !raw.ycbcr && raw.blockW <= 1 &&
+                        raw.blockH <= 1 && raw.format != 263 && !raw.rotation && !raw.memoryless && raw.samples == 1 &&
+                        !raw.sampled && !raw.standIn && !raw.xrPlanes && !raw.texelRows && !raw.planarStandIn &&
+                        raw.nativePlane == ~0u && raw.type != gm20b::fx::kTexOneDBuffer &&
+                        gm20b::xrForm(raw.format) == gm20b::XrForm::None && !x->_movableBytes && !gm20bFormatTarget(x) &&
+                        !gm20b::plainRowsPooled(raw) && !gm20b::xrPlanesOverlap(raw);
+    state = simple ? 1 : 2;
+    x->_passSimple.store(state, std::memory_order_relaxed);
+    return simple;
+}
+
 }  // namespace
 
 bool gm20bPassReadFast(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsafe_unretained MTLRenderPassDescriptor *d,
-                       __unsafe_unretained SwitchMetalRenderEncoder *e, SwitchMetalPass &facts)
+                       __unsafe_unretained SwitchMetalRenderEncoder *e, SwitchMetalPass &facts, bool *directOkOut)
 {
     const Layout &l = layout();
     if (!l.fastOk || !d || object_getClass(d) != l.descriptor)
@@ -292,20 +315,120 @@ bool gm20bPassReadFast(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsaf
     if (visPtr && !gm20bAsBuffer((__bridge id)visPtr))
         return false;
 
-    SwitchMetalPass out{};
+    // Fast path for the common single plain color attachment pass (no other color slots, depth/stencil, or visibility).
+    const auto *att0 = static_cast<const uint8_t *>(readPod<void *>(array, l.slotAt[0]));
+    if (__builtin_expect(att0 != nullptr && visPtr == nullptr, 1)) {
+        const uintptr_t others = reinterpret_cast<uintptr_t>(readPod<void *>(array, l.slotAt[1])) |
+                                 reinterpret_cast<uintptr_t>(readPod<void *>(array, l.slotAt[2])) |
+                                 reinterpret_cast<uintptr_t>(readPod<void *>(array, l.slotAt[3])) |
+                                 reinterpret_cast<uintptr_t>(readPod<void *>(array, l.slotAt[4])) |
+                                 reinterpret_cast<uintptr_t>(readPod<void *>(array, l.slotAt[5])) |
+                                 reinterpret_cast<uintptr_t>(readPod<void *>(array, l.slotAt[6])) |
+                                 reinterpret_cast<uintptr_t>(readPod<void *>(array, l.slotAt[7])) |
+                                 reinterpret_cast<uintptr_t>(readPod<void *>(array, l.slotAt[8])) |
+                                 reinterpret_cast<uintptr_t>(readPod<void *>(array, l.slotAt[9]));
+        if (__builtin_expect(others == 0 && object_getClass((__bridge id)(const void *)att0) == l.attachment[0], 1)) {
+            void *texPtr = readPod<void *>(att0, l.textureAt[0]);
+            __unsafe_unretained SwitchMetalTexture *x = texPtr ? gm20bAsTexture((__bridge id)texPtr) : nil;
+            if (__builtin_expect(x != nil && readPod<void *>(att0, l.resolveTextureAt[0]) == nullptr &&
+                                     (readPod<uint64_t>(att0, l.levelAt[0]) | readPod<uint64_t>(att0, l.sliceAt[0]) |
+                                      readPod<uint64_t>(att0, l.depthPlaneAt[0])) == 0 &&
+                                     passTextureSimple(x),
+                                 1)) {
+                const MTLLoadAction load = MTLLoadAction(readPod<uint64_t>(att0, l.loadActionAt[0]));
+                const MTLStoreAction store = MTLStoreAction(readPod<uint64_t>(att0, l.storeActionAt[0]));
+                facts.color[0] = {(id<MTLTexture>)x, 0, 0, load, store, readPod<MTLClearColor>(att0, l.clearColorAt),
+                                  nil,               0, 0};
+                for (unsigned c = 1; c < 8; c++) {
+                    facts.color[c].texture = nil;
+                    facts.color[c].resolve = nil;
+                }
+                facts.depth = nil;
+                facts.depthSlice = 0;
+                facts.depthLoad = MTLLoadActionClear;
+                facts.stencilLoad = MTLLoadActionClear;
+                facts.zetaAspects = 0;
+                facts.zeta[0].texture = nil;
+                facts.zeta[1].texture = nil;
+                facts.depthResolve = nil;
+                facts.depthFilter = 0;
+                facts.stencilResolve = nil;
+                facts.stencilPick = {};
+                facts.depthResolveLevel = 0;
+                facts.depthResolveSlice = 0;
+                facts.stencilResolveLevel = 0;
+                facts.stencilResolveSlice = 0;
+                facts.clearDepth = 1.0;
+                facts.clearStencil = 0;
+                facts.width = NSUInteger(readPod<uint64_t>(base, l.rtWidthAt));
+                facts.height = NSUInteger(readPod<uint64_t>(base, l.rtHeightAt));
+                facts.layers = 1;
+                facts.positions.count = 0;
+                facts.compressed = 0;
+                facts.colorMask = 1;
+                facts.testsHiddenZeta = false;
+                facts.shaderTestsDepth = false;
+                facts.testsStencil = false;
+                facts.xrPlaneBinds = false;
+                facts.continues = false;
+                gm20bRetainTexture(cb, x);
+                if (x->_surface && !x->_gpuWrites.load(std::memory_order_relaxed))
+                    declareGpuWrites(x);
+                e->_visibility = nil;
+                e->_visibilityAccumulate = false;
+                e->_formats[0] = x->_raw.format;
+                e->_count = 1;
+                e->_zeta = 0;
+                e->_samples = 1;
+                e->_turn = 0;
+                if (directOkOut)
+                    *directOkOut = (store == MTLStoreActionStore || store == MTLStoreActionDontCare);
+                return true;
+            }
+        }
+    }
+
+    facts.colorMask = 0;
+    facts.compressed = 0;
+    facts.depth = nil;
+    facts.depthSlice = 0;
+    facts.zeta[0].texture = nil;
+    facts.zeta[1].texture = nil;
+    facts.depthResolve = nil;
+    facts.depthFilter = 0;
+    facts.stencilResolve = nil;
+    facts.stencilPick = {};
+    facts.depthResolveLevel = 0;
+    facts.depthResolveSlice = 0;
+    facts.stencilResolveLevel = 0;
+    facts.stencilResolveSlice = 0;
+    facts.positions.count = 0;
+    facts.testsHiddenZeta = false;
+    facts.shaderTestsDepth = false;
+    facts.testsStencil = false;
+    facts.xrPlaneBinds = false;
+    facts.continues = false;
+
     uint32_t formats[8] = {};
     uint32_t count = 0, zetaFmt = 0, colorSamples = 0;
     bool anyTurn = false;
+    bool directOk = visPtr == nullptr;
 
     for (unsigned c = 0; c < 8; c++) {
         const auto *att = static_cast<const uint8_t *>(readPod<void *>(array, l.slotAt[c]));
-        if (!att)
+        if (!att) {
+            facts.color[c].texture = nil;
+            facts.color[c].resolve = nil;
             continue;
+        }
         if (object_getClass((__bridge id)(const void *)att) != l.attachment[0])
             return false;
         void *texPtr = readPod<void *>(att, l.textureAt[0]);
-        if (!texPtr)
+        if (!texPtr) {
+            facts.color[c].texture = nil;
+            facts.color[c].resolve = nil;
             continue;
+        }
         __unsafe_unretained SwitchMetalTexture *x = gm20bAsTexture((__bridge id)texPtr);
         if (!x)
             return false;
@@ -321,14 +444,17 @@ bool gm20bPassReadFast(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsaf
         if (raw.rotation && (level || raw.samples > 1))
             return false;
         const bool standsIn = gm20bFormatTarget(x);
+        bool wholeView = false;
         if (level) {
             gm20b::Texture part;
             if (raw.type != gm20b::fx::kTexTwoD || raw.samples > 1 || x->_viewPart || !raw.chain ||
                 level >= raw.chain->layout.levels || level >= x->_descriptor.mipmapLevelCount ||
                 !gm20bAttachmentPart(x, uint32_t(level), 0, part))
                 return false;
-        } else if (!(raw.renderable || raw.shadowTarget || standsIn || gm20bWholeViewTarget(x))) {
-            return false;
+        } else if (!(raw.renderable || raw.shadowTarget || standsIn)) {
+            wholeView = gm20bWholeViewTarget(x);
+            if (!wholeView)
+                return false;
         }
         anyTurn |= raw.rotation != 0;
         if (colorSamples && raw.samples != colorSamples)
@@ -347,10 +473,16 @@ bool gm20bPassReadFast(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsaf
             else if (store == MTLStoreActionStoreAndMultisampleResolve)
                 store = MTLStoreActionMultisampleResolve;
         }
-        out.colorMask |= uint8_t(1u << c);
-        out.color[c] = {(id<MTLTexture>)x, NSUInteger(level), 0, load, store, clear, nil, 0, 0};
+        if (directOkOut && directOk &&
+            (level != 0 || raw.rotation != 0 || (store != MTLStoreActionStore && store != MTLStoreActionDontCare) ||
+             raw.nativePlane != ~0u || raw.sampled || raw.standIn || raw.xrPlanes || raw.texelRows ||
+             raw.planarStandIn || standsIn || wholeView || gm20b::plainRowsPooled(raw) || gm20b::xrPlanesOverlap(raw) ||
+             raw.type == gm20b::fx::kTexOneDBuffer))
+            directOk = false;
+        facts.colorMask |= uint8_t(1u << c);
+        facts.color[c] = {(id<MTLTexture>)x, NSUInteger(level), 0, load, store, clear, nil, 0, 0};
         if (gm20b::xrForm(raw.format) != gm20b::XrForm::None && raw.comptags)
-            out.compressed |= uint8_t(1u << c);
+            facts.compressed |= uint8_t(1u << c);
         formats[c] = raw.planarStandIn ? raw.planarStandIn->format
                      : standsIn        ? gm20b::formatStandIn(raw.format)
                                        : raw.format;
@@ -368,7 +500,7 @@ bool gm20bPassReadFast(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsaf
     __unsafe_unretained SwitchMetalTexture *sx = sTexPtr ? gm20bAsTexture((__bridge id)sTexPtr) : nil;
     if ((dTexPtr && !dx) || (sTexPtr && !sx))
         return false;
-    out.zetaAspects = (dx ? 1u : 0u) | (sx ? 2u : 0u);
+    facts.zetaAspects = (dx ? 1u : 0u) | (sx ? 2u : 0u);
     MTLLoadAction dLoad = dAtt ? MTLLoadAction(readPod<uint64_t>(dAtt, l.loadActionAt[1])) : MTLLoadActionClear;
     MTLStoreAction dStore = dAtt ? MTLStoreAction(readPod<uint64_t>(dAtt, l.storeActionAt[1])) : MTLStoreActionDontCare;
     double clearDepth = dAtt ? readPod<double>(dAtt, l.clearDepthAt) : 1.0;
@@ -420,49 +552,56 @@ bool gm20bPassReadFast(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsaf
                     sStore = MTLStoreActionDontCare;
             }
         }
-        out.depth = (id<MTLTexture>)zx;
-        out.zeta[0] = {(id<MTLTexture>)dx, 0, 0, dLoad, dStore, false, 0};
-        out.zeta[1] = {(id<MTLTexture>)sx, 0, 0, sLoad, sStore, false, 0};
+        if (directOkOut && directOk &&
+            (zx->_raw.format == MTLPixelFormatDepth16Unorm ||
+             (dx && dStore != MTLStoreActionStore && dStore != MTLStoreActionDontCare) ||
+             (sx && sStore != MTLStoreActionStore && sStore != MTLStoreActionDontCare)))
+            directOk = false;
+        facts.depth = (id<MTLTexture>)zx;
+        facts.zeta[0] = {(id<MTLTexture>)dx, 0, 0, dLoad, dStore, false, 0};
+        facts.zeta[1] = {(id<MTLTexture>)sx, 0, 0, sLoad, sStore, false, 0};
         zetaFmt = zx->_raw.format;
         if (!colorSamples)
             colorSamples = zx->_raw.samples;
     } else if (!colorSamples && l.hasDefaultRasterSampleCount) {
         colorSamples = uint32_t(readPod<uint64_t>(base, l.defaultRasterSampleCountAt));
     }
-    out.depthLoad = dLoad;
-    out.stencilLoad = sLoad;
-    out.clearDepth = clearDepth;
-    out.clearStencil = clearStencil;
-    out.width = NSUInteger(readPod<uint64_t>(base, l.rtWidthAt));
-    out.height = NSUInteger(readPod<uint64_t>(base, l.rtHeightAt));
-    out.layers = 1;
+    facts.depthLoad = dLoad;
+    facts.stencilLoad = sLoad;
+    facts.clearDepth = clearDepth;
+    facts.clearStencil = clearStencil;
+    facts.width = NSUInteger(readPod<uint64_t>(base, l.rtWidthAt));
+    facts.height = NSUInteger(readPod<uint64_t>(base, l.rtHeightAt));
+    facts.layers = 1;
     uint8_t turn = 0;
     if (anyTurn) {
-        if (rotatedPassRefusal(out) != gm20b::RotatedRefusal::None)
+        if (rotatedPassRefusal(facts) != gm20b::RotatedRefusal::None)
             return false;
-        turn = passTurn(out);
+        turn = passTurn(facts);
     }
 
-    for (uint8_t mask = out.colorMask; mask; mask &= uint8_t(mask - 1)) {
-        __unsafe_unretained SwitchMetalTexture *x = (SwitchMetalTexture *)out.color[__builtin_ctz(mask)].texture;
-        gm20bRetainObject(cb, x);
+    for (uint8_t mask = facts.colorMask; mask; mask &= uint8_t(mask - 1)) {
+        __unsafe_unretained SwitchMetalTexture *x = (SwitchMetalTexture *)facts.color[__builtin_ctz(mask)].texture;
+        gm20bRetainTexture(cb, x);
         if (x->_surface && !x->_gpuWrites.load(std::memory_order_relaxed))
             declareGpuWrites(x);
     }
     if (dx)
-        gm20bRetainObject(cb, dx);
+        gm20bRetainTexture(cb, dx);
     if (sx && sx != dx)
-        gm20bRetainObject(cb, sx);
+        gm20bRetainTexture(cb, sx);
     e->_visibility = (__bridge id<MTLBuffer>)visPtr;
     if (visPtr)
         gm20bRetain(cb, e->_visibility);
     e->_visibilityAccumulate = l.hasVisResultType && readPod<int64_t>(base, l.visResultTypeAt) != 0;
-    std::copy(std::begin(formats), std::end(formats), e->_formats);
+    for (uint32_t i = 0; i < count; ++i)
+        e->_formats[i] = formats[i];
     e->_count = count;
     e->_zeta = zetaFmt;
     e->_samples = std::max(colorSamples, 1u);
     e->_turn = turn;
-    facts = out;
+    if (directOkOut)
+        *directOkOut = directOk && turn == 0;
     return true;
 }
 

@@ -230,7 +230,8 @@ void SwitchAudio::tegraStart()
     switch_mmio_write32(adma, CH_CMD, 1);
     switch_mmio_write32(adma, GLOBAL_CG, 7);
     __atomic_store_n(&ahubActive, true, __ATOMIC_RELEASE);
-    const uint64_t prefillTicks = (static_cast<uint64_t>(kAhubFifoPrefillFrames) * control->ticks_per_frame_q32) >> 32;
+    const uint64_t linkTicksQ32 = switch_audio_clock_ticks_per_frame_q32(hz, 38400000, *clock);
+    const uint64_t prefillTicks = (static_cast<uint64_t>(kAhubFifoPrefillFrames) * linkTicksQ32) >> 32;
     publishHwAnchor(0, anchorHost > prefillTicks ? anchorHost - prefillTicks : 0, true);
 
     periods[kChOut] = 0;

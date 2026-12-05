@@ -43,18 +43,18 @@ public:
     };
 
     // Published for every reader (an entry already under `name` retired once this one is in)
-    Put put(const gm20b::Digest &name, const std::string &entry);
+    Put put(const gm20b::Digest &name, const std::string &entry, uint64_t *writtenGen = nullptr);
     // `entry` of content `key` under the candidate of `name` that find(name, key) gives, `at` the one taken. Chosen and
     // written under one lock, so two contents compiled at once under one name each keep an entry. `keep`: an entry of
     // `key` already there that it answers true for stays, decided under the same lock.
     Put put(const gm20b::Digest &name, const gm20b::CacheKey &key, const std::string &entry, gm20b::Digest &at,
-            const std::function<bool(const std::string &held)> &keep = nullptr);
+            const std::function<bool(const std::string &held)> &keep = nullptr, uint64_t *writtenGen = nullptr);
     // Each program slot of a page or more that the record or kernel `entry` of `key` holds (record.h programSlot,
     // compute_slot.h computeSlot), published ahead of the entry as an entry of its own pages (program_pages.h
     // programSlotEntryBytes) under its programSlotName: a client that takes the entry runs those slots in place from its
     // mapping of the store. A slot the store holds already is left out. Full: a slot found no room (makeRoom, then put
     // the slots again).
-    Put putProgramSlots(const gm20b::CacheKey &key, const std::string &entry);
+    Put putProgramSlots(const gm20b::CacheKey &key, const std::string &entry, uint64_t *writtenGen = nullptr);
     // The store written again with its newest entries in half of it via a shadow file (reads and puts stay live on the
     // old mapping during disk rewrite + fsync, with concurrent deltas replayed under lock_ at atomic rename+swap).
     bool makeRoom(std::string &error);
@@ -77,11 +77,19 @@ public:
         return writer_.mappedBytes();
     }
 
-    void mapping(const uint8_t *&base, uint64_t &bytes) const
+    void mapping(const uint8_t *&base, uint64_t &bytes, uint64_t *gen = nullptr) const
     {
         std::lock_guard<std::mutex> l(lock_);
         base = writer_.base();
         bytes = writer_.mappedBytes();
+        if (gen)
+            *gen = mappingGen_;
+    }
+
+    uint64_t mappingGen() const
+    {
+        std::lock_guard<std::mutex> l(lock_);
+        return mappingGen_;
     }
 
     std::string path() const
@@ -114,6 +122,7 @@ private:
     std::mutex persistLock_;
     mutable std::mutex lock_;
     switch_seed_pack::StoreWriter writer_;
+    uint64_t mappingGen_ = 0;
     bool compacting_ = false;
     std::vector<Delta> delta_;
     std::string path_;

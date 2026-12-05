@@ -32,6 +32,11 @@ void SwitchMetalRangeEncode::shadowCopies(const std::vector<const void *> &back,
 
 void SwitchMetalRangeEncode::beginKernelShadows(size_t encoderAt)
 {
+    if (__builtin_expect(!cb_->_plan.begin(encoderAt).hasSurfaceSlots, 1)) {
+        encoderShadows_ = false;
+        encoderTracked_ = false;
+        return;
+    }
     encoderUses_.clear();
     for (size_t at = encoderAt; at < cb_->_plan.encoderEnd(encoderAt); ++at) {
         if (cb_->_plan.operation(at).op != OpDispatch || !cb_->_plan.dispatch(at).surfaceSlots)
@@ -41,8 +46,13 @@ void SwitchMetalRangeEncode::beginKernelShadows(size_t encoderAt)
         encoderUses_.insert(encoderUses_.end(), dispatchUses_.begin(), dispatchUses_.end());
     }
     dispatchUses_.clear();  // a dispatch of an encoder no use is tracked in brings none of these to the planner
+    if (__builtin_expect(encoderUses_.empty(), 1)) {
+        encoderShadows_ = false;
+        encoderTracked_ = false;
+        return;
+    }
     kernelShadows_.begin(encoderUses_.data(), encoderUses_.size());
-    encoderShadows_ = !encoderUses_.empty();
+    encoderShadows_ = true;
     encoderTracked_ = std::any_of(encoderUses_.begin(), encoderUses_.end(),
                                   [](const gm20b::KernelUse &u) {
                                       return u.shadowed;

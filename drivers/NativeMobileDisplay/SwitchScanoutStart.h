@@ -4,8 +4,12 @@ void presentEntry(int i)
 {
     if (presentedByCompletion(i))
         return;
-    const bool mayReplace = ring.pending == kNoBuffer || sameLayout(i, ring.pending);
+    const bool pendingMerged = ring.pending != kNoBuffer && entryPendingSeq[ring.pending] &&
+                               entrySeq[ring.pending] > entryPendingSeq[ring.pending];
+    const bool mayReplace =
+        ring.pending == kNoBuffer || (sameLayout(i, ring.pending) && !pendingMerged && !planeBlocksUiReplace());
     const TegraScanoutRing::Ready how = ring.ready(i, mayReplace);
+    publishDirectSlotPins();
     entrySeq[i] = entryPendingSeq[i] = seqOf(flipRequest);
     // r18-planes: the window B change of the swap this frame shows goes out with it (writeFlip), now or at the latch
     // that releases a held frame.
@@ -66,6 +70,7 @@ void startRotation(int target = kNoBuffer)
     underflowRun = 0;
     if (doubleBuffer && !entryPrepared) {
         ring.ready(target);
+        publishDirectSlotPins();
         entrySeq[target] = seqOf(flipRequest);
         entryPendingSeq[target] = entrySeq[target];
         markFlip(target);
@@ -137,15 +142,19 @@ void checkRotation()
             const int asked = ring.pending;
             const int replaced = ring.superseded;
             ring.latch(surfaceIndex(start), false);
+            publishDirectSlotPins();
             releaseIdleDirectReads();
             if (replaced != kNoBuffer)
                 ++stReplaced;
             const uint64_t stamp = __atomic_load_n(&feStamp, __ATOMIC_ACQUIRE);
+            entryShownAt[asked] = stamp;
 #if defined(SWITCH_DISPLAY_NO_FRAME_MARKS)
             notePresent(stamp, frameEnds - flipRequested, asked);
 #else
             notePresent(stamp, frameEnds - flipRequested, marks[asked]);
 #endif
+            if (entryPendingSeq[asked] && entryPendingSeq[asked] < entrySeq[asked])
+                observeLatchedSeq(entryPendingSeq[asked], stamp);
             retireThrough(entrySeq[asked], stamp);  // r18-planes: retiring at the latch from the first frame on
             flipLatched();
         }

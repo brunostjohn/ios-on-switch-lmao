@@ -92,6 +92,11 @@ template <typename Mask> inline void addSlot(Mask &mask, uint32_t slot)
     SlotMaskWords<Mask>::word(mask, slot / 32) |= 1u << slot % 32;
 }
 
+template <typename Mask> inline void clearSlot(Mask &mask, uint32_t slot)
+{
+    SlotMaskWords<Mask>::word(mask, slot / 32) &= ~(1u << slot % 32);
+}
+
 template <typename Mask> inline Mask oneSlot(uint32_t slot)
 {
     Mask mask{};

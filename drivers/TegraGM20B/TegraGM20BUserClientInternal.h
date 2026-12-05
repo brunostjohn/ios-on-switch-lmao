@@ -228,7 +228,6 @@ void kickSpareWork();
 bool reclaimParkedStep(bool pressure, bool room);
 bool parkedPoolEnsure();
 bool parkedPoolPush(SwitchGpuParkedNode *node, bool countStat);
-bool parkedNotifyDemand(uint64_t bytes);
 bool parkedHasAny();
 IOOptionBits boMapOptions(bool coherent, bool system, bool fullView, bool readOnly, uint64_t bytes);
 #if TGM_STATS
@@ -374,7 +373,10 @@ class AGXDeviceUserClient : public IOUserClient
 		uint8_t kind, vol;
 		uint32_t
 			epoch;  // a pending binding's: the bind epoch released once its PTEs are in
+		uint32_t submitWaitMask;
+		uint64_t submitWaitGen;
 		bool unmapped;  // its install failed: logged once, tried again at each retirement
+		bool unsealed;
 	};
 
 	struct Binding {
@@ -476,6 +478,7 @@ class AGXDeviceUserClient : public IOUserClient
 	SwitchGpuMethodGate methods_;
 	JobScratch channelJobs_[kMaxChannels] = {};
 	alignas(64) IOLock *submitLocks_[kMaxChannels] = {};
+	alignas(64) uint64_t submitActive_[kMaxChannels] = {};
 	SwitchGpuSubmitGate submitGate_;
 	CpuLease *cpuLeases_ = nullptr;
 	CpuLease *freeCpuLeases_ = nullptr;
@@ -509,11 +512,12 @@ class AGXDeviceUserClient : public IOUserClient
 	using BindingTable = SwitchGpuBindingTable<Bo, KernelMemory>;
 	BindingTable bindTable_;
 
-	// What left the BO index and the bindings, to give back once no SubmitJob can hold it (passSubmitters)
+	// What left the BO index, bindings, and resource sets, to give back once no SubmitJob can hold it (passSubmitters)
 	struct Left {
 		Bo *bos;
 		BoIndex::Table *indexes;
 		BindingTable::Snapshot *bindings;
+		switch_gpu_resource_set *sets;
 	};
 
 	Left left_ = {};  // lock_: for releaseCall_
@@ -549,8 +553,15 @@ class AGXDeviceUserClient : public IOUserClient
 	switch_gpu_backing *promiseSurfaces_[TegraGM20BMaxPromises][TegraGM20BMaxPromiseUses] = {};
 	uint8_t promiseSurfaceCount_[TegraGM20BMaxPromises] = {};
 	uint32_t promisesKept_ = 0;
+
+	struct L2FlushBatch {
+		AGXDeviceUserClient *client;
+		RetiredBinding *ready;
+	};
+
+	uint32_t pendingL2Flushes_ = 0;
 	uint32_t retiredCount_ = 0, retireRemaining_ = 0, retirementPending_ = 0,
-		 retirementStopped_ = 0;
+		 submitRetireWaitMask_ = 0, retirementStopped_ = 0;
 	uint64_t retirementEpoch_ = 0, retireScanEpoch_ = 0;
 	Mapping *maps_ = nullptr;  // under lock_
 	Binding *binds_ = nullptr;
@@ -586,6 +597,7 @@ class AGXDeviceUserClient : public IOUserClient
 	// reads the binds without taking it again
 	thread_t hangHolder_ = nullptr;
 	switch_gpu_resource_set *sets_[TegraGM20BMaxResourceSets] = {};
+	bool setSlotReserved_[TegraGM20BMaxResourceSets] = {};
 	// atomic: each site's refusals, for its line's rate bound, and the lines written
 	uint32_t refusals_[size_t(SwitchGpuRefusal::Count)] = {};
 	uint32_t refusalLines_ = 0;
@@ -601,9 +613,13 @@ class AGXDeviceUserClient : public IOUserClient
 	void accountRelease(Bo *bo);
 	void drainResources();
 	void retireBatch();
+	void finishRetiredLocked(RetiredBinding *ready);
+	static void l2FlushDone(void *arg, int status);
 	void retireChannels();
 	void scheduleRetirement();
-	bool bindingIdle(const RetiredBinding *binding) const;
+	void snapshotBindingSlotLocked(RetiredBinding *record, uint32_t slot) const;
+	void sealRetiredLocked(uint64_t publishedGen);
+	bool bindingIdle(RetiredBinding *binding);
 	void takeRetiredOverlaps(uint64_t va, uint64_t bytes);
 	void retire(RetiredBinding *record);
 	IOReturn cutOverlaps(uint64_t va, uint64_t range, bool now, bool replace,
@@ -639,7 +655,6 @@ class AGXDeviceUserClient : public IOUserClient
 	void releaseLeft();
 	static void releaseWork(thread_call_param_t, thread_call_param_t);
 	IOReturn publishBo(Bo *bo, bool mapped);
-	bool bindCuts(const TegraGM20BAbiVmBind *in, uint32_t count);
 	static bool bindingIs(const Binding &binding, const TegraGM20BAbiBindOp &op, const Bo *bo);
 	IOReturn bindOp(const TegraGM20BAbiBindOp &op, bool &changed);
 	const uint32_t *pushView(uint64_t va, uint64_t bytes,
@@ -692,6 +707,7 @@ class AGXDeviceUserClient : public IOUserClient
 	static bool reserveJob(JobScratch &job, uint32_t uses);
 	static void freeJob(JobScratch &job);
 	IOReturn vmBind(const TegraGM20BAbiVmBind *in, uint32_t count);
+	void ensurePitchRowsLocked(const TegraGM20BAbiVmBind *in, uint32_t count);
 	IOReturn channelCreate(const TegraGM20BAbiChannelCreate *in,
 			       TegraGM20BAbiChannelCreateReply *out);
 	IOReturn channelDestroy(const TegraGM20BAbiChannel *in);
@@ -710,9 +726,6 @@ class AGXDeviceUserClient : public IOUserClient
 	IOReturn setPriority(const TegraGM20BAbiPriority &asked, TegraGM20BAbiPriorityReply *reply);
 	IOReturn resourceSetCreate(const TegraGM20BAbiResourceSetCreate *in,
 				   TegraGM20BAbiResourceSetCreateReply *out);
-	IOReturn attachSet(const TegraGM20BAbiResourceSetCreate *in, TegraGM20BAbiSurfaceUse *uses,
-			   switch_gpu_set_member *members, TegraGM20BAbiResourceSetCreateReply *out,
-			   uint32_t &refusedAt, SwitchGpuRefusalNote &why);
 	IOReturn resourceSetRelease(const TegraGM20BAbiResourceSetRelease *in);
 	IOReturn submitJob(const TegraGM20BAbiSubmitAddress *in, TegraGM20BAbiExecReply *out);
 	IOReturn takeJob(const TegraGM20BAbiSubmitAddress *in, TegraGM20BAbiExecReply *out,
@@ -746,6 +759,12 @@ class AGXDeviceUserClient : public IOUserClient
 	bool reenterSubmitGate(uint32_t slot, JobScratch &job);
 	uint32_t collectSiblings(const switch_gpu_resource_set *set, uint32_t slot,
 				 switch_gpu_sibling_wait *siblings) const;
+	IOReturn reenterJobAfterPrepare(uint32_t slot, tgm_chan *chan, const TegraGM20BAbiJob &head,
+					JobScratch &job, switch_gpu_resource_set *set,
+					const BindingTable::Snapshot *bindSnap,
+					uint64_t snapBindGen, uint64_t snapBoGen,
+					switch_gpu_sibling_wait *siblings, uint32_t &siblingCount,
+					SwitchGpuRefusalNote &why);
 	IOReturn runJob(const SwitchGpuJobRecord &record, JobScratch &job,
 			TegraGM20BAbiExecReply *out, SwitchGpuRefusalNote &why);
 	IOReturn runJobUses(const SwitchGpuJobRecord &record, JobScratch &job,

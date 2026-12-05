@@ -10,6 +10,8 @@ struct nvkm_device;
 
 /* Once, after the FIFO exists (M2): every runlist is built interleaved from then on. */
 void tgm_sched_init(struct nvkm_device *device);
+void tgm_sched_suspend(void);
+void tgm_sched_resume(void);
 /* A channel's runlist level (TegraGM20BSchedPolicy.h enum tgm_level): the compositor's channels are high, a
  * runningboardd role sets an app's background or foreground. A change rebuilds the runlist, so the host sees it at once. */
 void tgm_sched_level(struct nvkm_device *device, unsigned int chid, unsigned int to);

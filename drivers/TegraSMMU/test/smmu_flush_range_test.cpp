@@ -88,6 +88,9 @@ protected:
         gRegisters.clear();
         gRegisters[kPtcFlushHi] = 3;  // whatever wrote it last
         gUnlocked = 0;
+        switch_test_spinlock_ops = 0;
+        switch_test_max_spinlock_ops = 0;
+        switch_test_spinlock_acquires = 0;
         switch_test_under_spinlock.clear();
     }
 
@@ -155,6 +158,33 @@ TEST_F(SmmuFlushRange, AThreePointEightMiBFramebufferStaysTargetedWithoutGlobalP
     EXPECT_EQ(ptcAll, 0u) << "a 720p framebuffer must never trigger global PTC_FLUSH_ALL";
     EXPECT_EQ(ptcAddr, 113u);
     EXPECT_EQ(tlbSection, 2u);
+    EXPECT_LE(switch_test_max_spinlock_ops, 20u)
+        << "targeted 720p flush must chunk PTC writes to bound MC spinlock hold time";
+    EXPECT_GT(switch_test_spinlock_acquires, 1u);
+}
+
+TEST_F(SmmuFlushRange, FlushTablesChunksSpinlockHoldsToBoundedMmioWrites)
+{
+    const switch_smmu_table_flush fullTable = {0x90001000ULL, ~0ULL, 0x10000000u};
+    switch_smmu_flush_tables(kAsid, &fullTable, 1);
+
+    unsigned ptcAll = 0, ptcAddr = 0, tlbSection = 0;
+    for (const Event &e : mcAccesses()) {
+        if (e.kind == "write" && e.at == kPtcFlush) {
+            if (e.value & 1u)
+                ++ptcAddr;
+            else
+                ++ptcAll;
+        }
+        if (e.kind == "write" && e.at == kTlbFlush && (e.value & 3u) == kSectionMatch)
+            ++tlbSection;
+    }
+    EXPECT_EQ(ptcAll, 0u);
+    EXPECT_EQ(ptcAddr, 128u);
+    EXPECT_EQ(tlbSection, 1u);
+    EXPECT_EQ(gUnlocked, 0u);
+    EXPECT_LE(switch_test_max_spinlock_ops, 20u);
+    EXPECT_GE(switch_test_spinlock_acquires, 8u);
 }
 
 // 1280 entries (5 MiB = 160 PTC lines > 128): collapses to whole-PTC + whole-ASID TLB flush.
@@ -438,6 +468,8 @@ uint32_t switch_mmio_model_read32(uintptr_t address)
 {
     if (!switch_test_spinlocks_held)
         ++gUnlocked;
+    else
+        ++switch_test_spinlock_ops;
     const uint64_t offset = address - kMc;
     gEvents.push_back(mcRead(static_cast<uint32_t>(offset)));
     return gRegisters[offset];
@@ -447,6 +479,8 @@ void switch_mmio_model_write32(uintptr_t address, uint32_t value)
 {
     if (!switch_test_spinlocks_held)
         ++gUnlocked;
+    else
+        ++switch_test_spinlock_ops;
     const uint64_t offset = address - kMc;
     gEvents.push_back(mcWrite(static_cast<uint32_t>(offset), value));
     gRegisters[offset] = value;

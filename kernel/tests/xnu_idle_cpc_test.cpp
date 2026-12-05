@@ -159,3 +159,16 @@ TEST(XnuIdleCpc, AC7RequestTheFirmwareReturnedForAPendingInterruptRestartsThem)
         EXPECT_EQ(idleUntilC7(), (std::vector<std::string>{"offline", "c7", "active-cold"}));
     });
 }
+
+TEST(XnuIdleCpc, InteractiveWaitWindowHoldsCoresInWfiUntilClosed)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        switch_idle_start(&kPlatform);
+        gAnswer = kTaken;
+        EXPECT_EQ(idleUntilC7(), (std::vector<std::string>{"offline", "c7", "active-cold"}));
+        switch_idle_set_interactive(true);
+        EXPECT_EQ(idle(), std::vector<std::string>{"wfi"});
+        switch_idle_set_interactive(false);
+        EXPECT_EQ(idleUntilC7(), (std::vector<std::string>{"offline", "c7", "active-cold"}));
+    });
+}

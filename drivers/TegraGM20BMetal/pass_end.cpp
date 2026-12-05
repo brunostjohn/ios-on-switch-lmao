@@ -51,9 +51,27 @@ void turnWordsInto(Push &p, uint64_t root, const Rotation &r)
 // value for the format (clear.h)
 static void clearWords(uint32_t format, const float in[4], uint32_t out[4], bool straight)
 {
-    if (const XrForm xr = xrForm(format); xr != XrForm::None) {
-        xrClearTexel(xr, in, straight, out);
-        return;
+    if (__builtin_expect(format == 80 || format == 70, 1)) {
+        uint32_t b0, b1, b2, b3;
+        memcpy(&b0, &in[0], 4);
+        memcpy(&b1, &in[1], 4);
+        memcpy(&b2, &in[2], 4);
+        memcpy(&b3, &in[3], 4);
+        if ((b0 | b1 | b2 | b3) == 0u) {
+            out[0] = out[1] = out[2] = out[3] = 0u;
+            return;
+        }
+        if ((b0 | b1 | b2) == 0u && b3 == 0x3f800000u) {
+            out[0] = out[1] = out[2] = 0u;
+            out[3] = 0x3f800000u;
+            return;
+        }
+    }
+    if (__builtin_expect(format > 125u, 0)) {
+        if (const XrForm xr = xrForm(format); xr != XrForm::None) {
+            xrClearTexel(xr, in, straight, out);
+            return;
+        }
     }
     clearValue(format, in, out);
 }
@@ -63,19 +81,17 @@ static void clearWords(uint32_t format, const float in[4], uint32_t out[4], bool
 static void clearRect(Push &p, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, const uint32_t v[4], uint32_t target,
                       uint32_t zsBits, uint32_t layers)
 {
-    switch_gm20b_clear_state s = {};
-    for (uint32_t i = 0; i < 4; i++)
-        s.value[i] = v[i];
-    s.xmin = uint16_t(x0);
-    s.xmax = uint16_t(x1);
-    s.ymin = uint16_t(y0);
-    s.ymax = uint16_t(y1);
-    s.target = target;
-    s.depth = zsBits & 1;
-    s.stencil = zsBits & 2;
-    s.layers = layers;
-    s.layer_macro = mme::kClearLayers;
-    kit(p, switch_gm20b_clear, &s);
+    p.incArray(COLOR_CLEAR_VALUE, v, 4);
+    p.inc(CLEAR_RECT_H, {uint32_t(uint16_t(x1)) << 16 | uint32_t(uint16_t(x0)),
+                         uint32_t(uint16_t(y1)) << 16 | uint32_t(uint16_t(y0))});
+    p.m(CLEAR_SURFACE_CONTROL, 0x10);
+    p.m(RENDER_ENABLE_OVERRIDE, 1);
+    const uint32_t payload = (zsBits & 3u) | 0x3cu | ((target & 0xfu) << 6);
+    if (layers > 1)
+        mme::clearLayers(p, payload, layers);
+    else
+        p.m(CLEAR_SURFACE, payload);
+    p.m(RENDER_ENABLE_OVERRIDE, 0);
 }
 
 // The depth and stencil of `layers` layers from `first` of [a.x0, a.x1) x [a.y0, a.y1), whatever the render enable says
@@ -92,26 +108,52 @@ static void clearZeta(Push &p, const Rect &a, uint32_t zsBits, uint32_t first, u
     p.m(RENDER_ENABLE_OVERRIDE, 0);
 }
 
+static uint32_t colorTargetRtFormat(uint32_t format)
+{
+    switch (format) {
+    case 80:
+        return 0xcfu;
+    case 70:
+        return 0xd5u;
+    case 115:
+        return 0xcau;
+    case 81:
+        return 0xd0u;
+    case 71:
+        return 0xd6u;
+    default:
+        return uint32_t(formatInfo(format)->rt);
+    }
+}
+
 // A pass of `layers` layers binds that many from the target's own (pitch memory: one)
 static void colorTarget(Push &p, uint32_t index, const Texture &t, uint32_t layers)
 {
     const uint32_t rows = t.import && t.import->kernelTiled() ? t.import->layout.height : sampleRows(t);
-    ColorTargetDesc d = colorTargetDesc(t, formatInfo(t.format)->rt, rows);
-    d.layers = layers;
-    d.depth = t.type == fx::kTexThreeD;
-    d.blockDepth = t.blockDepth;
-    const switch_gm20b_target k = kitTarget(d);
-    kit(p, switch_gm20b_color_target, index, &k, t.comptags);
+    const bool bl = t.blockLinear;
+    const uint32_t width = bl ? (t.bpp ? t.pitch / t.bpp : 0u) : t.pitch;
+    const uint32_t memory = bl ? ((uint32_t(t.blockHeight & 0xf) << 4) | (uint32_t(t.blockDepth & 0xf) << 8) |
+                                  (t.type == fx::kTexThreeD ? (1u << 16) : 0u))
+                               : (1u << 12);
+    const uint32_t third = bl ? std::max(layers, 1u) : 1u;
+    const uint32_t arrayPitch = bl ? uint32_t(t.layerBytes >> 2) : 0u;
+    p.inc(NVB197_SET_COLOR_TARGET_A(index), {uint32_t(t.va >> 32), uint32_t(t.va), width, rows,
+                                             colorTargetRtFormat(t.format), memory, third, arrayPitch, 0u});
+    p.m(NVB197_SET_COLOR_COMPRESSION(index), t.comptags ? 1u : 0u);
 }
 
 // A slot with no target below the pass's last one, as NVK writes it: FORMAT DISABLED, VA 0, compressed. Left as it was,
 // the slot would still name the target of an earlier pass, which CT_SELECT's count makes the hardware render to.
 static void disabledTarget(Push &p, uint32_t index, uint32_t layers)
 {
-    switch_gm20b_target k = {};
-    k.width = 64;
-    k.layers = layers;
-    kit(p, switch_gm20b_color_target, index, &k, true);
+    p.inc(NVB197_SET_COLOR_TARGET_A(index), {0u, 0u, 64u, 0u, 0u, 0u, layers, 0u, 0u});
+    p.m(NVB197_SET_COLOR_COMPRESSION(index), 1u);
+}
+
+static void renderArea(Push &p, uint32_t count, uint32_t width, uint32_t height)
+{
+    p.m(CT_SELECT, targetSelect(count));
+    p.inc(SURFACE_CLIP_H, {width << 16, height << 16});
 }
 
 // NVK's nvk_flush_rs_state for the state m2v makes of Metal's (render_state.rs `fixed`, `vk_depth_bias`): culling on and
@@ -134,106 +176,172 @@ void RenderEncoder::end()
 {
     SWITCH_METAL_ENCODE_SPAN(PassEnd);
     Device &d = *dev_;
-    endShaderTests();
-    if (p_.room() < 64 + kSampleWords + kTirWords + 2 * kMaxViewports + kDrawStampWords)
-        reserve();
-    if (zcull_.store && !zcull_.invalidated) {
-        uint32_t *store = p_.at;
-        *p_.at++ = kZcullUnstoredWord;
-        const Texture &zeta = *pass_.depthStencil.texture;
-        const auto memory = zeta.storageRange();
-        cb_->scratch_->zcullPlanes.stored(zcullStoredBy(zcull_, zeta.va, memory.va, memory.bytes, store));
-    }
-    // a slot taken for a region the pass ended without (invalidated, or a depth whose memory no write could be matched
-    // against) goes back: the job's owner could never take it again
-    if (zcull_.slot >= 0 && !cb_->scratch_->zcullPlanes.holdsSlot(zcull_.slot) &&
-        !d.zcullCarry_.hasPersistentSlot(zcull_.slot))
-        d.zcullSlots_.release(zcull_.slot);
-    if (rot_.turned()) {
-        emitSwizzle(p_, kSwizzleIdentity);
-        for (uint32_t turned = views_.swizzled & ~1u; turned; turned &= turned - 1)
-            kit(p_, switch_gm20b_viewport_swizzle, uint32_t(__builtin_ctz(turned)), kSwizzleIdentity);
-    }
-    // the draw parameters the next encoder starts from: the root table's and the base registers, 0
-    if (params_.unknown || params_.root || params_.baseInstance) {
-        const uint32_t zero[2] = {};
-        p_.m(LOAD_CB_OFFSET, 0);
-        p_.nonInc(LOAD_CB, zero, 2);
-        p_.m(GLOBAL_BASE_INSTANCE_INDEX, 0);
-    }
-    if (params_.unknown || params_.baseVertex) {
-        p_.m(GLOBAL_BASE_VERTEX_INDEX, 0);
-        p_.m(VERTEX_ID_BASE, 0);
-    }
-    if (rasterSamples_ > samples_) {
-#if SWITCH_METAL_DIAGNOSTICS
-        if (tirProbe_)
-            tirOffProbed(p_, tirProbe_);
-        else
-#endif
-            tirOff(p_);
-        if (cb_->sampleMaskHeld_ != kSampleMaskAll) {
-            p_.inc(NVB197_SET_SAMPLE_MASK_X0_Y0, {kSampleMaskAll, kSampleMaskAll, kSampleMaskAll, kSampleMaskAll});
-            cb_->sampleMaskHeld_ = kSampleMaskAll;
-        }
-    }
-    if (std::max(samples_, rasterSamples_) > 1)
-        sampleWords(p_, 1, d.root_.va);
-    // the 3D engine's work outside the pass (the blit encoder's draws) meets no iterated blend and the pass's
-    // targets, and the pixel stage and rasteriser on; the state's segment, run again at its next bind, turns them off
-    if (const Pipeline *live = cb_->extrasLive_;
-        live && (live->freeForm.rung == FetchIteratedBlend || live->stagesOff)) {
-        p_.raw(live->restore.data(), uint32_t(live->restore.size()));
-        cb_->extrasLive_ = nullptr;
-        cb_->heldSegment_.lose();
-    }
-    if (narrowed_) {
-        p_.m(CT_SELECT, targetSelect(colorTargets()));
-        narrowed_ = false;
-    }
+    if (__builtin_expect(shaderTestsActive_ != 0, 0))
+        endShaderTests();
+    for (uint8_t m = elidedMemorylessMask_; m; m &= uint8_t(m - 1))
+        pass_.color[__builtin_ctz(m)].texture = nullptr;
     const bool flush = keepsTiledFlush(cb_->barrierForms().switchForm);
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     if (drew_ && !flush && tiledCache(d.k_.info()))
         cb_->taken_.flushes++;
 #endif
-    if (p_.room() < 2 * 11)
-        reserve();
-    [[maybe_unused]] const uint32_t nvnDiscards = nvnEmitPassEnd(p_, pass_, zcull_);
-    SWITCH_METAL_DIAGNOSTIC(d.stats.nvnStencilPasses += zcull_.stencilOn; d.stats.nvnDiscards += nvnDiscards);
     const bool measured = measurePass(drew_ && flush);
-    if (measured)
-        tiledCacheDrain(p_, d.k_.info());
-    if (measured)
-        emitDrawStamp(p_, d.stamps_.va, candidate_.slot, true, candidate_.payload);
+    bool anyDiscard = false;
+    if (__builtin_expect(pass_.count == 1 && !pass_.depthStencil.texture && !zcull_.candidate && !zcull_.boundsOpen,
+                         1)) {
+        anyDiscard = pass_.color[0].texture && pass_.color[0].discard;
+    } else {
+        for (uint32_t j = 0; j < pass_.count && j < 8; j++)
+            anyDiscard |= pass_.color[j].texture && pass_.color[j].discard;
+        anyDiscard |= pass_.depthStencil.texture && !pass_.depthStencil.stored && !pass_.depthStencil.resolved &&
+                      !zcull_.store;
+        anyDiscard |= zcull_.boundsOpen || zcull_.candidate;
+    }
+    const bool needBodyEpilogue =
+        (zcull_.store && !zcull_.invalidated) || rot_.turned() || params_.unknown || params_.root ||
+        params_.baseInstance || params_.baseVertex || rasterSamples_ > samples_ ||
+        std::max(samples_, rasterSamples_) > 1 ||
+        (cb_->extrasLive_ && (cb_->extrasLive_->freeForm.rung == FetchIteratedBlend || cb_->extrasLive_->stagesOff)) ||
+        narrowed_ || anyDiscard || measured;
+    if (needBodyEpilogue) {
+        if (p_.room() < 64 + kSampleWords + kTirWords + 2 * kMaxViewports + kDrawStampWords + 2 * 11)
+            reserve();
+        if (zcull_.store && !zcull_.invalidated) {
+            uint32_t *store = p_.at;
+            *p_.at++ = kZcullUnstoredWord;
+            const Texture &zeta = *pass_.depthStencil.texture;
+            const auto memory = zeta.storageRange();
+            cb_->scratch_->zcullPlanes.stored(zcullStoredBy(zcull_, zeta.va, memory.va, memory.bytes, store));
+        }
+        if (rot_.turned()) {
+            emitSwizzle(p_, kSwizzleIdentity);
+            for (uint32_t turned = views_.swizzled & ~1u; turned; turned &= turned - 1)
+                kit(p_, switch_gm20b_viewport_swizzle, uint32_t(__builtin_ctz(turned)), kSwizzleIdentity);
+        }
+        // the draw parameters the next encoder starts from: the root table's and the base registers, 0
+        if (params_.unknown || params_.root || params_.baseInstance) {
+            const uint32_t zero[2] = {};
+            p_.m(LOAD_CB_OFFSET, 0);
+            p_.nonInc(LOAD_CB, zero, 2);
+            p_.m(GLOBAL_BASE_INSTANCE_INDEX, 0);
+        }
+        if (params_.unknown || params_.baseVertex) {
+            p_.m(GLOBAL_BASE_VERTEX_INDEX, 0);
+            p_.m(VERTEX_ID_BASE, 0);
+        }
+        if (rasterSamples_ > samples_) {
+#if SWITCH_METAL_DIAGNOSTICS
+            if (tirProbe_)
+                tirOffProbed(p_, tirProbe_);
+            else
+#endif
+                tirOff(p_);
+            if (cb_->sampleMaskHeld_ != kSampleMaskAll) {
+                p_.inc(NVB197_SET_SAMPLE_MASK_X0_Y0, {kSampleMaskAll, kSampleMaskAll, kSampleMaskAll, kSampleMaskAll});
+                cb_->sampleMaskHeld_ = kSampleMaskAll;
+            }
+        }
+        if (std::max(samples_, rasterSamples_) > 1)
+            sampleWords(p_, 1, d.root_.va);
+        // the 3D engine's work outside the pass (the blit encoder's draws) meets no iterated blend and the pass's
+        // targets, and the pixel stage and rasteriser on; the state's segment, run again at its next bind, turns them off
+        if (const Pipeline *live = cb_->extrasLive_;
+            live && (live->freeForm.rung == FetchIteratedBlend || live->stagesOff)) {
+            p_.raw(live->restore.data(), uint32_t(live->restore.size()));
+            cb_->extrasLive_ = nullptr;
+            cb_->heldSegment_.lose();
+        }
+        if (narrowed_) {
+            p_.m(CT_SELECT, targetSelect(colorTargets()));
+            narrowed_ = false;
+        }
+        if (anyDiscard) {
+            if (__builtin_expect(
+                    pass_.count == 1 && !pass_.depthStencil.texture && !zcull_.candidate && !zcull_.boundsOpen, 1)) {
+                p_.m(kDiscardRenderTarget, discardColour(0));
+                SWITCH_METAL_DIAGNOSTIC(d.stats.nvnDiscards++);
+            } else {
+                [[maybe_unused]] const uint32_t nvnDiscards = nvnEmitPassEnd(p_, pass_, zcull_);
+                SWITCH_METAL_DIAGNOSTIC(d.stats.nvnStencilPasses += zcull_.stencilOn; d.stats.nvnDiscards += nvnDiscards);
+            }
+        }
+        if (measured) {
+            tiledCacheDrain(p_, d.k_.info());
+            emitDrawStamp(p_, d.stamps_.va, candidate_.slot, true, candidate_.payload);
+        }
+    }
+    // a slot taken for a region the pass ended without (invalidated, or a depth whose memory no write could be matched
+    // against) goes back: the job's owner could never take it again
+    if (__builtin_expect(zcull_.slot >= 0, 0) && !cb_->scratch_->zcullPlanes.holdsSlot(zcull_.slot) &&
+        !d.zcullCarry_.hasPersistentSlot(zcull_.slot))
+        d.zcullSlots_.release(zcull_.slot);
     const bool bodyShaderFlushed =
         attachmentWrites_.storage || cb_->passBufferWrites_ || passShaderWrites_ || planned_.shaderWrites;
-    checkRoom(p_, "a pass body");
-    if (p_.at > bodyStart_)
-        bodies_.push_back({bodyStart_, p_.at});
-    d.push_.head = uint64_t(reinterpret_cast<uint8_t *>(p_.at) - d.push_.bo.cpu);  // give back the unused reservation
+    if (bodyStart_) {
+        checkRoom(p_, "a pass body");
+        if (p_.at > bodyStart_)
+            bodies_.push_back({bodyStart_, p_.at});
+        d.push_.head = uint64_t(reinterpret_cast<uint8_t *>(p_.at) - d.push_.bo.cpu);  // give back the unused reservation
+    }
     // pass prologue: the full barrier m2v puts between passes, the targets, then the clears
     SWITCH_METAL_ENCODE_BEGIN(prologueSpan, PassPrologue);
-    if (!clearsSealed_)
-        clears(initialClears_);
-    const std::vector<Clear> &cl = initialClears_;
+    Clear stackClear;
+    const Clear *clData = nullptr;
+    size_t clCount = 0;
+    if (__builtin_expect(!clearsSealed_ && pass_.count == 1 && !(elidedMemorylessMask_ & 1u) && !memoryless_[0] &&
+                             !rot_.turned() && samples_ == 1,
+                         1)) {
+        const ColorAttachment &a = pass_.color[0];
+        if (a.texture) {
+            if (a.load == ColorAttachment::Load) {
+                clCount = 0;
+            } else if (a.load == ColorAttachment::Clear && a.store && !pass_.drawn && areaW_ == a.texture->width &&
+                       areaH_ == a.texture->height) {
+                SWITCH_METAL_DIAGNOSTIC(cb_->counts_.clears++);
+                if (covered_ & 1u) {
+                    SWITCH_METAL_DIAGNOSTIC(cb_->counts_.clearsElided++);
+                    clCount = 0;
+                } else {
+                    stackClear = Clear{0, 0, 0, areaW_, areaH_, a.clear, false};
+                    clData = &stackClear;
+                    clCount = 1;
+                }
+            } else {
+                clears(initialClears_);
+                clData = initialClears_.data();
+                clCount = initialClears_.size();
+            }
+        }
+    } else {
+        if (!clearsSealed_)
+            clears(initialClears_);
+        clData = initialClears_.data();
+        clCount = initialClears_.size();
+    }
     const uint32_t layers = std::max(pass_.layers, 1u);
     const uint32_t restoreCount = extrasAtBegin_ ? uint32_t(extrasAtBegin_->restore.size()) : 0u;
-    const uint32_t room = 160 + SWITCH_GM20B_KIND_SWITCH_WORDS + 8 * 32 * layers + uint32_t(cl.size()) * 48 +
-                          3 * (kZetaTargetWords + kZetaClearWords + 24) + kZcullRegionWords + kSampleWords +
-                          kTurnWordsMethods + restoreCount + kSpanMarkWords +
-                          startStampCount_ * counters::kTimestampWords + kDrawStampWords +
-                          (separate_.stencil ? 64 + 128 * layers : 0) + (zetaShadowOf_ ? zetaShadowWords(layers) : 0) +
-                          (rasterSamples_ > samples_ ? 3 * kSampleWords + kTirWords + 16 : 0) + kTimedPassWords;
-    const uint32_t totalRoom = room + (uint32_t(cl.size()) + 3) * kTiledCacheSizeWords + 4 * kTiledCacheFlushWords + 4;
+    const bool plainPrologue = pass_.count <= 1 && !pass_.depthStencil.texture && !rot_.turned() && layers == 1 &&
+                               !separate_.stencil && !zetaShadowOf_ && rasterSamples_ <= samples_ && samples_ <= 1 &&
+                               !restoreCount && !startStampCount_ && !zcull_.candidate;
+    const uint32_t room =
+        plainPrologue
+            ? 80 + SWITCH_GM20B_KIND_SWITCH_WORDS + uint32_t(clCount) * 32 + kSpanMarkWords + kDrawStampWords +
+                  kTimedPassWords
+            : 160 + SWITCH_GM20B_KIND_SWITCH_WORDS + 8 * 32 * layers + uint32_t(clCount) * 48 +
+                  3 * (kZetaTargetWords + kZetaClearWords + 24) + kZcullRegionWords + kSampleWords + kTurnWordsMethods +
+                  restoreCount + kSpanMarkWords + startStampCount_ * counters::kTimestampWords + kDrawStampWords +
+                  (separate_.stencil ? 64 + 128 * layers : 0) + (zetaShadowOf_ ? zetaShadowWords(layers) : 0) +
+                  (rasterSamples_ > samples_ ? 3 * kSampleWords + kTirWords + 16 : 0) + kTimedPassWords;
+    const uint32_t totalRoom = room + (uint32_t(clCount) + 3) * kTiledCacheSizeWords + 4 * kTiledCacheFlushWords + 4;
     constexpr uint32_t kScratchWords = 1024;
     const bool canInline = !bodies_.empty() && inlinePrologueBase_ &&
                            bodies_[0].first == inlinePrologueBase_ + kInlinePrologueWords && !bodies_[0].va &&
                            totalRoom <= kScratchWords;
     if (bodies_.empty() && inlinePrologueBase_)
         d.push_.head = uint64_t(reinterpret_cast<uint8_t *>(inlinePrologueBase_) - d.push_.bo.cpu);
-    uint32_t scratch[kScratchWords];
+    uint32_t *const scratch = prologueScratch_;
     uint64_t va = 0;
-    uint32_t *start = canInline ? scratch : reinterpret_cast<uint32_t *>(d.alloc(d.push_, totalRoom * 4, 256, va));
+    uint32_t *start = canInline ? scratch : reinterpret_cast<uint32_t *>(d.alloc(d.push_, totalRoom * 4, 4, va));
     Push p{start, start + totalRoom};
     SWITCH_METAL_DIAGNOSTIC(if (cb_->drawTimes_) d.emitDrawTime(p, betweenTime_));
     if (restoreCount)
@@ -286,19 +394,27 @@ void RenderEncoder::end()
     // keeps them: Load, and a DontCare the clears leave; a Clear clears it all), then the barrier to the pass
     // (a target of fewer layers than the pass: its own layers alone)
     bool copied = false;
-    for (uint32_t j = 0; j < pass_.count && j < 8; j++)
-        if (const Texture *o = shadowOf_[j]) {
-            if (pass_.color[j].load == ColorAttachment::Clear || attachmentStartsCleared(j, areaW_, areaH_, cl))
-                continue;
-            cb_->use(*o, false);
-            cb_->use(*pass_.color[j].texture, true);
-            const Rect a = planeArea();
-            for (uint32_t l = 0; l < std::min(std::max(o->layers, 1u), layers); l++)
-                copySides(p, sideOf(*o, a.x0, a.y0, l), sideOf(*pass_.color[j].texture, a.x0, a.y0, l), a.x1 - a.x0,
-                          a.y1 - a.y0, o->bpp, d.stats);
-            SWITCH_METAL_DIAGNOSTIC(d.stats.compCopies += pass_.color[j].texture->comptags);
-            copied = true;
-        }
+    if (__builtin_expect(shadowMask_ != 0, 0)) {
+        for (uint32_t j = 0; j < pass_.count && j < 8; j++)
+            if (const Texture *o = shadowOf_[j]) {
+                bool clearedFull = pass_.color[j].load == ColorAttachment::Clear;
+                for (size_t ci = 0; !clearedFull && ci < clCount; ++ci) {
+                    const Clear &c = clData[ci];
+                    if (c.target == j && !c.x0 && !c.y0 && c.x1 >= areaW_ && c.y1 >= areaH_)
+                        clearedFull = true;
+                }
+                if (clearedFull)
+                    continue;
+                cb_->use(*o, false);
+                cb_->use(*pass_.color[j].texture, true);
+                const Rect a = planeArea();
+                for (uint32_t l = 0; l < std::min(std::max(o->layers, 1u), layers); l++)
+                    copySides(p, sideOf(*o, a.x0, a.y0, l), sideOf(*pass_.color[j].texture, a.x0, a.y0, l),
+                              a.x1 - a.x0, a.y1 - a.y0, o->bpp, d.stats);
+                SWITCH_METAL_DIAGNOSTIC(d.stats.compCopies += pass_.color[j].texture->comptags);
+                copied = true;
+            }
+    }
     if (zetaShadowOf_ && (pass_.depthStencil.loaded || pass_.depthStencil.stored)) {
         copyZetaShadow(p, true);
         copied = true;
@@ -311,24 +427,35 @@ void RenderEncoder::end()
     // the clears m2v makes by passes of their own first (Clear loads reaching past the render area): each its attachment alone
     // as target 0, over its reach, then the barrier between passes
     bool own = false;
-    for (const Clear &c : cl) {
+    for (size_t ci = 0; ci < clCount; ++ci) {
+        const Clear &c = clData[ci];
         if (!c.own)
             continue;
         const Texture *t = pass_.color[c.target].texture;
         const Rect r = planeRect(c.x0, c.y0, c.x1, c.y1);
         colorTarget(p, 0, *t, layers);
-        kit(p, switch_gm20b_render_area, 1u, r.x1, r.y1);
+        renderArea(p, 1u, r.x1, r.y1);
         p.m(ZT_SELECT, 0);
-        const uint32_t ownTileSize = tiledCacheTileSize(t->bpp * std::max<uint32_t>(t->samples, 1u));
+        const uint32_t ownBpp = t->bpp * std::max<uint32_t>(t->samples, 1u);
+        const uint32_t ownTileSize = tiledCacheTileSize(ownBpp);
         if (tiledCache(d.k_.info()) && cb_->tiledCacheDirty_ && ownTileSize != cb_->tiledCacheSize_) {
-            tiledCacheDrain(p, d.k_.info());
-            cb_->tiledCacheDirty_ = false;
+            if (!tiledCacheSizeCompatible(cb_->tiledCacheSize_, ownBpp)) {
+                tiledCacheDrain(p, d.k_.info());
+                cb_->tiledCacheDirty_ = false;
+                tiledCacheSetSize(p, d.k_.info(), ownTileSize, cb_->tiledCacheSize_);
+            }
+        } else {
+            tiledCacheSetSize(p, d.k_.info(), ownTileSize, cb_->tiledCacheSize_);
         }
-        tiledCacheSetSize(p, d.k_.info(), ownTileSize, cb_->tiledCacheSize_);
         uint32_t v[4] = {};
         clearWords(pass_.color[c.target].texture->format, c.value, v,
                    !called_ && pass_.color[c.target].texture->compressed);
-        d.clearZbc(*t, !r.x0 && !r.y0 && r.x1 >= t->width && r.y1 >= t->height, v);
+        if (t->comptags) {
+#if !SWITCH_METAL_DIAGNOSTICS
+            if (!zbcBootColor(t->format, v))
+#endif
+                d.clearZbc(*t, !r.x0 && !r.y0 && r.x1 >= t->width && r.y1 >= t->height, v);
+        }
         clearRect(p, r.x0, r.y0, r.x1, r.y1, v, 0, 0, layers);
         cb_->tiledCacheDirty_ = true;
         own = true;
@@ -355,14 +482,19 @@ void RenderEncoder::end()
                 cb_->zcullRegion_ = 1;
             }
             const Rect r = planeRect(0, 0, frame.width, frame.height);
-            kit(p, switch_gm20b_render_area, 0u, r.x1, r.y1);
+            renderArea(p, 0u, r.x1, r.y1);
             zetaTargetWords(p, &t, zetaLayers);
-            const uint32_t zetaTileSize = tiledCacheTileSize(t.bpp * std::max<uint32_t>(t.samples, 1u));
+            const uint32_t zetaBpp = t.bpp * std::max<uint32_t>(t.samples, 1u);
+            const uint32_t zetaTileSize = tiledCacheTileSize(zetaBpp);
             if (tiledCache(d.k_.info()) && cb_->tiledCacheDirty_ && zetaTileSize != cb_->tiledCacheSize_) {
-                tiledCacheDrain(p, d.k_.info());
-                cb_->tiledCacheDirty_ = false;
+                if (!tiledCacheSizeCompatible(cb_->tiledCacheSize_, zetaBpp)) {
+                    tiledCacheDrain(p, d.k_.info());
+                    cb_->tiledCacheDirty_ = false;
+                    tiledCacheSetSize(p, d.k_.info(), zetaTileSize, cb_->tiledCacheSize_);
+                }
+            } else {
+                tiledCacheSetSize(p, d.k_.info(), zetaTileSize, cb_->tiledCacheSize_);
             }
-            tiledCacheSetSize(p, d.k_.info(), zetaTileSize, cb_->tiledCacheSize_);
             zetaClearValues(p, bits & 1, zs.depth, bits & 2, zs.stencil);
             if (bits & 1)
                 d.clearZbcDepth(t, true, zs.depth);
@@ -401,28 +533,39 @@ void RenderEncoder::end()
     for (uint32_t j = 0; j < pass_.count && j < 8; j++)
         if (pass_.color[j].texture)
             count = j + 1;
+    uint32_t totalBpp = 0;
     for (uint32_t j = 0; j < count; j++) {
-        if (const Texture *t = pass_.color[j].texture)
+        if (const Texture *t = pass_.color[j].texture) {
             colorTarget(p, j, *t, layers);
-        else
+            totalBpp += t->bpp * std::max<uint32_t>(t->samples, 1u);
+        } else {
             disabledTarget(p, j, layers);
+        }
     }
+    if (mayFetch_ && elidedMemorylessMask_)
+        for (uint32_t j = count; j < pass_.count && j < 8; j++)
+            if (elidedMemorylessMask_ >> j & 1)
+                disabledTarget(p, j, layers);
     // targets map to themselves (NVK writes all eight slots of the map; the hardware reads the first `count`), drawn from
     // (0, 0) over the render area
-    kit(p, switch_gm20b_render_area, count, planeArea().x1, planeArea().y1);
-    zetaTargetWords(p, zs.texture, layers);
-    uint32_t totalBpp = 0;
-    for (uint32_t j = 0; j < count; j++)
-        if (const Texture *t = pass_.color[j].texture)
-            totalBpp += t->bpp * std::max<uint32_t>(t->samples, 1u);
+    const Rect area = planeArea();
+    renderArea(p, count, area.x1, area.y1);
+    if (__builtin_expect(!zs.texture, 1))
+        p.m(ZT_SELECT, 0);
+    else
+        zetaTargetWords(p, zs.texture, layers);
     if (const Texture *z = zs.texture)
         totalBpp += z->bpp * std::max<uint32_t>(z->samples, 1u);
     const uint32_t nextTileSize = tiledCacheTileSize(totalBpp);
     if (tiledCache(d.k_.info()) && cb_->tiledCacheDirty_ && nextTileSize != cb_->tiledCacheSize_) {
-        tiledCacheDrain(p, d.k_.info());
-        cb_->tiledCacheDirty_ = false;
+        if (!tiledCacheSizeCompatible(cb_->tiledCacheSize_, totalBpp)) {
+            tiledCacheDrain(p, d.k_.info());
+            cb_->tiledCacheDirty_ = false;
+            tiledCacheSetSize(p, d.k_.info(), nextTileSize, cb_->tiledCacheSize_);
+        }
+    } else {
+        tiledCacheSetSize(p, d.k_.info(), nextTileSize, cb_->tiledCacheSize_);
     }
-    tiledCacheSetSize(p, d.k_.info(), nextTileSize, cb_->tiledCacheSize_);
     // ahead of the depth clear, which sets the region, or the load of a stored one; over the plane the pass renders (a
     // turned drawable's own axes, zcullBegin)
     bool zcullAfterTir = false;
@@ -437,6 +580,12 @@ void RenderEncoder::end()
             criterion = zcullCriterion(c & 0xff, c >> 8 & 0xff, c >> 16 & 0xff);
 #endif
         [[maybe_unused]] const bool nvnFmt = nvnEmitZcullFormats(p, zs, zcull_.stencilOn, regionFormat, zFormat);
+        // Preserve the zFormat used when a stored ZCULL region was initialized so LOAD_ZCULL matches STORE_ZCULL.
+        if (zcull_.load && zcull_.slot >= 0 && zcull_.slot < int(std::size(cb_->scratch_->zcullSlotZFormat)))
+            zFormat = cb_->scratch_->zcullSlotZFormat[zcull_.slot];
+        if (zcull_.store && !zcull_.invalidated && zcull_.slot >= 0 &&
+            zcull_.slot < int(std::size(cb_->scratch_->zcullSlotZFormat)))
+            cb_->scratch_->zcullSlotZFormat[zcull_.slot] = zFormat;
         SWITCH_METAL_DIAGNOSTIC(d.stats.nvnFormatPasses += nvnFmt);
         zcullRegionWords(p, zcull_.region, zs.texture->format, zcull_.dir, zcull_.storage, zcull_.storageBytes,
                          criterion, regionFormat, zFormat);
@@ -476,23 +625,31 @@ void RenderEncoder::end()
                                                  zs.clearStencil && zetaHasStencil(zs.texture->format)) &
                                        ~ownZetaCleared
                                  : 0;
-    zetaClearValues(p, zsBits & 1, zs.depth, zsBits & 2, zs.stencil);
-    if (zsBits & 1)
-        d.clearZbcDepth(*zs.texture, areaW_ >= zs.texture->width && areaH_ >= zs.texture->height, zs.depth);
+    if (__builtin_expect(zsBits != 0, 0)) {
+        zetaClearValues(p, zsBits & 1, zs.depth, zsBits & 2, zs.stencil);
+        if (zsBits & 1)
+            d.clearZbcDepth(*zs.texture, areaW_ >= zs.texture->width && areaH_ >= zs.texture->height, zs.depth);
+    }
     // A mixed pass's colour is cleared with its zeta deselected and target-independent rasterisation off: under the mode,
     // beside the four-sample zeta, its CLEAR_SURFACE is class error 0x124 (INVALID_TIR_COMBINATION02, gv100
     // dev_graphics.ref.txt; gpu.gm20b.mixed_samples on the device). The zeta is cleared in its own sample layout after.
     const bool mixed = rasterSamples_ > samples_;
     if (mixed)
         p.m(ZT_SELECT, 0);
-    for (const Clear &c : cl) {
+    for (size_t ci = 0; ci < clCount; ++ci) {
+        const Clear &c = clData[ci];
         if (c.own)
             continue;
         uint32_t v[4] = {};
         const Texture *t = pass_.color[c.target].texture;
         clearWords(t->format, c.value, v, !called_ && t->compressed);
         const Rect r = planeRect(c.x0, c.y0, c.x1, c.y1);
-        d.clearZbc(*t, !r.x0 && !r.y0 && r.x1 >= t->width && r.y1 >= t->height, v);
+        if (t->comptags) {
+#if !SWITCH_METAL_DIAGNOSTICS
+            if (!zbcBootColor(t->format, v))
+#endif
+                d.clearZbc(*t, !r.x0 && !r.y0 && r.x1 >= t->width && r.y1 >= t->height, v);
+        }
         const bool area = !mixed && !c.x0 && !c.y0 && c.x1 == areaW_ && c.y1 == areaH_;
         clearRect(p, r.x0, r.y0, r.x1, r.y1, v, c.target, area ? zsBits : 0, layers);
         cb_->tiledCacheDirty_ = true;
@@ -539,7 +696,7 @@ void RenderEncoder::end()
             bodies_[0].first = proStart;
             prologueWords = 0;
         } else {
-            uint32_t *out = reinterpret_cast<uint32_t *>(d.alloc(d.push_, uint32_t(prologueWords) * 4, 256, va));
+            uint32_t *out = reinterpret_cast<uint32_t *>(d.alloc(d.push_, uint32_t(prologueWords) * 4, 4, va));
             memcpy(out, scratch, prologueWords * 4);
             cb_->segment(out, out + prologueWords);
             d.push_.head = uint64_t(reinterpret_cast<uint8_t *>(out + prologueWords) - d.push_.bo.cpu);
@@ -549,18 +706,22 @@ void RenderEncoder::end()
         d.push_.head = uint64_t(reinterpret_cast<uint8_t *>(p.at) - d.push_.bo.cpu);
     }
     SWITCH_METAL_ENCODE_END(prologueSpan);
-    [[maybe_unused]] const uint64_t bodyWords = appendBodies(cb_->segments_, bodies_, [&d](const uint32_t *word) {
-        return d.pushVa(word);
-    });
+    [[maybe_unused]] const uint64_t bodyWords =
+        bodies_.empty() ? 0ull
+                        : appendBodies(cb_->segments_, bodies_, [&d](const uint32_t *word) {
+                              return d.pushVa(word);
+                          });
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.pushBytes += (bodyWords + prologueWords) * 4);
     bodies_.clear();
     // shadow targets the pass stores: their pool images back over what it rendered (the render area; a Clear's reach past it),
     // after the 3D engine is done with them
     const bool zetaKept = pass_.depthStencil.stored || pass_.depthStencil.resolved;
     bool stores = zetaShadowOf_ && zetaKept;
-    for (uint32_t j = 0; j < pass_.count && j < 8; j++)
-        stores |= shadowOf_[j] && pass_.color[j].store;
-    if (stores) {
+    if (__builtin_expect(shadowMask_ != 0, 0)) {
+        for (uint32_t j = 0; j < pass_.count && j < 8; j++)
+            stores |= shadowOf_[j] && pass_.color[j].store;
+    }
+    if (__builtin_expect(stores, 0)) {
         const uint32_t room2 =
             16 + kTiledCacheFlushWords + 8 * 32 * layers + (zetaShadowOf_ ? zetaShadowWords(layers) : 0);
         uint32_t *at = reinterpret_cast<uint32_t *>(d.alloc(d.push_, room2 * 4, 256, va));
@@ -578,11 +739,13 @@ void RenderEncoder::end()
             if (!o || !pass_.color[j].store)
                 continue;
             uint32_t w = areaW_, h = areaH_;
-            for (const Clear &c : cl)
+            for (size_t ci = 0; ci < clCount; ++ci) {
+                const Clear &c = clData[ci];
                 if (c.target == j && pass_.color[j].load == ColorAttachment::Clear) {
                     w = std::max(w, c.x1);
                     h = std::max(h, c.y1);
                 }
+            }
             cb_->use(*pass_.color[j].texture, false);
             cb_->use(*o, true);
             const Rect r = planeRect(0, 0, w, h);

@@ -3,6 +3,7 @@
 // gm20b::Device over the kernel model with the X1's zcull layout: the storing job's STORE_ZCULL is a store only where a
 // pass loads the region, the next job loads it from the same slot, and a job submitted in between leaves it nothing.
 #include "device_forms.h"
+#include "../nvn_probes.h"
 #include "TegraGM20BZcullABI.h"
 
 namespace {
@@ -384,5 +385,31 @@ TEST_F(DeviceZcullCarry, FragmentDepthProbeCountsKeptRuleAndSkipsBoundsOpen)
     dev.probeZcullKeep.store(0, std::memory_order_relaxed);
 }
 #endif
+
+TEST_F(DeviceZcullCarry, StoredFpZFormatIsPreservedOnLoadAndCarry)
+{
+    constexpr uint32_t kDirFormat = 0x0dbc;
+    // Same-CB clear (1.0 -> FP) -> store -> load must emit matching zFormat (kZcullFormatFp) on LOAD_ZCULL.
+    const auto sameCb = job({true, false});
+    ASSERT_FALSE(sameCb.empty());
+    const auto sameFormats = values(sameCb, kDirFormat);
+    ASSERT_EQ(sameFormats.size(), 2u);
+    EXPECT_EQ(sameFormats[0] >> 16, gm20b::kZcullFormatFp);
+    EXPECT_EQ(sameFormats[1] >> 16, gm20b::kZcullFormatFp);
+
+    // Carried across jobs (carryZcull -> resumeZcull) must also preserve kZcullFormatFp.
+    const auto stored = job({true}, nullptr, &commandBuffer, 1);
+    ASSERT_FALSE(stored.empty());
+    const auto storedFormats = values(stored, kDirFormat);
+    ASSERT_EQ(storedFormats.size(), 1u);
+    EXPECT_EQ(storedFormats[0] >> 16, gm20b::kZcullFormatFp);
+
+    const auto carried = job({false}, &commandBuffer);
+    ASSERT_FALSE(carried.empty());
+    EXPECT_EQ(values(carried, kLoadZcullMethod).size(), 1u);
+    const auto carriedFormats = values(carried, kDirFormat);
+    ASSERT_EQ(carriedFormats.size(), 1u);
+    EXPECT_EQ(carriedFormats[0] >> 16, gm20b::kZcullFormatFp);
+}
 
 }  // namespace

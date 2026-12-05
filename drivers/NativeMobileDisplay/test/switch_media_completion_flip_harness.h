@@ -806,6 +806,11 @@ struct Display : OSObject {
         return switch_landscape::overlayRequests(landscapeOn());
     }
 
+    bool planeMayReplace() const
+    {
+        return true;
+    }
+
 #define SWITCH_FRAME_TIMELINE 0
 #include "../SwitchDisplayBandwidthDisplay.h"
 #include "../SwitchOverlayRegisters.h"

@@ -81,6 +81,26 @@ TEST(KernelShapes, AStageInSegmentItCannotReadOrOfAFunctionsStateIsRefused)
     EXPECT_FALSE(probe::parse(ofFunction + stageInText(stageInput()) + " | ", s, why));
 }
 
+TEST(KernelShapes, AnImageblockSizeIsReadAndKeyedAndALineWithoutOneKeepsItsKey)
+{
+    const std::string rest = " | form=d opt=0 max=1024 tgm=0 | k kernel_main lib=/a.metallib | ";
+    probe::Shape plain, sized;
+    std::string why;
+    ASSERT_TRUE(probe::parse("D ok=1 tg=32,32,1 edge=0,0,0 threads=0" + rest, plain, why)) << why;
+    ASSERT_TRUE(probe::parse("D ok=1 tg=32,32,1 edge=0,0,0 threads=0 ib=16,32" + rest, sized, why)) << why;
+    EXPECT_EQ(plain.imageblock[0] | plain.imageblock[1], 0u);
+    EXPECT_EQ(sized.imageblock[0], 16u);
+    EXPECT_EQ(sized.imageblock[1], 32u);
+    EXPECT_EQ(probe::key(plain, {}).find(" | ib="), std::string::npos);
+    EXPECT_EQ(probe::key(sized, {}), probe::key(plain, {}) + " | ib=16,32");
+    for (const char *bad : {" ib=16", " ib=0,32", " ib=16,32,1", " ib=x"}) {
+        probe::Shape s;
+        EXPECT_FALSE(probe::parse(std::string("D ok=1 tg=32,32,1 edge=0,0,0 threads=0") + bad + rest, s, why)) << bad;
+    }
+    probe::Shape facts;
+    EXPECT_FALSE(probe::parse("D ok=1 tg=0,0,0 edge=0,0,0 threads=0 ib=16,32" + rest, facts, why));
+}
+
 TEST(KernelShapes, AFactsOnlyLineParsesWithZeroThreadsAndRefusesDispatchResources)
 {
     const std::string line =

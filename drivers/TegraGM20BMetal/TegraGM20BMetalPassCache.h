@@ -36,7 +36,8 @@ struct SwitchMetalPassDesc {
 // Direct POD read of a common Metal render pass descriptor with zero ObjC messages and zero allocations; false falls
 // back to gm20bPassReadDesc.
 bool gm20bPassReadFast(__unsafe_unretained SwitchMetalCommandBuffer *cb, __unsafe_unretained MTLRenderPassDescriptor *d,
-                       __unsafe_unretained SwitchMetalRenderEncoder *e, SwitchMetalPass &facts);
+                       __unsafe_unretained SwitchMetalRenderEncoder *e, SwitchMetalPass &facts,
+                       bool *directOkOut = nullptr);
 
 // Full stack POD read of any MTLRenderPassDescriptor (resolves, levels, slices, 3D depth planes, array length,
 // rasterization rate maps, custom sample positions, counters, defaultRasterSampleCount, depth/stencil) without copying

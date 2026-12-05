@@ -79,11 +79,12 @@ void Device::layImage(const fx::MipChain &c, const FormatInfo *f, uint8_t type, 
 }
 
 bool Device::createMipTexture(uint32_t width, uint32_t height, uint32_t format, uint32_t levels, Texture &t,
-                              const ArenaAt *at, uint32_t compressKind)
+                              const ArenaAt *at, uint32_t compressKind, bool storeViews)
 {
     TextureAsk ask;
     ask.kind = TextureAsk::Mips;
     ask.compressKind = compressKind;
+    ask.storeViews = storeViews;
     ask.width = width;
     ask.height = height;
     ask.levels = levels;

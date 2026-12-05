@@ -328,10 +328,9 @@ int switch_migration_boot(NSString *base, NSString *root, NSString *generation)
         phase = "runtime";
         if (migrating && !resumeRuntime)
             error = switch_migration_write(base, generation, SwitchMigrationWorking, phase, 0, activeAttempt);
+        // Each command enforces the budget: a job that runs out of it is skipped alone, and loaded jobs stay loaded.
         if (!error)
             error = switch_bootstrap_start_runtime(root, loaded);
-        if (!error && !switch_bootstrap_remaining_ms())
-            error = ETIMEDOUT;
         if (!error)
             error = switch_bootstrap_readiness(1);
     }

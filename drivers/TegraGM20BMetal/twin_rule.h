@@ -16,14 +16,14 @@
 
 namespace gm20b {
 
-constexpr uint32_t kTwinTriangles = 32, kTwinQuadTriangles = 2, kTwinAreaMin = 64 * 64, kTwinMeshAreaMax = 4 * 64 * 64,
-                   kTwinAreaMax = 1280 * 720;
+constexpr uint32_t kTwinTriangles = 32, kTwinQuadTriangles = 2, kTwinAreaMin = 64 * 64, kTwinMeshAreaMax = 512 * 512,
+                   kTwinAreaMax = 1920 * 1080;
 
 struct TwinAsk {
     FetchDraw shape;
-    bool primitiveId = false;  // the twin's fragments read the primitive ID
-    uint64_t areaPixels = 0;   // the pass's render area
-    bool amplified = false;    // drawn once per vertex amplification
+    bool primitiveId = false;    // the twin's fragments read the primitive ID
+    uint64_t areaPixels = 0;     // the pass's render area
+    bool amplified = false;      // drawn once per vertex amplification
     bool disjointQuads = false;  // proven pairwise-disjoint quads/triangles drawn whole without per-triangle barriers
 };
 

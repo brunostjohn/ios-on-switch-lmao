@@ -286,6 +286,27 @@ py_test(
     deps = [":frame_weights_lib"],
 )
 
+# bazel run //tools/devicerun:ca_passes -- <absolute .logarchive>: a compositor frame's passes by Core Animation's own
+# reasons (drivers/TegraGM20BMetal/ca_pass_log.h, ca_passes.py's docstring)
+py_library(
+    name = "ca_passes_lib",
+    srcs = ["ca_passes.py"],
+    deps = [":lib"],
+)
+
+py_binary(
+    name = "ca_passes",
+    srcs = ["ca_passes.py"],
+    deps = [":ca_passes_lib"],
+)
+
+py_test(
+    name = "ca_passes_test",
+    size = "small",
+    srcs = ["ca_passes_test.py"],
+    deps = [":ca_passes_lib"],
+)
+
 # usb.py's layers over the emulator's port-contract runs, and every Switch line's format string in the sources the
 # checks name.
 py_test(

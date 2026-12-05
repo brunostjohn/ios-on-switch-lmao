@@ -152,5 +152,15 @@ TEST(SwitchGpuZbcPolicy, Gf100ColorAndDepthUseSharedSlotPolicyAndFreeFallback)
 		EXPECT_TRUE(body.has("switch_gpu_zbc_pick_slot(")) << sig;
 		EXPECT_TRUE(body.has("zbc = free_idx;")) << sig;
 	}
+	const auto init = switch_ios::test::Block(gf100, "gf100_gr_zbc_init(struct gf100_gr *gr)");
+	EXPECT_EQ(init.count("gf100_gr_zbc_color_get("), 6u)
+		<< "six boot colour slots (including RGBA16F opaque black, no redundant f32_0)";
+	EXPECT_TRUE(init.has("FERMI_A_ZBC_COLOR_V0_FMT_RF16_GF16_BF16_AF16"))
+		<< "RGBA16F opaque black is a boot ZBC entry";
+	EXPECT_TRUE(init.has("0x3c000000")) << "fp16 1.0 alpha in l2[1]";
+	const auto color =
+		switch_ios::test::Block(gf100, "gf100_gr_zbc_color_get_ex(struct gf100_gr *gr,");
+	EXPECT_TRUE(color.has("gr->zbc_color[i].format == 1"))
+		<< "all-zero clears reuse FMT_ZERO across formats";
 }
 }  // namespace

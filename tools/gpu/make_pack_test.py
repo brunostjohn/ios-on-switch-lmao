@@ -10,6 +10,7 @@ from tools.gpu.make_pack import (
     YCBCR_TARGETS,
     app_line,
     app_states,
+    archive_backdrop_capture_lines,
     framework_line,
     own_build,
     probe_lines,
@@ -228,6 +229,38 @@ class AppStates(unittest.TestCase):
         self.assertEqual(app_states(lines_of(self.APP, self.APP) + '\n\n'), [lines_of(self.APP, self.APP)])
         with self.assertRaises(SystemExit):
             app_states(lines_of(Lookups.FRAMEWORK, Lookups.FRAMEWORK))
+
+
+class ArchiveBackdropCapture(unittest.TestCase):
+    def test_emits_matched_formats_regions_and_sdr_closure_for_device_compute_rows(self):
+        base = (
+            'C ok=1 form=d opt=0 max=1024 tgm=0 label=- | k backdrop_capture_compute_tile_lph '
+            'lib=/System/Library/Frameworks/QuartzCore.framework/default.metallib '
+        )
+        rows = '\n'.join(
+            [
+                (
+                    f'compute\tQuartzCore.framework\t/x\tdevice\t{base}fc_backdrop_downsample:53:01 '
+                    'fc_blend_function:49:3f fc_extended_range:53:01 fc_unbounded_range:53:00 | '
+                ),
+                (
+                    f'compute\tQuartzCore.framework\t/x\tdevice\t{base}fc_backdrop_downsample:53:00 '
+                    'fc_blend_function:49:03 fc_extended_range:53:00 fc_unbounded_range:53:01 | '
+                ),
+                (
+                    f'compute\tQuartzCore.framework\t/x\tapple4\t{base}fc_backdrop_downsample:53:01 '
+                    'fc_blend_function:49:3f fc_extended_range:53:00 fc_unbounded_range:53:00 | '
+                ),
+            ]
+        )
+        lines = archive_backdrop_capture_lines(rows)
+        # XR ds=1 (4 pairs * 2 regions = 8) + derived SDR ds=1 (3 pairs * 2 regions = 6) +
+        # unbounded ds=0 blend=03 (3 pairs * 2 samplers * 2 regions = 12; no SDR twin since blend != 3f)
+        self.assertEqual(len(lines), 26)
+        self.assertTrue(all(line.startswith('D ok=1 tg=32,32,1 ') for line in lines))
+        self.assertTrue(any('edge=1,1,0 threads=1' in line and ':xr2p' in line for line in lines))
+        self.assertTrue(any('smp=0:1:1:0:0:0:0:0:7f7fffff:1:0:0:1:0' in line for line in lines))
+        self.assertTrue(any('tex=0:80:2:1:1:02030405,1:80:2:1:1:02030405' in line for line in lines))
 
 
 if __name__ == '__main__':

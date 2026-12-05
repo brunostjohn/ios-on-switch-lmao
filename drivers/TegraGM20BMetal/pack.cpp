@@ -8,10 +8,14 @@
 #include <cstring>
 #include <initializer_list>
 #include <utility>
+#ifdef _WIN32
+#include "utf8_path.h"
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 namespace gm20b {
 
@@ -24,53 +28,308 @@ uint64_t Pack::fnv(const void *p, size_t n)
     return h;
 }
 
+void Pack::reset()
+{
+    for (const Mapping &m : mappings_)
+        if (m.base && m.bytes)
+#ifdef _WIN32
+            UnmapViewOfFile(m.base);
+#else
+            munmap(const_cast<uint8_t *>(m.base), size_t(m.bytes));
+#endif
+    mappings_.clear();
+    for (int s = 0; s < PackSectionCount; s++) {
+        sectionBase_[s] = nullptr;
+        sectionMap_[s] = 0;
+    }
+    size_ = 0;
+    hdr_ = nullptr;
+}
+
 Pack::~Pack()
 {
-    if (base_)
-        munmap(const_cast<uint8_t *>(base_), size_);
+    reset();
 }
+
+namespace {
+
+#ifdef _WIN32
+struct PackFile {
+    HANDLE file = INVALID_HANDLE_VALUE;
+    HANDLE mapping = nullptr;
+    uint64_t size = 0;
+
+    ~PackFile()
+    {
+        if (mapping)
+            CloseHandle(mapping);
+        if (file != INVALID_HANDLE_VALUE)
+            CloseHandle(file);
+    }
+
+    bool open(const char *path, std::string &err)
+    {
+        file = createFileReadUtf8(path ? path : "");
+        if (file == INVALID_HANDLE_VALUE) {
+            err = std::string("cannot open ") + (path ? path : "");
+            return false;
+        }
+        LARGE_INTEGER fileSize = {};
+        if (!GetFileSizeEx(file, &fileSize) || fileSize.QuadPart < 0) {
+            err = std::string("cannot stat ") + (path ? path : "");
+            return false;
+        }
+        size = uint64_t(fileSize.QuadPart);
+        return true;
+    }
+
+    bool readHeader(PackHeader &h) const
+    {
+        uint8_t *out = reinterpret_cast<uint8_t *>(&h);
+        size_t done = 0;
+        while (done < sizeof h) {
+            DWORD got = 0;
+            if (!ReadFile(file, out + done, DWORD(sizeof h - done), &got, nullptr) || got == 0)
+                return false;
+            done += got;
+        }
+        return true;
+    }
+
+    uint64_t pageSize() const
+    {
+        SYSTEM_INFO si = {};
+        GetSystemInfo(&si);
+        return si.dwPageSize ? uint64_t(si.dwPageSize) : 4096u;
+    }
+
+    uint64_t mapGranularity() const
+    {
+        SYSTEM_INFO si = {};
+        GetSystemInfo(&si);
+        return si.dwAllocationGranularity ? uint64_t(si.dwAllocationGranularity) : kPackMapGrain;
+    }
+
+    bool prepareMapping(std::string &err)
+    {
+        mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!mapping) {
+            err = "mmap failed";
+            return false;
+        }
+        return true;
+    }
+
+    const uint8_t *mapSpan(uint64_t fileOff, uint64_t bytes) const
+    {
+        void *m = MapViewOfFile(mapping, FILE_MAP_READ, DWORD(fileOff >> 32), DWORD(fileOff), SIZE_T(bytes));
+        return static_cast<const uint8_t *>(m);
+    }
+};
+#else
+struct PackFile {
+    int fd = -1;
+    uint64_t size = 0;
+
+    ~PackFile()
+    {
+        if (fd >= 0)
+            ::close(fd);
+    }
+
+    bool open(const char *path, std::string &err)
+    {
+        fd = ::open(path, O_RDONLY);
+        if (fd < 0) {
+            err = std::string("cannot open ") + path;
+            return false;
+        }
+        struct stat st = {};
+        if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+            err = std::string("cannot stat ") + path;
+            return false;
+        }
+        size = uint64_t(st.st_size);
+        return true;
+    }
+
+    bool readHeader(PackHeader &h) const
+    {
+        uint8_t *out = reinterpret_cast<uint8_t *>(&h);
+        size_t done = 0;
+        while (done < sizeof h) {
+            const ssize_t got = ::pread(fd, out + done, sizeof h - done, off_t(done));
+            if (got <= 0)
+                return false;
+            done += size_t(got);
+        }
+        return true;
+    }
+
+    uint64_t pageSize() const
+    {
+        return uint64_t(getpagesize());
+    }
+
+    uint64_t mapGranularity() const
+    {
+        return kPackMapGrain;
+    }
+
+    bool prepareMapping(std::string &)
+    {
+        return true;
+    }
+
+    const uint8_t *mapSpan(uint64_t fileOff, uint64_t bytes) const
+    {
+        void *m = mmap(nullptr, size_t(bytes), PROT_READ, MAP_SHARED, fd, off_t(fileOff));
+        return m == MAP_FAILED ? nullptr : static_cast<const uint8_t *>(m);
+    }
+};
+#endif
+
+uint64_t roundUp(uint64_t value, uint64_t align)
+{
+    return (value + align - 1) / align * align;
+}
+
+}  // namespace
 
 bool Pack::load(const char *path, uint64_t stack, std::string &err)
 {
-    const int fd = ::open(path, O_RDONLY);
-    if (fd < 0) {
-        err = std::string("cannot open ") + path;
+    return loadWithMapLimit(path, stack, kPackMapSoftLimit, err);
+}
+
+bool Pack::loadWithMapLimit(const char *path, uint64_t stack, uint64_t mapSoftLimit, std::string &err)
+{
+    reset();
+    PackFile file;
+    if (!file.open(path, err))
         return false;
-    }
-    struct stat st;
-    fstat(fd, &st);
-    void *m = mmap(nullptr, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-    ::close(fd);
-    if (m == MAP_FAILED) {
-        err = "mmap failed";
-        return false;
-    }
-    base_ = static_cast<const uint8_t *>(m);
-    size_ = st.st_size;
-    hdr_ = reinterpret_cast<const PackHeader *>(base_);
-    if (size_ < sizeof(PackHeader) || memcmp(hdr_->magic, "GM20BPK1", 8)) {
+    const uint64_t fileSize = file.size;
+    PackHeader h = {};
+    if (fileSize < sizeof(PackHeader) || !file.readHeader(h) || memcmp(h.magic, "GM20BPK1", 8)) {
         err = "not a raw pack";
         return false;
     }
-    if (hdr_->version != kPackVersion) {
-        err = "a version-" + std::to_string(hdr_->version) + " pack: this runtime reads version " +
+    if (h.version != kPackVersion) {
+        err = "a version-" + std::to_string(h.version) + " pack: this runtime reads version " +
               std::to_string(kPackVersion) + " only";
         return false;
     }
-    if (stack && hdr_->stack != stack) {
+    if (stack && h.stack != stack) {
         err = "the pack is another build's (stack key differs)";
         return false;
     }
     for (int s = 0; s < PackSectionCount; s++)
-        if (hdr_->section[s].offset > size_ || hdr_->section[s].bytes > size_ - hdr_->section[s].offset ||
-            hdr_->tier0[s] > hdr_->section[s].bytes) {
+        if (h.section[s].offset > fileSize || h.section[s].bytes > fileSize - h.section[s].offset ||
+            h.tier0[s] > h.section[s].bytes) {
             err = "truncated pack";
             return false;
         }
-    if (uint64_t(hdr_->pipelines) * sizeof(PackPipeline) > bytes(PackPipelines) ||
-        uint64_t(hdr_->programs) * sizeof(PackProgram) > bytes(PackPrograms)) {
+    if (uint64_t(h.pipelines) * sizeof(PackPipeline) > h.section[PackPipelines].bytes ||
+        uint64_t(h.programs) * sizeof(PackProgram) > h.section[PackPrograms].bytes) {
         err = "a pipeline or program count past its section";
         return false;
+    }
+
+    const uint64_t page = file.pageSize();
+    // 64 KiB file-offset alignment preserves ProgramPages grain alignment across PackHeap mappings.
+    const uint64_t mapAlign = std::max<uint64_t>(page, std::max<uint64_t>(kPackMapGrain, file.mapGranularity()));
+    const uint64_t softLimit = std::max(mapSoftLimit, mapAlign);
+
+    struct Planned {
+        uint64_t fileOff, end;
+    };
+
+    std::vector<Planned> planned;
+    uint8_t chosenMap[PackSectionCount] = {};
+    if (roundUp(fileSize, page) <= softLimit && roundUp(fileSize, page) < kPackMapGuardLimit) {
+        planned.push_back({0, fileSize});
+    } else {
+        struct Span {
+            uint64_t start, end;
+            int sectionId;
+        };
+
+        std::vector<Span> spans;
+        spans.reserve(PackSectionCount + 1);
+        spans.push_back({0, sizeof(PackHeader), -1});
+        for (int s = 0; s < PackSectionCount; s++) {
+            if (!h.section[s].bytes)
+                continue;
+            uint64_t end = h.section[s].offset + h.section[s].bytes;
+            if (s == PackHeap) {
+                end = std::min(fileSize, end + kPackProgramPrefetchBytes);
+                const uint64_t grainEnd = std::min(fileSize, roundUp(end, mapAlign));
+                const uint64_t heapBase = h.section[s].offset / mapAlign * mapAlign;
+                if (roundUp(grainEnd - heapBase, page) < kPackMapGuardLimit)
+                    end = grainEnd;
+            }
+            spans.push_back({h.section[s].offset, end, s});
+        }
+        std::sort(spans.begin(), spans.end(), [](const Span &a, const Span &b) {
+            return a.start != b.start ? a.start < b.start : a.end < b.end;
+        });
+        for (const Span &sp : spans) {
+            const uint64_t alignedStart = sp.start / mapAlign * mapAlign;
+            if (!planned.empty()) {
+                const uint64_t mergedEnd = std::max(planned.back().end, sp.end);
+                const uint64_t mergedLen = roundUp(mergedEnd - planned.back().fileOff, page);
+                if (mergedLen <= softLimit && mergedLen < kPackMapGuardLimit) {
+                    planned.back().end = mergedEnd;
+                    if (sp.sectionId >= 0)
+                        chosenMap[sp.sectionId] = uint8_t(planned.size() - 1);
+                    continue;
+                }
+            }
+            planned.push_back({alignedStart, sp.end});
+            if (sp.sectionId >= 0)
+                chosenMap[sp.sectionId] = uint8_t(planned.size() - 1);
+        }
+    }
+
+    for (const Planned &p : planned) {
+        if (roundUp(p.end - p.fileOff, page) >= kPackMapGuardLimit) {
+            reset();
+            err = "pack section too large for one mapping";
+            return false;
+        }
+    }
+    if (!file.prepareMapping(err)) {
+        reset();
+        return false;
+    }
+    mappings_.reserve(planned.size());
+    for (const Planned &p : planned) {
+        const uint64_t bytes = p.end - p.fileOff;
+        const uint8_t *m = file.mapSpan(p.fileOff, bytes);
+        if (!m) {
+            reset();
+            err = "mmap failed";
+            return false;
+        }
+        mappings_.push_back({m, p.fileOff, bytes, roundUp(bytes, page)});
+    }
+
+    size_ = size_t(fileSize);
+    hdr_ = reinterpret_cast<const PackHeader *>(mappings_[0].base);
+    for (int s = 0; s < PackSectionCount; s++) {
+        if (!h.section[s].bytes) {
+            sectionMap_[s] = 0;
+            sectionBase_[s] = mappings_[0].base;
+            continue;
+        }
+        const uint8_t idx = chosenMap[s];
+        const Mapping &m = mappings_[idx];
+        if (h.section[s].offset < m.fileOffset || h.section[s].offset - m.fileOffset + h.section[s].bytes > m.bytes) {
+            reset();
+            err = "pack section outside mapped regions";
+            return false;
+        }
+        sectionMap_[s] = idx;
+        sectionBase_[s] = m.base + (h.section[s].offset - m.fileOffset);
     }
     return true;
 }

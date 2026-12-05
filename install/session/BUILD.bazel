@@ -1,0 +1,76 @@
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel/lint:defs.bzl", "lint_files")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+bool_flag(
+    name = "mock",
+    build_setting_default = False,
+    scope = "target",
+)
+
+config_setting(
+    name = "mock_on",
+    flag_values = {":mock": "true"},
+)
+
+_MOCK_FEATURES = select({
+    ":mock_on": ["mock"],
+    "//conditions:default": [],
+})
+
+rust_library(
+    name = "switch_session",
+    srcs = [
+        "src/backend.rs",
+        "src/controller.rs",
+        "src/format.rs",
+        "src/lib.rs",
+        "src/mock_backend.rs",
+        "src/plan.rs",
+        "src/types.rs",
+    ],
+    crate_features = _MOCK_FEATURES,
+    crate_root = "src/lib.rs",
+    deps = [
+        "//install/disk:switch_disk",
+        "@installer_crates//:hex",
+        "@installer_crates//:serde",
+        "@installer_crates//:serde_json",
+        "@installer_crates//:sha2",
+        "@installer_crates//:thiserror",
+    ],
+)
+
+rust_library(
+    name = "switch_session_live",
+    srcs = [
+        "src/live.rs",
+    ],
+    crate_root = "src/live.rs",
+    deps = [
+        ":switch_session",
+        "//install/card:switch_card",
+        "//install/catalog:switch_catalog",
+        "//install/disk:switch_disk",
+        "//install/engine:switch_engine",
+        "//install/partition:switch_partition",
+        "@installer_crates//:hex",
+        "@installer_crates//:sha2",
+    ],
+)
+
+rust_test(
+    name = "switch_session_test",
+    size = "small",
+    srcs = ["tests/session_test.rs"],
+    crate_features = _MOCK_FEATURES,
+    crate_root = "tests/session_test.rs",
+    deps = [
+        ":switch_session",
+        "@installer_crates//:serde_json",
+    ],
+)

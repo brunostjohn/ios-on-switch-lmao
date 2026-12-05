@@ -310,9 +310,14 @@ extern "C" void switch_smmu_flush_range(uint32_t asid, uint64_t tablesPa, uint64
 {
     if (!ready())
         return;
-    const McLockState lockState = lockMc();
+    McLockState lockState = lockMc();
+    const auto yield = [&lockState]() -> bool {
+        unlockMc(lockState);
+        lockState = lockMc();
+        return true;
+    };
     RegisterAccess io;
-    switch_smmu::flushRange(io, asid, tablesPa, tableBytes, iova, iovaBytes);
+    switch_smmu::flushRange(io, asid, tablesPa, tableBytes, iova, iovaBytes, yield);
     unlockMc(lockState);
 }
 
@@ -320,9 +325,14 @@ extern "C" void switch_smmu_flush_tables(uint32_t asid, const switch_smmu_table_
 {
     if (!ready() || !count)
         return;
-    const McLockState lockState = lockMc();
+    McLockState lockState = lockMc();
+    const auto yield = [&lockState]() -> bool {
+        unlockMc(lockState);
+        lockState = lockMc();
+        return true;
+    };
     RegisterAccess io;
-    switch_smmu::flushTables(io, asid, tables, count);
+    switch_smmu::flushTables(io, asid, tables, count, yield);
     unlockMc(lockState);
 }
 

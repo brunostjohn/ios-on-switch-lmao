@@ -9,6 +9,7 @@
 #include <vector>
 #include "fx/fx_mip.h"
 #include "kernel.h"
+#include "private_comp.h"
 #include "sampler.h"
 #include "sampler_map.h"
 #include "stats.h"
@@ -108,6 +109,7 @@ struct Import {
 
     mutable uint64_t cpuDirtyGen = 1;
     mutable uint64_t cpuSeenGen = 0;
+    std::atomic<bool> noKeep{false};
     mutable uint32_t lastSeed = 0;
 
     void markCpuDirty() const
@@ -194,6 +196,9 @@ struct TextureAsk {
     uint8_t type = 0;
     bool tiled = false, view2d = false, sampled = false;
     bool standIn = false;  // an extended-range Plain one's stand-in (createStandIn) beside it
+    // Mips: a kernel may store it (kernel_texture.h kernelMayStore), so each level's storage view has its header made
+    // with the chain (Texture::Chain::levelStoreTic): no dispatch makes one
+    bool storeViews = false;
     // Mips, Array or Multisample with no arena: compressed memory of this kind where some of its size is ready
     // (private_comp.h), else plain
     uint32_t compressKind = 0;
@@ -226,7 +231,7 @@ struct Texture {
         bool gpuVolatile = false;
     } storage;
 
-    StorageRange storageRange() const;
+    inline StorageRange storageRange() const;
     uint64_t va = 0;
     uint8_t *cpu = nullptr;  // the CPU's view of va (null: memoryless)
     uint32_t width = 0, height = 0, format = 0, pitch = 0;
@@ -354,10 +359,16 @@ struct Texture {
     // whatever either driver writes into a level is the level.
     struct Chain {
         fx::MipChain layout;
+        uint64_t layoutHash = 0;
         uint64_t va = 0;
         uint32_t fmt2d = 0;  // the 2D engine's surface format (fx::twodChainFormat); 0: it makes none of its steps
         uint32_t levelTic[fx::kMaxLevels] = {};  // a view of each level alone (Device::levelTic), made on first use
         uint32_t levelCodesTic[fx::kMaxLevels] = {};  // the same of an sRGB chain's codes, with no sRGB conversion
+        // The view m2v stores each level through (level_view.h storeViewWord0: word 0 `storeWord0`, no sRGB
+        // conversion), made with the chain where a kernel may store it (TextureAsk::storeViews) and never after: read
+        // with no lock. 0: none, and a dispatch makes the level's view at its first bind.
+        uint32_t storeWord0 = 0;
+        uint32_t levelStoreTic[fx::kMaxLevels] = {};
     } *chain = nullptr;
 
     // Block-linear (TegraGM20BLayout.h): a chain level as a render target (chainLevelTarget: no memory or header of its own,
@@ -403,16 +414,75 @@ struct Texture {
     uint8_t rotation = 0;
     uint64_t dirtyId = 0;
     mutable uint64_t cpuDirtyGen = 1;
+
+    // Submit-thread cache of dev_->textureCpuSeen_[dirtyId]; copy-reset avoids racing concurrent Texture value copies.
+    struct SeenGen {
+        mutable uint64_t gen = 0;
+        SeenGen() = default;
+
+        SeenGen(const SeenGen &) noexcept
+        {}
+
+        SeenGen &operator=(const SeenGen &) noexcept
+        {
+            gen = 0;
+            return *this;
+        }
+    } cpuSeenGen;
+
     mutable UseStamp useStamp;
+
+    // Copy-reset so views and value copies (copyImages, createView) never alias or double-release the owner's compressed span.
+    struct OwnPrivateComp {
+        PrivateComp comp;
+        uint32_t kind = 0;
+
+        OwnPrivateComp() = default;
+
+        OwnPrivateComp(const OwnPrivateComp &) noexcept
+        {}
+
+        OwnPrivateComp &operator=(const OwnPrivateComp &) noexcept
+        {
+            comp = {};
+            kind = 0;
+            return *this;
+        }
+    } privateComp;
+
     bool volatileState = false;
     bool purged = false;
     uint64_t volatileEpoch = 0;
+
+    bool plainMemoryless() const
+    {
+        return memoryless && !view && !tic && !va && !standIn && !sampled && !storeView && !luma && !chroma &&
+               !planarStandIn && !stencilTemp && !sampleRows && !ycbcrStore && !chain && !import && !texelRows &&
+               !callerPages && !dirtyId && !comptags && !span.valid() && !lease
+#if SWITCH_METAL_DIAGNOSTICS
+               && !heldBytes
+#endif
+            ;
+    }
 
     void markCpuDirty() const
     {
         __atomic_add_fetch(&cpuDirtyGen, uint64_t(1), __ATOMIC_RELEASE);
     }
 };
+
+inline Texture::StorageRange Texture::storageRange() const
+{
+    if (storage.bytes)
+        return storage;
+    if (span.bytes)
+        return {span.va, span.bytes, false, span.storage};
+    if (chain)
+        return {chain->va, chain->layout.bytes, false};
+    if ((blockLinear || nativeGeneration) && layerBytes && layers && layerBytes <= UINT64_MAX / layers)
+        return {va, layerBytes * layers, false};
+    return {};
+}
 
 struct NativeSurface {
     Bo bo;

@@ -169,7 +169,7 @@ int switch_native_scanout_pitch_wait(OSObject *, SwitchNativeScanout *out)
         waiting();
     if (waitError)
         return waitError;
-    out->lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
+    out->lease.lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
     out->view.producer = producer;
     ++leases;
     return 0;

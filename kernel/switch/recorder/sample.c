@@ -3,7 +3,9 @@
  * The flight recorder's stacks (--//kernel:recorder): kperf's timer, armed at boot by kperf_init_early, samples the
  * thread each busy core runs every SWITCH_RECORDER_PERIOD_NS: its thread info, its kernel stack at the timer interrupt
  * and its user stack at its next return to user space, all into the kdebug ring (recorder.c). kperf's timer is a
- * running timer, so an idle core is never woken for a sample. No CPU counters are needed: the timer is the trigger.
+ * running timer, so an idle core is never woken for a sample. The timer is the trigger, not a counter overflow. Each
+ * sample also logs the thread's cumulative instructions and cycles (SAMPLER_TH_INSCYC): recount's per-thread totals,
+ * which CONFIG_PERVASIVE_CPI keeps from the PMU at every context switch, so the sample reads memory, not counters.
  */
 
 #include <switch/recorder.h>
@@ -31,7 +33,7 @@ bool switch_recorder_kperf(bool found, char *config, size_t size)
     if (found && config[0] != '\0') {
         return true;
     }
-    snprintf(config, size, "%u@%llu", (unsigned int)(SAMPLER_TH_INFO | SAMPLER_KSTACK | SAMPLER_USTACK),
+    snprintf(config, size, "%u@%llu", (unsigned int)(SAMPLER_TH_INFO | SAMPLER_TH_INSCYC | SAMPLER_KSTACK | SAMPLER_USTACK),
              SWITCH_RECORDER_PERIOD_NS);
     switch_recorder_kperf_ours = true;
     return true;

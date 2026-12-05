@@ -288,6 +288,7 @@ void CommandBuffer::releaseNativeReads()
     nativeWrites_.clear();
 }
 
+#ifndef SWITCH_GM20B_INLINE_SET_TEXTURE
 void RenderEncoder::setTexture(int stage, uint32_t slot, const Texture *texture)
 {
     texture = cb_->readTexture(texture);
@@ -297,5 +298,6 @@ void RenderEncoder::setTexture(int stage, uint32_t slot, const Texture *texture)
         textureMoved(at, slot);
     }
 }
+#endif
 
 }  // namespace gm20b

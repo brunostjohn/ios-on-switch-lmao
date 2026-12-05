@@ -36,20 +36,23 @@ void noteUnphasedTaken(const OriginalLegacySwapRequest *request)
 #endif
 }
 
-bool presentNotDue(const OriginalLegacySwapRequest *request)
+bool presentNotDue(const OriginalLegacySwapRequest *request, bool observeOnly = false)
 {
     uint64_t requested = 0;
     memcpy(&requested, reinterpret_cast<const unsigned char *>(request) + swapRequestedPresentation, sizeof(requested));
     uint64_t horizon = 0;
     nanoseconds_to_absolutetime(kTimedPresentHorizonNs, &horizon);
     const uint64_t lastFrameEnd = __atomic_load_n(&feStamp, __ATOMIC_ACQUIRE);
+    const uint64_t phaseBase = lastFrameEnd ? lastFrameEnd + presentationLeadTicks() : 0;
     const uint64_t measuredPeriod = __atomic_load_n(&fePeriodMeasured, __ATOMIC_ACQUIRE);
     const uint64_t nowAbsolute = mach_absolute_time();
     const uint64_t nowContinuous = mach_continuous_time();
     const switch_timed_present::Clock clock = {
-        nowAbsolute, nowContinuous,        lastFrameEnd,    measuredPeriod ? measuredPeriod : vsyncInterval,
+        nowAbsolute, nowContinuous,        phaseBase,       measuredPeriod ? measuredPeriod : vsyncInterval,
         horizon,     submittedAt(request), kPhasedOrdinary, measuredPeriod != 0};
     const auto decision = switch_timed_present::decide(requested, clock);
+    if (observeOnly)
+        return !switch_timed_present::due(decision);
     headHeldForTime = !switch_timed_present::due(decision);
 #if SWITCH_FRAME_TIMELINE
     unphasedRequest = decision == switch_timed_present::Decision::OrdinaryUnphased ? request : nullptr;

@@ -46,6 +46,8 @@ static uint64_t switch_bootstrap_tree_gen = 1u;
 static bool switch_bootstrap_cache_initialized;
 static struct switch_bootstrap_cache_slot switch_bootstrap_cache[SWITCH_BOOTSTRAP_CACHE_SIZE];
 static struct switch_bootstrap_cache_shard switch_bootstrap_cache_shards[SWITCH_BOOTSTRAP_CACHE_SHARDS];
+extern void switch_gpu_addon_capture(void);
+
 LCK_GRP_DECLARE(switch_bootstrap_lck_grp, "switch-bootstrap");
 LCK_MTX_DECLARE(switch_bootstrap_lock, &switch_bootstrap_lck_grp);
 
@@ -325,6 +327,7 @@ done:
         IOLog("SwitchBootstrap: %s failed: %d\n", step, error);
         return;
     }
+    switch_gpu_addon_capture();
     const bool packaged = switch_bootstrap_migration_file(
                               "/private/var/Switch/overlay/usr/share/Switch/bootstrap/manifest.json", 1, 1024 * 1024) &&
                           switch_bootstrap_migration_file(

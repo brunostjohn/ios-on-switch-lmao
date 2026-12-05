@@ -161,22 +161,19 @@ struct TestRowView: View {
         HStack(alignment: .top, spacing: 12) {
             badge.frame(width: 52)
             VStack(alignment: .leading, spacing: 3) {
-                Text(row.test.name).font(.body).lineLimit(compact ? 1 : nil)
-                Text(row.test.id + (row.test.interactive ? " · interactive" : ""))
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(compact ? 1 : nil)
+                Text(row.test.name).font(.body).lineLimit(1)
+                Text(row.subtitle)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 if let outcome = row.record?.outcome {
-                    if !outcome.metrics.keys.isEmpty {
-                        Text(
-                            outcome.metrics.ordered.prefix(compact ? 8 : .max).map { "\($0.0)=\($0.1.logText)" }
-                                .joined(separator: "  ")
-                        )
-                        .font(.caption.monospaced()).lineLimit(compact ? 1 : nil)
+                    if !row.metricsSummary.isEmpty {
+                        Text(row.metricsSummary)
+                            .font(.caption.monospaced()).lineLimit(compact ? 1 : 2)
                     }
                     if !outcome.proof.isEmpty && !compact {
-                        Text("hw: " + outcome.proof).font(.caption).foregroundStyle(.teal)
+                        Text("hw: " + outcome.proof).font(.caption).foregroundStyle(.teal).lineLimit(2)
                     }
                     if !outcome.detail.isEmpty {
-                        Text(outcome.detail).font(.caption).lineLimit(compact ? 1 : nil).foregroundStyle(
+                        Text(outcome.detail).font(.caption).lineLimit(compact ? 1 : 2).foregroundStyle(
                             outcome.verdict == .fail ? .red : .secondary
                         )
                     }

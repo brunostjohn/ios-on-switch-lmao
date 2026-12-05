@@ -51,6 +51,38 @@ TEST(GM20BFrameCpuSource, GpuTracepointsAndTheReadsBehindThemAreDebugOnly)
 	EXPECT_GE(calls, 6);
 }
 
+// A --//kernel:recorder kernel without --//bazel:stats_gpu stamps each job's start and end and logs them into the job
+// ring at the interrupt pass, and nothing else of the statistics runs.
+TEST(GM20BFrameCpuSource, TheRecorderAloneStampsJobsAndRingsThem)
+{
+	EXPECT_NE(unit("TegraGM20BGpu.h")
+			  .find("#if TGM_STATS || (TGM_DEBUG_PROBES && defined(SWITCH_RECORDER) && "
+				"SWITCH_RECORDER)\n#define TGM_JOB_STAMPS 1"),
+		  std::string::npos);
+	const std::string exec = unit("gpu_exec.c");
+	EXPECT_NE(exec.find("if (stamps_on()) {\n\t\tconst u64 end_va = chan_stamps_va("),
+		  std::string::npos);
+	EXPECT_NE(exec.find("if (stamps_on())\n\t\tpush_stamp(push, chan_stamps_va(chan, seqno)"),
+		  std::string::npos);
+	EXPECT_NE(exec.find("#if TGM_JOB_STAMPS\n\tpush_stamp(&chan->chan.push,"),
+		  std::string::npos);
+	EXPECT_NE(unit("SwitchGpuChannelCompletion.h")
+			  .find("if (stamps_on())\n\t\tstats_fences(chan);"),
+		  std::string::npos);
+	const std::string fenced = unit("gpu_fenced.h");
+	const size_t ring = fenced.find("#elif TGM_JOB_STAMPS");
+	ASSERT_NE(ring, std::string::npos);
+	EXPECT_NE(fenced.find("switch_gpu_job_ring(chan, s + 1,", ring), std::string::npos);
+	// The stamps a recorder kernel writes never feed the deadline's sample: only a stats kernel reads them there.
+	EXPECT_NE(fenced.find(
+			  "if (stats_on() && !chan->kernel && n && st->start.payload == from + 1)"),
+		  std::string::npos);
+	// A channel in a reused slot starts its stamp reads at its own first job.
+	EXPECT_NE(
+		unit("gpu_chan.c").find("#if TGM_JOB_STAMPS\n\tchan->stat_done = chan->submitted;"),
+		std::string::npos);
+}
+
 // A pass wakes a thread on the global word only while one sleeps there, and moves a sequence it alone writes.
 TEST(GM20BFrameCpuSource, ThePassWakesTheGlobalWordOnlyForASleeper)
 {

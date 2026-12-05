@@ -142,3 +142,14 @@ host_test(
         "//bazel/testing:c_check",
     ],
 )
+
+host_test(
+    name = "a64plan2_test",
+    srcs = [
+        "a64plan2_harness.c",
+        "a64plan2_harness.h",
+        "a64plan2_test.cpp",
+    ],
+    additional_compiler_inputs = ["//translate/arm64e:tools/a64plan2.c"],
+    deps = [":macho"],
+)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <cstdint>
+#include <cstring>
 #include "resources.h"
 #include "sample_positions.h"
 
@@ -93,9 +94,66 @@ struct PassDesc {
     WrittenPlanes writtenPlanes[kWrittenPlanes];
     const WrittenPlanes *morePlanes = nullptr;
     uint32_t morePlaneCount = 0;
+    bool noWrittenPlanes = false;
+
+    void resetActive()
+    {
+        const uint32_t n = count < 8u ? count : 8u;
+        for (uint32_t j = 0; j < n; ++j)
+            color[j].texture = nullptr;
+        count = 0;
+        depthStencil.texture = nullptr;
+        if (__builtin_expect(!noWrittenPlanes, 0)) {
+            for (auto &w : writtenPlanes)
+                w = {};
+            morePlanes = nullptr;
+            morePlaneCount = 0;
+            noWrittenPlanes = true;
+        }
+    }
+
+    void copyActiveFrom(const PassDesc &src)
+    {
+        const uint32_t prev = count < 8u ? count : 8u;
+        const uint32_t next = src.count < 8u ? src.count : 8u;
+        for (uint32_t j = 0; j < next; ++j)
+            color[j] = src.color[j];
+        for (uint32_t j = next; j < prev; ++j)
+            color[j].texture = nullptr;
+        count = src.count;
+        depthStencil = src.depthStencil;
+        separate = src.separate;
+        biasDepthBits = src.biasDepthBits;
+        width = src.width;
+        height = src.height;
+        storageMask = src.storageMask;
+        arrayedStorageMask = src.arrayedStorageMask;
+        positions.count = src.positions.count;
+        if (__builtin_expect(src.positions.count != 0, 0))
+            positions = src.positions;
+        hiddenZeta = src.hiddenZeta;
+        layers = src.layers;
+        drawn = src.drawn;
+        metalDraws = src.metalDraws;
+        mayFetch = src.mayFetch;
+        if (__builtin_expect(!src.noWrittenPlanes, 0)) {
+            std::memcpy(writtenPlanes, src.writtenPlanes, sizeof(writtenPlanes));
+            morePlanes = src.morePlanes;
+            morePlaneCount = src.morePlaneCount;
+            noWrittenPlanes = false;
+        } else if (__builtin_expect(!noWrittenPlanes, 0)) {
+            for (auto &w : writtenPlanes)
+                w = {};
+            morePlanes = nullptr;
+            morePlaneCount = 0;
+            noWrittenPlanes = true;
+        }
+    }
 
     const Texture *writtenImage(const Texture &t) const
     {
+        if (__builtin_expect(noWrittenPlanes, 1))
+            return nullptr;
         for (const WrittenPlanes &w : writtenPlanes)
             if (w.texture == &t)
                 return w.image;

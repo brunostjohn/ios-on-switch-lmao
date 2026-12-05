@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Switch iPadOS Installer
+Comment=Install and partition iPadOS on a Nintendo Switch OLED microSD card
+Exec=switch-ios-installer
+Icon=com.brunostjohn.switch.installer
+Terminal=false
+Categories=Utility;System;
+StartupWMClass=Switch iPadOS Installer

@@ -11,6 +11,7 @@
 #include "TegraGM20BGpu.h"
 #include "TegraGM20BHost.h"
 #include "TegraGM20BRecover.h"
+#include "TegraGM20BSched.h"
 
 /* PFIFO_ENG_TIMEOUT (nvgpu hw_fifo_gm20b.h fifo_eng_timeout_r): nouveau leaves it as reset, and with it off a context
  * switch that never completes stalls every channel with no interrupt at all. Its period counts PTIMER microseconds, and
@@ -245,7 +246,10 @@ int tgm_recover_copy_reset(int chid, void (*mark)(void), uint32_t *status)
 				continue;
 			mark();
 			mutex_lock(&runl->mutex);
-			if (tgm_engine_holds(nvkm_rd32(device, PFIFO_ENG_STATUS(engn->id)), chid)) {
+			/* mark() may kill a resident client on the shared runlist, preempting this engine off BUSY
+			 * while chid stays resident (VALID, BUSY=0); reset whenever chid is still held. */
+			if (tgm_engine_holds_context(nvkm_rd32(device, PFIFO_ENG_STATUS(engn->id)),
+						     chid)) {
 				tgm_engine_reset_locked(runl, engn, chid,
 							"busy (HW Test) with kernel");
 				__atomic_fetch_add(&ctxsw.redone, 1, __ATOMIC_RELAXED);
@@ -302,8 +306,9 @@ static void ctxsw_work(void *arg)
 			case TGM_CTXSW_RESET:
 			case TGM_CTXSW_REDO:
 				mutex_lock(&runl->mutex);
-				if (tgm_engine_holds(nvkm_rd32(device, PFIFO_ENG_STATUS(engn->id)),
-						     id)) {
+				status = nvkm_rd32(device, PFIFO_ENG_STATUS(engn->id));
+				if (verdict == TGM_CTXSW_REDO ? tgm_engine_holds_context(status, id)
+							      : tgm_engine_holds(status, id)) {
 					tgm_engine_reset_locked(
 						runl, engn, id,
 						verdict == TGM_CTXSW_REDO
@@ -415,6 +420,7 @@ void tgm_recover_suspend(void)
 	__atomic_store_n(&ctxsw.engm, 0, __ATOMIC_RELAXED);
 	__atomic_store_n(&ctxsw.resume, 0, __ATOMIC_RELAXED);
 	tgm_acquire_suspend();
+	tgm_sched_suspend();
 }
 
 void tgm_recover_arm(struct nvkm_device *device)

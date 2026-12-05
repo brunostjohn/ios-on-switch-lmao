@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <mutex>
 #include <vector>
+#include "lock.h"
 
 namespace gm20b {
 
@@ -63,7 +64,7 @@ public:
     {
         if (!m.va || !m.bytes)
             return;
-        std::lock_guard<std::mutex> l(lock_);
+        std::lock_guard<gm20b::UnfairMutex> l(lock_);
         members_.push_back(m);
         generation_++;
         if (m.hostVisible)
@@ -72,7 +73,7 @@ public:
 
     void remove(uint64_t va)
     {
-        std::lock_guard<std::mutex> l(lock_);
+        std::lock_guard<gm20b::UnfairMutex> l(lock_);
         const auto at = std::find_if(members_.begin(), members_.end(), [&](const HeapMember &m) {
             return m.va == va;
         });
@@ -86,27 +87,27 @@ public:
     // `each` over the members made outside the arena, as they are now
     template <typename F> void each(F &&each) const
     {
-        std::lock_guard<std::mutex> l(lock_);
+        std::lock_guard<gm20b::UnfairMutex> l(lock_);
         for (const HeapMember &m : members_)
             each(m);
     }
 
     uint64_t generation() const
     {
-        std::lock_guard<std::mutex> l(lock_);
+        std::lock_guard<gm20b::UnfairMutex> l(lock_);
         return generation_;
     }
 
     size_t outside() const
     {
-        std::lock_guard<std::mutex> l(lock_);
+        std::lock_guard<gm20b::UnfairMutex> l(lock_);
         return members_.size();
     }
 
 private:
     const uint32_t arena_;
     const bool hostVisible_;
-    mutable std::mutex lock_;
+    mutable gm20b::UnfairMutex lock_;
     std::vector<HeapMember> members_;
     uint64_t generation_ = 0;
     mutable std::atomic<uint64_t> cpuDirtyGen_{1};

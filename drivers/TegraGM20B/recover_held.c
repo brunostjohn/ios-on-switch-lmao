@@ -212,8 +212,8 @@ int tgm_recover_resident(struct nvkm_device *device, int *chids, int max)
 		/* NOLINTNEXTLINE(clang-analyzer-security.ArrayBound) */
 		nvkm_runl_foreach_engn_cond(engn, runl, engn->func->cxid)
 		{
-			k = tgm_engine_contexts(nvkm_rd32(device, PFIFO_ENG_STATUS(engn->id)),
-						held);
+			k = tgm_engine_contexts_held(nvkm_rd32(device, PFIFO_ENG_STATUS(engn->id)),
+						     held);
 			for (i = 0; i < k; i++)
 				n = add_once(chids, n, max, held[i]);
 		}

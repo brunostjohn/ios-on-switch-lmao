@@ -59,6 +59,7 @@ struct RecoverKernelStallTest: HWTest {
             return (kr, reply, held)
         }
         load.forEach { $0.waitUntilCompleted() }
+        try await Task.sleep(nanoseconds: 300_000_000)
         await MainActor.run { compositor.stop() }
         let presented = await MainActor.run { compositor.presented }
         let fillErrors = await MainActor.run { compositor.fillErrors }

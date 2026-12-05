@@ -898,7 +898,7 @@ TEST(GM20BFacadeCommit, ALongUnsplitCommandBufferKicksInTwoToThreeRanges)
     ASSERT_EQ(earlyStop.status, MTLCommandBufferStatusCompleted);
     EXPECT_EQ(path(earlyStop), "gm20b");
     const uint64_t earlyRanges = rawCount() - beforeEarly;
-    EXPECT_EQ(earlyRanges, 3u);
+    EXPECT_EQ(earlyRanges, 2u);
     NSDictionary *p = pipelined(earlyStop);
     ASSERT_NE(p, nil);
     EXPECT_EQ([p[@"abandons"] intValue], 0);
@@ -1059,12 +1059,12 @@ TEST(GM20BFacadeCommit, PostFirstDrawVertexBytesShadowInCachedMemory)
     const float m2a[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     const float frag[4] = {1, 0, 0, 1};
     const float v0b[16] = {0, 0, 0, 1, 0.5f, 0, 0, 1, 0, 0.5f, 0, 1, 0.5f, 0.5f, 0, 1};
-    uint8_t v1b[288];
+    uint8_t v1b[1152];
     for (size_t i = 0; i < sizeof v1b; ++i)
         v1b[i] = uint8_t(i ^ 0x5a);
     const float m2b[16] = {2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     const float v3b[16] = {3, 3, 3, 3};
-    std::vector<uint8_t> big(1028, 0x3c);
+    std::vector<uint8_t> big(4100, 0x3c);
 
     // Ordinary non-caTransform pipeline skips _shadow completely.
     {
@@ -1087,7 +1087,7 @@ TEST(GM20BFacadeCommit, PostFirstDrawVertexBytesShadowInCachedMemory)
         EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
     }
 
-    // caTransform pipeline shadows vertex slots 0..2 <= 1024 B in cached memory and skips slot 3 / > 1024 B / fragment.
+    // caTransform pipeline shadows vertex slots 0..2 <= 4096 B in cached memory and skips slot 3 / > 4096 B / fragment.
     SwitchMetalPipeline *pipe = (SwitchMetalPipeline *)opened().state;
     const bool prevCa = pipe->_caTransform;
     pipe->_caTransform = true;

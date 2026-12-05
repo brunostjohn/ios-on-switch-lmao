@@ -191,6 +191,10 @@ void tgm_chan_ramfc_due(struct tgm_chan *chan)
 {
 }
 
+void tgm_chan_ramfc_kick(struct tgm_chan *chan)
+{
+}
+
 void tgm_chan_stalled(struct tgm_chan *chan, const char *who, uint32_t seqno, uint64_t waited_ns)
 {
 }

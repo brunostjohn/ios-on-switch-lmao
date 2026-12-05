@@ -25,7 +25,7 @@ namespace
 {
 constexpr uint32_t kJobs = 8;
 constexpr uint64_t kPage = 4096, kPushVa = 1ULL << 20, kWindow = 256ULL << 20;
-constexpr uint64_t kMappedLimit = 128ULL << 20;
+constexpr uint64_t kMappedLimit = 256ULL << 20;
 
 struct Job {
 	switch_gpu_cached_mapping *mapping;
@@ -470,6 +470,8 @@ int switch_gpu_cached_copy(const uint64_t *srcPages, const uint64_t *dstPages, u
 	}
 	srcMap.pending = false;
 	dstMap.pending = false;
+	if (!result)
+		switch_gpu_mapping_mark_l2_flushed(dstMap.mapping);
 	unmapWindow(&dstMap);
 	unmapWindow(&srcMap);
 	IOLockWakeup(queue.sync->lock, &queue.jobs, false);

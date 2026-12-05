@@ -100,12 +100,25 @@ bool kernelKey(Prepared &p, const std::vector<std::map<std::string, gm20b::AirHa
     const std::string own = kKernelPrefix + state + shape;
     if (r.key.compare(0, own.size(), own))
         return why = "a kernel request whose key is not its function's: " + keyDifference(r.key, own), false;
-    const std::string region = " | region=1";
-    const bool regionKey =
-        r.key.size() > region.size() && !r.key.compare(r.key.size() - region.size(), region.size(), region);
-    if (k.regionMode != regionKey)
+    const auto endsWith = [&](const std::string &suffix) {
+        return r.key.size() > suffix.size() && !r.key.compare(r.key.size() - suffix.size(), suffix.size(), suffix);
+    };
+    const uint8_t regionKey = endsWith(" | region=2")   ? gm20b::kComputeRegionMasked
+                              : endsWith(" | region=1") ? gm20b::kComputeRegionSplit
+                                                        : gm20b::kComputeRegionNone;
+    if (k.regionMode != regionKey) {
+        const char *modeName = k.regionMode == gm20b::kComputeRegionMasked  ? "masked"
+                               : k.regionMode == gm20b::kComputeRegionSplit ? "regions"
+                                                                            : "one grid";
         return why = std::string("a kernel request whose key names another dispatch mode than its dispatch's (") +
-                     (k.regionMode ? "regions" : "one grid") + "): its key " + key_difference::excerpt(r.key, 0),
+                     modeName + "): its key " + key_difference::excerpt(r.key, 0),
+               false;
+    }
+    uint32_t imageblock[2];
+    if (!gm20b::parseComputeImageblock(r.key, imageblock) || memcmp(imageblock, k.imageblock, sizeof imageblock))
+        return why = "a kernel request whose key names another imageblock size than its dispatch's (" +
+                     std::to_string(k.imageblock[0]) + " by " + std::to_string(k.imageblock[1]) + "): its key " +
+                     key_difference::excerpt(r.key, 0),
                false;
     p.packKey = r.key.substr(sizeof kKernelPrefix - 1);
     p.key = gm20b::kernelCacheKey(stack, p.packKey);

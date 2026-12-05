@@ -105,6 +105,7 @@
 #include <kern/thread.h>
 #include <switch/prefetch_quiesce.h>
 #include <switch/prefetch_vm.h>
+#include <switch/resident.h>
 
 #if 0
 #undef KERNEL_DEBUG
@@ -207,6 +208,7 @@ static void switch_cluster_record(vnode_t vp, int index, off_t offset, uint64_t 
 static struct switch_quiesce switch_record_gate;
 static int switch_record_drain_event;
 static thread_t switch_record_skip_thread;
+static uint32_t switch_record_user_only;
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 static uint64_t switch_prefetch_demand_bytes[SWITCH_PREFETCH_VOLUMES];
 static uint64_t switch_prefetch_replay_reqs;
@@ -4178,6 +4180,12 @@ switch_cluster_record_set_skip_thread(void *thread)
 }
 
 void
+switch_cluster_record_set_user_only(bool on)
+{
+	os_atomic_store(&switch_record_user_only, on ? 1 : 0, relaxed);
+}
+
+void
 switch_cluster_record_start(struct switch_record_entry *log, uint32_t capacity)
 {
 	nanoseconds_to_absolutetime(NSEC_PER_SEC, &switch_record_second);
@@ -4199,6 +4207,9 @@ switch_cluster_record(vnode_t vp, int index, off_t offset, uint64_t size, unsign
 {
 	if (offset < 0 || size == 0 || size > UINT32_MAX || vp->v_type != VREG ||
 	    (vp->v_flag & (VISNAMEDSTREAM | VSYSTEM | VSWAP)) != 0) {
+		return;
+	}
+	if (os_atomic_load(&switch_record_user_only, relaxed) != 0 && !switch_vm_resident_records()) {
 		return;
 	}
 	struct switch_record_entry *log =

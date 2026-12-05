@@ -153,9 +153,21 @@ TEST_F(SplitPlanCbTest, AlignedVariantSplitIsAttachedSelectedAndRoundTrippedThro
     std::string why;
     gm20b::Pipeline *pl = dev.addRecord(decoded, false, why);
     ASSERT_NE(pl, nullptr) << why;
+    ASSERT_NE(pl->variantTable, nullptr);
+    EXPECT_TRUE(pl->variantTable->hasSplit);
     gm20b::Pipeline *alignedPl = dev.variant(*pl, gm20b::AssumeUniformAligned);
     ASSERT_NE(alignedPl, pl);
     ASSERT_NE(alignedPl->splitSource, nullptr);
+
+    gm20b::RuntimeRecord noSplitRec = decoded;
+    noSplitRec.keyString = "split-plan-cb-nosplit";
+    noSplitRec.pipeline.keyHash = 0x8199;
+    noSplitRec.split = false;
+    noSplitRec.variants[0].split = false;
+    gm20b::Pipeline *noSplitPl = dev.addRecord(noSplitRec, false, why);
+    ASSERT_NE(noSplitPl, nullptr) << why;
+    ASSERT_NE(noSplitPl->variantTable, nullptr);
+    EXPECT_FALSE(noSplitPl->variantTable->hasSplit);
     const uint32_t savedIns = alignedPl->splitSource->rec.cost.savedPixelInstructions;
     EXPECT_EQ(savedIns, 220u);
 

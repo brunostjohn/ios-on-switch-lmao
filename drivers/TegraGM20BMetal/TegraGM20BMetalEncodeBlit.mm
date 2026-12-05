@@ -576,7 +576,8 @@ static void fillImage(gm20b::BlitEncoder *be, gm20b::Texture image, const gm20b:
 }
 
 bool encodeBlit(SwitchMetalCommandBuffer *cb, const Cmd &c, gm20b::CommandBuffer *rc, gm20b::BlitEncoder *&be,
-                std::set<SwitchMetalTexture *> &fresh, SwitchMetalStandInFresh &standInFresh, const char **why)
+                std::set<__unsafe_unretained SwitchMetalTexture *> &fresh, SwitchMetalStandInFresh &standInFresh,
+                const char **why)
 {
     switch (c.op) {
     case OpCopyTexture: {

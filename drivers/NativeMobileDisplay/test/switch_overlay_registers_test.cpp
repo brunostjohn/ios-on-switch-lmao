@@ -150,6 +150,13 @@ struct Display {
     void mediaFlipFromGate()
     {}
 
+    bool allowPlaneReplace = true;
+
+    bool planeMayReplace() const
+    {
+        return allowPlaneReplace;
+    }
+
 #include "../SwitchDisplayBandwidthDisplay.h"
 #include "../SwitchOverlayRegisters.h"
 #include "../SwitchPlaneAdmissionDrop.h"
@@ -785,4 +792,57 @@ TEST(OverlayRegisters, ResumeFailureDuringRecoveryKeepsItsSwapsAndArmsTheOffTarg
     EXPECT_FALSE(display.planeSetOf(display.planeLatch.armed).on());
     EXPECT_EQ(display.planeSetOf(display.planeLatch.armed).pendingSeq, 7u);
     EXPECT_EQ(display.dc[Display::kWinBBase + native_planes::kOptions], 0u);
+}
+
+TEST(OverlayRegisters, RepeatedHoldsPreserveEarliestPendingSequence)
+{
+    Display display;
+    ASSERT_TRUE(display.stage(video(native_planes::kBt709, 1)));
+    auto moved1 = video(native_planes::kBt709, 2);
+    moved1.seq = 2;
+    moved1.window[0].image.position = (100u << 16) | 40;
+    moved1.window[0].image.size = (640u << 16) | 360;
+    EXPECT_FALSE(display.stage(moved1));
+    ASSERT_TRUE(display.planeHeldSet);
+    EXPECT_EQ(display.planeHeld.pendingSeq, 2u);
+    EXPECT_EQ(display.planeHeld.seq, 2u);
+
+    auto moved2 = moved1;
+    moved2.window[0].slot = 3;
+    moved2.seq = 3;
+    EXPECT_FALSE(display.stage(moved2));
+    ASSERT_TRUE(display.planeHeldSet);
+    EXPECT_EQ(display.planeHeld.pendingSeq, 2u);
+    EXPECT_EQ(display.planeHeld.seq, 3u);
+    EXPECT_EQ(display.planeHeld.window[0].slot, 3);
+}
+
+TEST(OverlayRegisters, MergedArmedOverlayHoldsNextSetInsteadOfSuperseding)
+{
+    Display display;
+    ASSERT_TRUE(display.stage(video(native_planes::kBt709, 1)));
+    ASSERT_EQ(display.sets[display.planeLatch.armed].pendingSeq, 1u);
+    display.sets[display.planeLatch.armed].seq = 2;
+
+    auto next = video(native_planes::kBt709, 2);
+    next.seq = 3;
+    EXPECT_FALSE(display.stage(next));
+    EXPECT_TRUE(display.planeHeldSet);
+    EXPECT_EQ(display.planeLatch.superseded, Display::Commits::kNone);
+    EXPECT_EQ(display.planeHeld.pendingSeq, 3u);
+    EXPECT_EQ(display.planeHeld.seq, 3u);
+}
+
+TEST(OverlayRegisters, UiSupersessionBlocksOverlayReplacement)
+{
+    Display display;
+    ASSERT_TRUE(display.stage(video(native_planes::kBt709, 1)));
+    display.allowPlaneReplace = false;
+
+    auto next = video(native_planes::kBt709, 2);
+    next.seq = 2;
+    EXPECT_FALSE(display.stage(next));
+    EXPECT_TRUE(display.planeHeldSet);
+    EXPECT_EQ(display.planeLatch.superseded, Display::Commits::kNone);
+    EXPECT_EQ(display.planeHeld.pendingSeq, 2u);
 }

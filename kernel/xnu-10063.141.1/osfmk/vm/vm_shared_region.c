@@ -117,8 +117,8 @@
 static void
 switch_sr_mark_contig_object(vm_object_t obj, uint64_t va, uint64_t obj_offset, bool force_phase)
 {
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
-	if (obj == VM_OBJECT_NULL) {
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+	if (PAGE_SHIFT != 14 || obj == VM_OBJECT_NULL) {
 		return;
 	}
 	const uint8_t phase = switch_vm_contig_phase(va, obj_offset, PAGE_SHIFT);

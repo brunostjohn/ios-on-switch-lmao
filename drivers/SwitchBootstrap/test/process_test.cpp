@@ -126,7 +126,11 @@ static int switch_test_kevent(int queue, const struct kevent *changes, int count
         }
         if (switch_failed_stage == "event")
             EV_SET(events, 42, EVFILT_PROC, EV_ERROR, 0, EPERM, nullptr);
-        else if (switch_failed_stage == "timeout")
+        else if (switch_failed_stage == "late-exit") {
+            EV_SET(&events[0], 1, EVFILT_TIMER, 0, 0, 0, nullptr);
+            EV_SET(&events[1], 42, EVFILT_PROC, 0, NOTE_EXIT, 0, nullptr);
+            return 2;
+        } else if (switch_failed_stage == "timeout")
             EV_SET(events, 1, EVFILT_TIMER, 0, 0, 0, nullptr);
         else
             EV_SET(events, 42, EVFILT_PROC, 0, NOTE_EXIT, 0, nullptr);
@@ -260,6 +264,9 @@ int main()
     switch_expected_timeout = 240;
     assert(switch_bootstrap_run_update(shell, preparing) == EIO);
     switch_expected_timeout = 60;
+    switch_failed_stage = "late-exit";
+    assert(!switch_bootstrap_run_daemon("bootstrap", plist, &daemon_status) &&
+           daemon_status == SWITCH_LAUNCHCTL_DISABLED);
     switch_failed_stage = "timeout";
     assert(switch_bootstrap_run_daemon("bootstrap", plist, &daemon_status) == ETIMEDOUT);
     assert(switch_bootstrap_run_daemon("exec", plist, &daemon_status) == EINVAL);

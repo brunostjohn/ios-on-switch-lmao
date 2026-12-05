@@ -40,7 +40,7 @@ void scanReturnTaken(const OriginalLegacySwapRequest *request)
 int scanEntryOf(const void *page) const
 {
     for (unsigned k = 0; k < kSlots; ++k)
-        if (page && slots[k].memory == page)
+        if (page && __atomic_load_n(&slots[k].memory, __ATOMIC_ACQUIRE) == page)
             return kSlot0 + static_cast<int>(k);
     return kNoBuffer;
 }

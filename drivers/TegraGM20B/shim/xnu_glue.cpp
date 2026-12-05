@@ -210,24 +210,25 @@ constexpr uint32_t PMC_INTR_0 = 0x100, PMC_INTR_1 = 0x104, PMC_INTR_EN_0 = 0x140
 constexpr uint64_t kCheckNs = 1000000000;  // a quiet wait looks at PMC this often
 constexpr uint64_t kGraceNs = 50000000;    // for a wake already under way
 constexpr uint32_t kStorm = 1000;          // consecutive interrupts nvkm did not handle
-volatile uint32_t gIrqRuns;
+volatile uint32_t gIrqRuns[2];
 switch_gpu_wake_word gWake;
 void wakeAfterPass();
 #if TGM_STATS
 uint64_t gIrqPasses[2];  // by line: stall, nonstall
 uint64_t gJobPasses
 	[2];  // by line, the passes that found a channel's fence moved: the work loop thread's alone
-// passes and filters by the CPU that ran them: each written by the pass's work loop thread, or by the filter on the
+// passes and filters by the CPU that ran them: each written by its work loop thread, or by the filter on the
 // frame CPU the lines are routed to, alone
-uint64_t gIrqCpus[4], gFilterCpus[4];
+uint64_t gIrqCpus[2][4], gFilterCpus[4];
 uint64_t gGlobalWakeups;  // threads woken on the global word
 #endif
 volatile int gIrqActive, gGpuOff;
-uint32_t gUnhandled;
+uint32_t gUnhandled[2];
 volatile uint8_t *gPmc;
+IOWorkLoop *gStallLoop;
 IOWorkLoop *gIrqLoop;
 IOInterruptEventSource *gIrqSources[2];
-IOCommandGate *gPassGate;  // nvxnu_pass_try's way to try the work loop's gate
+IOCommandGate *gPassGate;  // nvxnu_pass_try's way to try the nonstall work loop's gate
 
 uint32_t pmc(uint32_t offset)
 {
@@ -275,48 +276,62 @@ void gpuInterrupt(OSObject *, IOInterruptEventSource *source, int)
 	// a line taken before nvxnu_irq_suspend() whose pass runs after it: the GPU is off now
 	if (__atomic_load_n(&gGpuOff, __ATOMIC_ACQUIRE))
 		return;
-	// the work loop's runs never overlap: its counts are a load and a store
-	__atomic_store_n(&gIrqRuns, __atomic_load_n(&gIrqRuns, __ATOMIC_RELAXED) + 1,
+	const int line = source == gIrqSources[1] ? 1 : 0;
+	// each line runs on its own work loop (stall on gStallLoop, nonstall on gIrqLoop): its own counts are a load and a store
+	__atomic_store_n(&gIrqRuns[line], __atomic_load_n(&gIrqRuns[line], __ATOMIC_RELAXED) + 1,
 			 __ATOMIC_RELAXED);
 #if TGM_STATS
-	uint64_t &passes = gIrqPasses[source == gIrqSources[1]];
+	uint64_t &passes = gIrqPasses[line];
 	__atomic_store_n(&passes, __atomic_load_n(&passes, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
 	const unsigned cpu = static_cast<unsigned>(cpu_number()) % 4;
-	__atomic_store_n(&gIrqCpus[cpu], __atomic_load_n(&gIrqCpus[cpu], __ATOMIC_RELAXED) + 1,
+	__atomic_store_n(&gIrqCpus[line][cpu],
+			 __atomic_load_n(&gIrqCpus[line][cpu], __ATOMIC_RELAXED) + 1,
 			 __ATOMIC_RELAXED);
-#else
-	(void)source;
 #endif
-	const int line = source == gIrqSources[1] ? 1 : 0;
-	gIrqErrorsLen = 0;
-	gIrqErrors[0] = 0;
-	__atomic_store_n(&gIrqThread, current_thread(), __ATOMIC_RELAXED);
+	if (!line) {
+		gIrqErrorsLen = 0;
+		gIrqErrors[0] = 0;
+		__atomic_store_n(&gIrqThread, current_thread(), __ATOMIC_RELAXED);
+	}
 	// the nonstall line carries the job interrupts alone: no nvkm pass, its lock or its tree reads
 	const int handled = line ? switch_gpu_nonstall_ack(gPmc) : nvxnu_poll_irqs();
-	const unsigned moved = tgm_chans_completed();
-	__atomic_store_n(&gIrqThread, static_cast<thread_t>(nullptr), __ATOMIC_RELAXED);
-#if TGM_STATS
-	if (moved)
-		__atomic_store_n(&gJobPasses[line],
-				 __atomic_load_n(&gJobPasses[line], __ATOMIC_RELAXED) + 1,
-				 __ATOMIC_RELAXED);
-#else
-	(void)moved;
-#endif
-	if (gIrqErrorsLen && __atomic_load_n(&gErrorsFatal, __ATOMIC_ACQUIRE) &&
+	if (!line)
+		__atomic_store_n(&gIrqThread, static_cast<thread_t>(nullptr), __ATOMIC_RELAXED);
+	if (!line && gIrqErrorsLen && __atomic_load_n(&gErrorsFatal, __ATOMIC_ACQUIRE) &&
 	    !(gErrorsContained && gErrorsContained(gIrqErrors)))
 		panic("tegra-gm20b: GPU error: %s", gIrqErrors);
 	if (handled == 1) {
-		gUnhandled = 0;
-	} else if (++gUnhandled >= kStorm) {
+		gUnhandled[line] = 0;
+	} else if (++gUnhandled[line] >= kStorm) {
 		gpuPanic("storm",
 			 line ? "channel bit still set after its acknowledgement" : "unhandled",
-			 gUnhandled);
+			 gUnhandled[line]);
 	}
-	tgm_present_pass();
-	tgm_promise_pass();
-	wakeAfterPass();
-	switch_gpu_backing_completed();
+	auto finishPass = [&] {
+		const unsigned moved = tgm_chans_completed();
+#if TGM_STATS
+		if (moved)
+			__atomic_store_n(&gJobPasses[line],
+					 __atomic_load_n(&gJobPasses[line], __ATOMIC_RELAXED) + 1,
+					 __ATOMIC_RELAXED);
+#else
+		(void)moved;
+#endif
+		tgm_present_pass();
+		tgm_promise_pass();
+		wakeAfterPass();
+		switch_gpu_backing_completed();
+	};
+	if (line) {
+		finishPass();
+	} else {
+		gIrqLoop->runAction(
+			[](OSObject *, void *ctx, void *, void *, void *) -> IOReturn {
+				(*static_cast<decltype(finishPass) *>(ctx))();
+				return kIOReturnSuccess;
+			},
+			nullptr, static_cast<void *>(&finishPass));
+	}
 }
 
 // Both lines' primary filter: the present watch's producer, read from memory alone (the GPU may be powered down); true,
@@ -373,7 +388,8 @@ int idleOn(event_t event, Current current, nvxnu_u32 seq, nvxnu_u64 deadline_ns)
 		if (sleepUntil(event, current, seq,
 			       deadline_ns - now < kCheckNs ? deadline_ns : now + kCheckNs))
 			return 1;
-		const uint32_t runs = __atomic_load_n(&gIrqRuns, __ATOMIC_RELAXED);
+		const uint32_t runs = __atomic_load_n(&gIrqRuns[0], __ATOMIC_RELAXED) +
+				      __atomic_load_n(&gIrqRuns[1], __ATOMIC_RELAXED);
 		const bool pending = pmcPending();
 		if (pending && pendingSeen && runs == runsAtPending)
 			gpuPanic("lost", "wait", seq);
@@ -483,7 +499,8 @@ extern "C" void nvxnu_irq_cpus(nvxnu_u64 passes[4], nvxnu_u64 filters[4], nvxnu_
 {
 #if TGM_STATS
 	for (int cpu = 0; cpu < 4; cpu++) {
-		passes[cpu] = __atomic_load_n(&gIrqCpus[cpu], __ATOMIC_RELAXED);
+		passes[cpu] = __atomic_load_n(&gIrqCpus[0][cpu], __ATOMIC_RELAXED) +
+			      __atomic_load_n(&gIrqCpus[1][cpu], __ATOMIC_RELAXED);
 		filters[cpu] = __atomic_load_n(&gFilterCpus[cpu], __ATOMIC_RELAXED);
 	}
 	*global_wakeups = __atomic_load_n(&gGlobalWakeups, __ATOMIC_RELAXED);
@@ -560,18 +577,24 @@ extern "C" void nvxnu_irq_start(void)
 	if (__atomic_load_n(&gIrqActive, __ATOMIC_ACQUIRE))
 		return;
 	gPmc = switch_mmio_map(kGpuBar0, 0x3000);
+	gStallLoop = IOWorkLoop::workLoop();
 	gIrqLoop = IOWorkLoop::workLoop();
-	for (int i = 0; i < 2; i++) {
-		IOService *nub = switch_interrupt_nub(kGpuIntids[i], false);
-		gIrqSources[i] = gIrqLoop
-					 ? IOFilterInterruptEventSource::filterInterruptEventSource(
-						   gIrqLoop, gpuInterrupt, gpuFilter, nub, 0)
-					 : nullptr;
-		if (!gPmc || !gIrqSources[i] ||
-		    gIrqLoop->addEventSource(gIrqSources[i]) != kIOReturnSuccess) {
-			panic("tegra-gm20b: cannot attach the GPU %s interrupt (INTID %u)",
-			      i ? "nonstall" : "stall", kGpuIntids[i]);
-		}
+	IOService *stallNub = switch_interrupt_nub(kGpuIntids[0], false);
+	gIrqSources[0] = gStallLoop ? IOFilterInterruptEventSource::filterInterruptEventSource(
+					      gStallLoop, gpuInterrupt, gpuFilter, stallNub, 0)
+				    : nullptr;
+	if (!gPmc || !gIrqSources[0] ||
+	    gStallLoop->addEventSource(gIrqSources[0]) != kIOReturnSuccess) {
+		panic("tegra-gm20b: cannot attach the GPU stall interrupt (INTID %u)",
+		      kGpuIntids[0]);
+	}
+	IOService *nub = switch_interrupt_nub(kGpuIntids[1], false);
+	gIrqSources[1] = gIrqLoop ? IOFilterInterruptEventSource::filterInterruptEventSource(
+					    gIrqLoop, gpuInterrupt, gpuFilter, nub, 0)
+				  : nullptr;
+	if (!gIrqSources[1] || gIrqLoop->addEventSource(gIrqSources[1]) != kIOReturnSuccess) {
+		panic("tegra-gm20b: cannot attach the GPU nonstall interrupt (INTID %u)",
+		      kGpuIntids[1]);
 	}
 	gPassGate = IOCommandGate::commandGate(gIrqLoop);
 	if (!gPassGate || gIrqLoop->addEventSource(gPassGate) != kIOReturnSuccess)
@@ -581,21 +604,20 @@ extern "C" void nvxnu_irq_start(void)
 		source->enable();
 }
 
-// System sleep: the GPU's power goes after this returns. Both lines are masked first; the flag is set on the work loop, so
-// a pass already running finishes before it and a pass for an interrupt taken earlier, which IOInterruptEventSource still
-// delivers after disable(), returns without reading the GPU.
+// System sleep: the GPU's power goes after this returns. Both lines are masked first; the flag is set on both work loops
+// (stall first, matching the stall -> nonstall lock order), so any pass already running finishes before this returns.
 extern "C" void nvxnu_irq_suspend(void)
 {
 	if (!__atomic_load_n(&gIrqActive, __ATOMIC_ACQUIRE))
 		return;
 	for (auto *source : gIrqSources)
 		source->disable();
-	gIrqLoop->runAction(
-		[](OSObject *, void *, void *, void *, void *) -> IOReturn {
-			__atomic_store_n(&gGpuOff, 1, __ATOMIC_RELEASE);
-			return kIOReturnSuccess;
-		},
-		nullptr);
+	const auto markOff = [](OSObject *, void *, void *, void *, void *) -> IOReturn {
+		__atomic_store_n(&gGpuOff, 1, __ATOMIC_RELEASE);
+		return kIOReturnSuccess;
+	};
+	gStallLoop->runAction(markOff, nullptr);
+	gIrqLoop->runAction(markOff, nullptr);
 }
 
 // A channel's teardown, after it cleared its slot of tgm_chan_table: an empty action on the pass's work loop, which runs
@@ -652,7 +674,7 @@ extern "C" void nvxnu_irq_resume(void)
 {
 	if (!__atomic_load_n(&gIrqActive, __ATOMIC_ACQUIRE))
 		return;
-	gUnhandled = 0;
+	gUnhandled[0] = gUnhandled[1] = 0;
 	__atomic_store_n(&gGpuOff, 0, __ATOMIC_RELEASE);
 	for (auto *source : gIrqSources)
 		source->enable();

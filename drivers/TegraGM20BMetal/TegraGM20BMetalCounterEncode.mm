@@ -121,7 +121,7 @@ const SwitchMetalCounterMark *SwitchMetalCounterEmit::end(size_t position) const
     return std::lower_bound(first_, last_, position + 1, before);
 }
 
-bool SwitchMetalCounterEmit::at(size_t position) const
+bool SwitchMetalCounterEmit::atSlow(size_t position) const
 {
     return begin(position) != end(position);
 }
@@ -135,25 +135,25 @@ uint64_t SwitchMetalCounterEmit::take(const SwitchMetalCounterMark &m)
     return storage->_raw.va + uint64_t(m.index) * gm20b::counters::kRecordBytes;
 }
 
-void SwitchMetalCounterEmit::started(size_t position, gm20b::RenderEncoder &e)
+void SwitchMetalCounterEmit::startedSlow(size_t position, gm20b::RenderEncoder &e)
 {
     for (const SwitchMetalCounterMark *m = begin(position); m != end(position); m++)
         e.timestampAtStart(take(*m), m->point);
 }
 
-void SwitchMetalCounterEmit::started(size_t position, gm20b::ComputeEncoder &e)
+void SwitchMetalCounterEmit::startedSlow(size_t position, gm20b::ComputeEncoder &e)
 {
     for (const SwitchMetalCounterMark *m = begin(position); m != end(position); m++)
         e.timestamp(take(*m));
 }
 
-void SwitchMetalCounterEmit::started(size_t position, gm20b::BlitEncoder &e)
+void SwitchMetalCounterEmit::startedSlow(size_t position, gm20b::BlitEncoder &e)
 {
     for (const SwitchMetalCounterMark *m = begin(position); m != end(position); m++)
         e.timestamp(take(*m), false);
 }
 
-void SwitchMetalCounterEmit::ended(size_t position)
+void SwitchMetalCounterEmit::endedSlow(size_t position)
 {
     gm20b::counters::Stamp stamps[8];
     size_t count = 0;

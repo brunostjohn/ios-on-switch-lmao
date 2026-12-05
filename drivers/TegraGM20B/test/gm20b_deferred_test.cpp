@@ -238,6 +238,60 @@ TEST_F(Deferred, ANewImportGetsRowsUnlessTheDisplayHoldsIt)
 	EXPECT_TRUE(gone(p[0]));
 }
 
+TEST_F(Deferred, SameSurfaceReImportAdoptsDeferredTiledStateWithZeroUntile)
+{
+	const auto p = pages(0xd1280000);
+	tgm_record record{nullptr, 315};
+	tgm_coh *c = import(p, 315, record, 0);
+	EXPECT_EQ(ask(c), 1);
+	tgm_coherency_cleaned(c);
+	tgm_coherency_put(c);
+	ASSERT_EQ(record.deferred, c);
+	ASSERT_EQ(movesOf(TGM_RELAYOUT_TILE_IN_PLACE), 1);
+	gMoves.clear();
+
+	int covered = 0;
+	tgm_coh *again = tgm_coherency_add(p[0], 315, p.data(), kPages, 1, 0, &covered);
+	EXPECT_EQ(again, c);
+	EXPECT_EQ(covered, 1);
+	EXPECT_EQ(tgm_coherency_pin(again, reinterpret_cast<switch_gpu_backing *>(1), &gSurface,
+				    releaseSurface),
+		  0);
+	tgm_coherency_import(again, &record, 0);
+	EXPECT_EQ(record.deferred, nullptr);
+	EXPECT_TRUE(gMoves.empty());
+	EXPECT_TRUE(tgm_coh_is_block_linear(again));
+	EXPECT_EQ(tgm_coherency_layout(again, kW, kH, kBpp, kRow, 0), 1);
+	EXPECT_TRUE(gMoves.empty());
+
+	tgm_coherency_put(again);
+	EXPECT_EQ(record.deferred, c);
+	EXPECT_TRUE(gMoves.empty());
+	tgm_coherency_record_gone(&record);
+	EXPECT_TRUE(gone(p[0]));
+}
+
+TEST_F(Deferred, DifferentSurfaceOrNonSurfaceReImportUntilesDeferredPages)
+{
+	const auto p = pages(0xd12c0000);
+	tgm_record record{nullptr, 316};
+	tgm_coh *c = import(p, 316, record, 1);
+	EXPECT_EQ(ask(c), 1);
+	tgm_coherency_cleaned(c);
+	tgm_coherency_put(c);
+	ASSERT_EQ(record.deferred, c);
+	gMoves.clear();
+
+	int covered = 0;
+	tgm_coh *other = tgm_coherency_add(p[0], 317, p.data(), kPages, 1, 0, &covered);
+	ASSERT_NE(other, nullptr);
+	EXPECT_EQ(covered, 0);
+	EXPECT_EQ(movesOf(TGM_RELAYOUT_UNTILE_IN_PLACE), 1);
+	EXPECT_FALSE(tgm_coh_is_block_linear(other));
+	tgm_coherency_put(other);
+	EXPECT_TRUE(gone(p[0]));
+}
+
 TEST_F(Deferred, ALockOfASurfaceThatTookTheIdAgainLeavesTheDeferredEntryAlone)
 {
 	const auto p = pages(0xd1300000);
@@ -335,7 +389,8 @@ TEST_F(Deferred, UnlockedFaultOnDeferred382x176SurfaceUntilesInPlaceAndCleansCac
 	std::vector<uint8_t> want(kMapPages * 4096, 0);
 	for (uint32_t y = 0; y < kMapH; y++)
 		for (uint32_t x = 0; x < kMapW; x++)
-			want[size_t(y) * kMapRow + size_t(x) * kMapBpp] = uint8_t((x + y * 13) & 0xff);
+			want[size_t(y) * kMapRow + size_t(x) * kMapBpp] =
+				uint8_t((x + y * 13) & 0xff);
 	scatter(rp, want);
 
 	tgm_record record{nullptr, 310};

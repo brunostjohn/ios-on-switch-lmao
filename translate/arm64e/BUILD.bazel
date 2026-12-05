@@ -31,6 +31,8 @@ COPTS = [
 ]
 
 exports_files(glob(["a64x/*"]) + [
+    # Direct unit test inclusion of a64plan2 static placement/hot-image helpers.
+    "tools/a64plan2.c",
     # kernel/tests' guard that the port record sets none of SpringBoard's never-dim keys
     "xnu/port-12377/switch-on-12377.diff",
 ])

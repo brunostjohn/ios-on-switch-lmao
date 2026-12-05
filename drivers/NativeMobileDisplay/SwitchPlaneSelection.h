@@ -56,7 +56,7 @@ void planeDecide(const OriginalLegacySwapRequest *request, PlaneDecision &d)
     native_planes::Layer layers[native_planes::kLayers];
     for (unsigned i = 0; i < native_planes::kLayers; ++i) {
         PlaneLayerRecord &r = planeLayers[i];
-        OSObject *e = effective[i] && effective[i]->metaCast("IOSurface") ? effective[i] : nullptr;
+        OSObject *e = effective[i] && switch_is_iosurface(effective[i]) ? effective[i] : nullptr;
         if (updated & (1u << i)) {
             r.surface = e;
             if (e) {

@@ -80,12 +80,9 @@ bool directFrameVisible(int entry) const
     return directSlotVisible(entry);
 }
 
-// offerDirect's first step once the slot is mapped: true when the frame went to window A from here.
-bool presentDirectVisible(const OriginalLegacySwapRequest *request, int entry, uint32_t width, uint32_t height,
-                          uint64_t kickAt)
+bool presentDirectVisiblePrepared(const OriginalLegacySwapRequest *request, int entry, uint32_t width, uint32_t height,
+                                  uint64_t kickAt)
 {
-    if (!directFrameVisible(entry))
-        return false;
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
     const int scanned = ring.front;
     const bool planeChange = planeNextSet;
@@ -105,6 +102,15 @@ bool presentDirectVisible(const OriginalLegacySwapRequest *request, int entry, u
     logDirectFlip(entry, request, scanned, planeChange);
 #endif
     return true;
+}
+
+// offerDirect's first step once the slot is mapped: true when the frame went to window A from here.
+bool presentDirectVisible(const OriginalLegacySwapRequest *request, int entry, uint32_t width, uint32_t height,
+                          uint64_t kickAt)
+{
+    if (!directFrameVisible(entry))
+        return false;
+    return presentDirectVisiblePrepared(request, entry, width, height, kickAt);
 }
 
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)

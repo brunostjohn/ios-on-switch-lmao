@@ -318,11 +318,22 @@ bool TegraSMMURamView::holdPages(const uint64_t *pages, uint32_t count)
             if (!ensureSlotLocked(pages[i], TegraSMMURamViewEnv::kChunkTables))
                 return;
         }
-        while (held < count && core.hold(pages[held], TegraSMMUDomain::kPage))
-            ++held;
+        while (held < count) {
+            uint32_t run = 1;
+            while (held + run < count && pages[held + run] == pages[held + run - 1] + TegraSMMUDomain::kPage)
+                ++run;
+            if (!core.hold(pages[held], static_cast<uint64_t>(run) * TegraSMMUDomain::kPage))
+                break;
+            held += run;
+        }
         if (held < count) {
-            for (uint32_t i = 0; i < held; ++i)
-                (void)core.release(pages[i], TegraSMMUDomain::kPage);
+            for (uint32_t i = 0; i < held;) {
+                uint32_t run = 1;
+                while (i + run < held && pages[i + run] == pages[i + run - 1] + TegraSMMUDomain::kPage)
+                    ++run;
+                (void)core.release(pages[i], static_cast<uint64_t>(run) * TegraSMMUDomain::kPage);
+                i += run;
+            }
         }
         core.commit();
     });
@@ -333,8 +344,13 @@ void TegraSMMURamView::releasePages(const uint64_t *pages, uint32_t count)
 {
     bool released = true;
     locked([&](auto &core) {
-        for (uint32_t i = 0; i < count; ++i)
-            released &= core.release(pages[i], TegraSMMUDomain::kPage);
+        for (uint32_t i = 0; i < count;) {
+            uint32_t run = 1;
+            while (i + run < count && pages[i + run] == pages[i + run - 1] + TegraSMMUDomain::kPage)
+                ++run;
+            released &= core.release(pages[i], static_cast<uint64_t>(run) * TegraSMMUDomain::kPage);
+            i += run;
+        }
         core.commit();
     });
     if (!released)

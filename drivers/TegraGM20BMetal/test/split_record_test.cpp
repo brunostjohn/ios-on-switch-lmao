@@ -296,12 +296,15 @@ TEST_F(SplitRecords, RelaxedEntryPrologueLaunchAvoidsLeadingWfi)
     EXPECT_EQ(std::count(relaxed.begin(), pcas, std::make_pair(1u, uint32_t(NVB1C0_INVALIDATE_SHADER_CACHES))), 0);
     EXPECT_EQ(std::count(relaxed.begin(), pcas, std::make_pair(1u, uint32_t(NVB1C0_INVALIDATE_SHADER_CACHES_NO_WFI))),
               1);
+    const auto texInval = std::make_pair(1u, uint32_t(NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI));
+    EXPECT_EQ(std::count(relaxed.begin(), pcas, texInval), 1);
 
     const auto strict = runOnce(gm20b::EntryForm::Today);
     const auto strictPcas = std::find(strict.begin(), strict.end(), std::make_pair(1u, uint32_t(NVB1C0_SEND_PCAS_A)));
     ASSERT_NE(strictPcas, strict.end());
     EXPECT_EQ(std::count(strict.begin(), strictPcas, std::make_pair(0u, uint32_t(NVB197_WAIT_FOR_IDLE))), 0);
     EXPECT_EQ(std::count(strict.begin(), strictPcas, std::make_pair(1u, uint32_t(NVB1C0_INVALIDATE_SHADER_CACHES))), 1);
+    EXPECT_EQ(std::count(strict.begin(), strictPcas, texInval), 1);
 }
 
 TEST(SplitRecordsTiledCache, TailTiledCacheFlushSkippedAfterFlushedDrawPass)
@@ -356,4 +359,104 @@ TEST(SplitRecordsTiledCache, TailTiledCacheFlushSkippedAfterFlushedDrawPass)
     EXPECT_EQ(flushes, 1u);
     tiledDev.destroyBuffer(tiledUniforms);
     tiledDev.destroyTexture(tiledTarget);
+}
+
+TEST_F(SplitRecords, SmallBoundedQuadInFullScissorSkipsSplitPrologue)
+{
+    gm20b::RuntimeRecord rec = shapeRecord(0x618b45175101cd2bull);
+    rec.keyString = "samples=1 c0=115:15:0 ds=0/0 a0=31:0:0:16:1:1 ";
+    rec.pipeline.vertexSlot = 0;
+    rec.pipeline.vertexStride = 16;
+    rec.splitRecord.thresholdPixels = 10000;
+    std::string why;
+    gm20b::Pipeline *pl = dev.addRecord(rec, true, why);
+    ASSERT_NE(pl, nullptr) << why;
+    ASSERT_TRUE(pl->caTransform && pl->positionComponents == 4);
+
+    const float matrix[16] = {
+        2.f / 256.f, 0.f,          0.f, 0.f,  //
+        0.f,         -2.f / 256.f, 0.f, 0.f,  //
+        0.f,         0.f,          1.f, 0.f,  //
+        -1.f,        1.f,          0.f, 1.f,
+    };
+    const auto drawQuad = [&](float side) {
+        const float quad[16] = {
+            0.f,  0.f,  0.f, 1.f,  //
+            side, 0.f,  0.f, 1.f,  //
+            0.f,  side, 0.f, 1.f,  //
+            side, side, 0.f, 1.f,
+        };
+        gm20b::CommandBuffer *cb = dev.begin();
+        EXPECT_NE(cb, nullptr);
+        gm20b::PassDesc pass;
+        pass.color[0].texture = &target;
+        pass.color[0].load = gm20b::ColorAttachment::Clear;
+        pass.count = 1;
+        gm20b::RenderEncoder *e = cb->render(pass);
+        EXPECT_NE(e, nullptr);
+        e->setViewport(0, 0, 256, 256, 0, 1);
+        e->setScissor(0, 0, 256, 256);
+        e->setPipeline(pl);
+        e->setBytes(1, 0, quad, sizeof quad);
+        e->setBytes(1, 2, matrix, sizeof matrix);
+        e->setBuffer(2, 1, &uniforms, 0x1040);
+        const char *refused = nullptr;
+        EXPECT_TRUE(e->draw(kStrip, 0, 4, 1, 0, &refused)) << (refused ? refused : "?");
+        e->end();
+        const size_t splits = cb->splitRecords().size();
+        uint32_t seqno = 0;
+        EXPECT_TRUE(cb->commit(seqno));
+        return splits;
+    };
+    EXPECT_EQ(drawQuad(16.f), 0u);
+    EXPECT_EQ(drawQuad(256.f), 1u);
+}
+
+TEST_F(SplitRecords, ManyAlternatingTextureWritesAndNamingResourcesDoNotPoisonSplits)
+{
+    gm20b::RuntimeRecord glassRecord = shapeRecord(0x4c33d27bde9b894bull);
+    glassRecord.splitRecord.uboCount = 1;
+    glassRecord.splitRecord.uboCbuf[0] = 1;
+    std::string why;
+    gm20b::Pipeline *glass = dev.addRecord(glassRecord, false, why);
+    ASSERT_NE(glass, nullptr) << why;
+
+    gm20b::Texture scratchTex;
+    ASSERT_TRUE(dev.createTexture(64, 64, 115, scratchTex));
+
+    gm20b::CommandBuffer *cb = dev.begin();
+    ASSERT_NE(cb, nullptr);
+    cb->forceSplit(true);
+    cb->namingResources(true);
+    cb->use(uniforms, true);
+    cb->use(target, true);
+    cb->use(scratchTex, true);
+    cb->namingResources(false);
+
+    const char *refused = nullptr;
+    for (int i = 0; i < 40; ++i) {
+        gm20b::PassDesc pass;
+        pass.color[0].texture = (i & 1) ? &scratchTex : &target;
+        pass.color[0].load = gm20b::ColorAttachment::Clear;
+        pass.count = 1;
+        gm20b::RenderEncoder *e = cb->render(pass);
+        ASSERT_NE(e, nullptr);
+        e->end();
+    }
+    gm20b::PassDesc glassPass;
+    glassPass.color[0].texture = &target;
+    glassPass.color[0].load = gm20b::ColorAttachment::Load;
+    glassPass.count = 1;
+    gm20b::RenderEncoder *e = cb->render(glassPass);
+    ASSERT_NE(e, nullptr);
+    e->setViewport(0, 0, 256, 256, 0, 1);
+    e->setScissor(0, 0, 256, 256);
+    e->setPipeline(glass);
+    e->setBuffer(2, 1, &uniforms, 0x1000);
+    ASSERT_TRUE(e->draw(kStrip, 0, 4, 1, 0, &refused)) << (refused ? refused : "?");
+    e->end();
+    EXPECT_EQ(cb->splitRecords().size(), 1u);
+    uint32_t seqno = 0;
+    EXPECT_TRUE(cb->commit(seqno));
+    dev.destroyTexture(scratchTex);
 }

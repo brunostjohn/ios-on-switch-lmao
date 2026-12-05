@@ -311,4 +311,28 @@ TEST_F(SmmuIdentity, FullFourMiBSpanPromotesToSectionAndDemotesOnPartialRelease)
         EXPECT_EQ(core.translate(base + 0x1000ULL), base + 0x1000ULL);
     }
 }
+
+TEST_F(SmmuIdentity, ManyStaleGroupsAcrossTablesCollapseToOneAsidFlush)
+{
+    ASSERT_TRUE(core.makeTables(1ULL << 32));
+    core.commit();
+    take();
+    for (uint32_t t = 0; t < 20; ++t) {
+        const uint64_t base = 0x90000000ULL + static_cast<uint64_t>(t) * (4ULL << 20);
+        for (uint32_t g = 0; g < 8; ++g)
+            ASSERT_TRUE(core.hold(base + static_cast<uint64_t>(g) * (64ULL << 10), 0x1000));
+    }
+    core.commit();
+    take();
+    for (uint32_t t = 0; t < 20; ++t) {
+        const uint64_t base = 0x90000000ULL + static_cast<uint64_t>(t) * (4ULL << 20);
+        for (uint32_t g = 0; g < 8; ++g)
+            ASSERT_TRUE(core.release(base + static_cast<uint64_t>(g) * (64ULL << 10), 0x1000));
+    }
+    core.commit();
+    const auto events = take();
+    EXPECT_EQ(std::count(events.begin(), events.end(), std::string("flush asid 113")), 1);
+    EXPECT_EQ(std::count(events.begin(), events.end(), std::string("read back")), 0)
+        << "must collapse to one ASID flush instead of chunked table flushes";
+}
 }  // namespace

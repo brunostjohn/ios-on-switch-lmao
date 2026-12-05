@@ -29,6 +29,8 @@ constexpr uint32_t kNintendoCpuMaxKhz = 1785000;  // Horizon's boost-mode CPU cl
 constexpr uint32_t kCpuVminMv = 620;              // CPUB01_CVB_TABLE vmin_coefficients {620000, 0, 0}
 constexpr uint32_t kCpuColdFloorMv = 800;         // tegra210b01_thermal_floor_table: below 20 C
 constexpr uint32_t kCpuCapsMv[2] = {1060, 1010};  // tegra210b01_thermal_cap_table: from 64 C, from 84 C
+constexpr uint32_t kRungKhz = 1963500;            // L4T r32.7.4 tegra210b01_cpu_max_freq_table[0]: speedo 0
+constexpr uint32_t kRungMaxMv = 1120;             // L4T r32.7.4 tegra210b01_cpu_cvb_tables max_millivolts
 constexpr uint64_t kMs = 1000;                    // the tests' time unit is the microsecond
 
 // L4T CTCaer/switch-l4t-kernel-4.9 clk-tegra124-dfll-fcpu.c CPUB01_CVB_TABLE (the row every T210B01 speedo id 0/3
@@ -204,6 +206,67 @@ TEST(SwitchGovernor, CpuTableNeverAboveHorizonBoost)
             EXPECT_NE(std::find(rows.begin(), rows.end(), std::make_pair(t.khz[i], t.mv[i])), rows.end())
                 << speedo << ": " << t.khz[i] << " kHz at " << t.mv[i] << " mV";
     }
+}
+
+// The interaction rung: NVIDIA's speedo-0 maximum, at the CVB voltage cvb.c gives it, only where that fits under NVIDIA's
+// max_millivolts; this console's chip (speedo 1659) at 1045 mV, the LUT's top. A slow chip gets none, never a point
+// in between.
+TEST(SwitchGovernor, InteractionRungOnlyWhereTheVendorTableAllowsIt)
+{
+    const auto rung = [](int64_t speedo) -> std::pair<uint32_t, uint32_t> {
+        const Rows rows = cpuRows(speedo);
+        std::vector<uint32_t> khz, mv;
+        for (const auto &[k, v] : rows) {
+            khz.push_back(k);
+            mv.push_back(v);
+        }
+        const unsigned at = gov_cpu_rung(khz.data(), mv.data(), (unsigned)khz.size(), kRungKhz, kRungMaxMv);
+        return at < khz.size() ? std::make_pair(khz[at], mv[at]) : std::make_pair(0u, 0u);
+    };
+    EXPECT_EQ(rung(1659), std::make_pair(kRungKhz, 1045u));
+    EXPECT_EQ(rung(1460), std::make_pair(kRungKhz, 1120u));
+    EXPECT_EQ(rung(1450), std::make_pair(0u, 0u)) << "1125 mV, over NVIDIA's 1120";
+    for (int64_t speedo = 1400; speedo <= 1950; speedo += 10) {
+        const auto [khz, mv] = rung(speedo);
+        EXPECT_TRUE(khz == 0 || (khz == kRungKhz && mv <= kRungMaxMv)) << speedo;
+    }
+    const uint32_t noRow[] = {1785000};
+    const uint32_t noRowMv[] = {940};
+    EXPECT_EQ(gov_cpu_rung(noRow, noRowMv, 1, kRungKhz, kRungMaxMv), 1u);
+}
+
+// The table SwitchThermal's startGovernor hands the governor: the sustained rows to 1785 MHz, then the rung row alone (no
+// 1887 MHz) where the chip's CVB allows it; kInteractionRateHz 0 gives the sustained table exactly; a full table gets no
+// rung.
+TEST(SwitchGovernor, TheGovernorsTableAtStart)
+{
+    const auto build = [](int64_t speedo, uint32_t rungKhz, unsigned cap) {
+        const Rows rows = cpuRows(speedo);
+        std::vector<uint32_t> rowKhz, rowMv;
+        for (const auto &[k, v] : rows) {
+            rowKhz.push_back(k);
+            rowMv.push_back(v);
+        }
+        Table t = cpuTable(speedo);
+        t.khz.resize(24);
+        t.mv.resize(24);
+        const unsigned sustained = (unsigned)cpuTable(speedo).khz.size();
+        const unsigned count = gov_append_rung(t.khz.data(), t.mv.data(), sustained, cap, rowKhz.data(), rowMv.data(),
+                                               (unsigned)rowKhz.size(), rungKhz, kRungMaxMv);
+        t.khz.resize(count);
+        t.mv.resize(count);
+        return t;
+    };
+    const Table sustained = cpuTable(1659);
+    const Table rung = build(1659, kRungKhz, 24);
+    ASSERT_EQ(rung.khz.size(), sustained.khz.size() + 1);
+    EXPECT_TRUE(std::equal(sustained.khz.begin(), sustained.khz.end(), rung.khz.begin()));
+    EXPECT_EQ(rung.khz.back(), kRungKhz);
+    EXPECT_EQ(rung.mv.back(), 1045u);
+    EXPECT_EQ(rung.khz[rung.khz.size() - 2], kNintendoCpuMaxKhz) << "1887 MHz is never a point";
+    EXPECT_EQ(build(1659, 0, 24).khz, sustained.khz) << "kInteractionRateHz 0";
+    EXPECT_EQ(build(1450, kRungKhz, 24).khz, cpuTable(1450).khz) << "CVB over 1120 mV";
+    EXPECT_EQ(build(1659, kRungKhz, (unsigned)sustained.khz.size()).khz, sustained.khz) << "no room";
 }
 
 // L4T's caps (1060 mV from 64 C, 1010 mV from 84 C) never bind on this chip (1785 MHz needs 940 mV); on a slow chip

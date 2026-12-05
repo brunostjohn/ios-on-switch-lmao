@@ -194,6 +194,7 @@ extern int  vsnprintf(char *, size_t, const char *, va_list);
 
 #define SWITCH_KPROF_ROLE_ON 1
 #include <switch/kprof_role.h>
+#include <switch/resident.h>
 
 #define KPROF_PERIOD_NS   4000000ull        /* one sample per 4 ms of CPU work */
 #define KPROF_WINDOW_NS   10000000000ull    /* one summary every 10 s */
@@ -1136,6 +1137,55 @@ kprof_decmpfs_line(void)
 	kprof_flush();
 }
 
+/* osfmk/arm/pmap/pmap.c and osfmk/vm/vm_resident.c: the 64 KiB contiguous-hint mappings, and the reserve of
+ * physical runs that lets the shared cache's pages qualify for them. */
+extern uint64_t switch_hint_promoted, switch_hint_installed, switch_hint_unfolded, switch_hint_unfolded_aged;
+extern uint64_t switch_hint_region_flushes;
+#if defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+extern uint64_t switch_contig64_pops, switch_contig64_pages_used, switch_contig64_midblock;
+extern uint64_t switch_contig64_splits, switch_contig64_coalesced;
+#endif
+
+static void
+kprof_hint_line(void)
+{
+	static uint64_t last[10];
+	uint64_t        now[10] = {
+		os_atomic_load(&switch_hint_promoted, relaxed), os_atomic_load(&switch_hint_installed, relaxed),
+		os_atomic_load(&switch_hint_unfolded, relaxed), os_atomic_load(&switch_hint_unfolded_aged, relaxed),
+		os_atomic_load(&switch_hint_region_flushes, relaxed),
+#if defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+		os_atomic_load(&switch_contig64_pops, relaxed), os_atomic_load(&switch_contig64_pages_used, relaxed),
+		os_atomic_load(&switch_contig64_midblock, relaxed), os_atomic_load(&switch_contig64_splits, relaxed),
+		os_atomic_load(&switch_contig64_coalesced, relaxed),
+#endif
+	};
+	uint64_t        d[10];
+	uint64_t        any = 0;
+
+	for (unsigned int i = 0; i < 10; i++) {
+		d[i] = now[i] - last[i];
+		last[i] = now[i];
+		any |= d[i];
+	}
+	if (any == 0) {
+		return;
+	}
+	kprof_put("SwitchKprof hint: %llu blocks folded (%llu in all), %llu entered hinted, %llu unfolded (%llu in all), "
+	    "%llu of them by reference tracking; %llu shared-region TLB flushes; reserve %u runs, %llu taken (%llu pages "
+	    "used, %llu grabs began mid-block), %llu split, %llu re-formed", d[0], now[0], d[1], d[2], now[2], d[3], d[4],
+	    SWITCH_VM_CONTIG64_RESERVE_PAGES() / 4u, d[5], d[6], d[7], d[8], d[9]);
+	kprof_flush();
+}
+
+/* kernel/switch/vm/resident.c: the resident set and what the scan gave up of it and of the shared cache. */
+static void
+kprof_resident_line(void)
+{
+	kprof_len = switch_vm_resident_line(kprof_line, sizeof(kprof_line));
+	kprof_flush();
+}
+
 /* The busiest processes' user-mode hot spots, two processes per line. */
 #if SWITCH_KPROF_ROLE_ON
 static void
@@ -1863,6 +1913,8 @@ kprof_summary(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	}
 
 	kprof_decmpfs_line();
+	kprof_hint_line();
+	kprof_resident_line();
 	kprof_waits_line();
 	kprof_image_line();
 	kprof_faults_lines(window);

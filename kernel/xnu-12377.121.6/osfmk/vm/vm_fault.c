@@ -119,6 +119,9 @@
 #include <vm/vm_memtag.h>
 #endif /* HAS_MTE */
 #include <switch/prefetch_vm.h>
+#if (DEVELOPMENT || DEBUG) && CONFIG_PHANTOM_CACHE
+#include <vm/vm_phantom_cache_internal.h>
+#endif
 #include <switch/tiled_fault.h>
 #include <switch/vm_lazy_cow.h>
 #include <switch/pmap_hint.h>
@@ -1948,6 +1951,12 @@ vm_fault_page(
 				return VM_FAULT_MEMORY_ERROR;
 			}
 
+#if SWITCH_RESIDENT_COUNTS && CONFIG_PHANTOM_CACHE
+			if (pager->mo_pager_ops == &vnode_pager_ops && switch_vm_resident_thread()) {
+				switch_vm_resident_count_pagein(switch_vm_phantom_evicted(object, vm_object_trunc_page(offset)));
+			}
+#endif
+
 			/*
 			 * We have an absent page in place for the faulting offset,
 			 * so we can release the object lock.
@@ -1973,8 +1982,8 @@ vm_fault_page(
 			bool contig64_active = false;
 			bool contig64_boost_cluster = false;
 			vm_size_t contig64_orig_cluster_size = 0;
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
-			if (object->vo_contig_eligible && !data_already_requested && object->paging_offset == 0) {
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+			if (PAGE_SHIFT == 14 && object->vo_contig_eligible && !data_already_requested && object->paging_offset == 0) {
 				contig64_active = true;
 				uint64_t block_off = 0;
 				if (switch_vm_contig_block_start(vm_object_trunc_page(offset), object->vo_contig_phase,
@@ -3613,6 +3622,7 @@ MACRO_END
 			}
 		}
 	}
+	SWITCH_VM_PAGE_HOT_FAULT(m, page_queues_locked);
 	/* we're done with the page queues lock, if we ever took it */
 	__VM_PAGE_UNLOCK_QUEUES_IF_NEEDED();
 }

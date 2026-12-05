@@ -129,8 +129,9 @@ id<MTLTexture> gm20bFormView(SwitchMetalTexture *of, MTLPixelFormat format, MTLT
         d.depth = std::max<NSUInteger>(of->_descriptor.depth >> shift, 1);
     const bool cube = type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray;
     d.arrayLength = std::max<NSUInteger>(cube ? slices.length / 6 : slices.length, 1);
-    SwitchMetalTexture *v = [SwitchMetalTexture new];
+    SwitchMetalTexture *v = gm20bNewTextureObject();
     v->_device = of->_device;
+    gm20bReadTexDesc(d, v->_props);
     v->_descriptor = d;
     v->_kind = SwitchMetalTextureView;
     v->_parent = of;

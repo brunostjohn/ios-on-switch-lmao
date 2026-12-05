@@ -248,6 +248,80 @@ def archive_lines(inventory: str) -> list[str]:
     return out
 
 
+BACKDROP_CAPTURE_KERNEL = ' | k backdrop_capture_compute_tile_lph '
+BACKDROP_CAPTURE_LINEAR_SAMPLER = ' smp=0:1:1:0:0:0:0:0:7f7fffff:1:0:0:1:0'
+BACKDROP_CAPTURE_REGIONS = ('edge=0,0,0 threads=0', 'edge=1,1,0 threads=1')
+BACKDROP_CAPTURE_TEX = {
+    'sdr': (
+        ('80:2:1:1:02030405', '80:2:1:1:02030405'),
+        ('81:2:1:1:02030405', '81:2:1:1:02030405'),
+        ('80:2:1:1:02030405', '115:2:1:1:02030405'),
+    ),
+    'xr': (
+        ('550:2:1:1:02030405:xr2p', '550:2:1:1:02030405:xr2p'),
+        ('550:2:1:1:02030405:xr2p', '115:2:1:1:02030405'),
+        ('115:2:1:1:02030405', '550:2:1:1:02030405:xr2p'),
+        ('115:2:1:1:02030405', '115:2:1:1:02030405'),
+    ),
+    'unbounded': (
+        ('115:2:1:1:02030405', '115:2:1:1:02030405'),
+        ('550:2:1:1:02030405:xr2p', '115:2:1:1:02030405'),
+        ('80:2:1:1:02030405', '115:2:1:1:02030405'),
+    ),
+}
+
+
+def _sdr_backdrop_state(state: str) -> str:
+    for flag in ('fc_extended_range', 'fc_unbounded_range', 'fc_has_edr_factor', 'fc_has_gamma_luts'):
+        state = state.replace(f'{flag}:53:01', f'{flag}:53:00')
+    return state
+
+
+def _backdrop_capture_states(inventory: str) -> list[str]:
+    states: list[str] = []
+    seen: set[str] = set()
+    for row in inventory.splitlines():
+        kind, _owner, _source, family, line = row.split('\t')
+        if kind != 'compute' or family != 'device' or BACKDROP_CAPTURE_KERNEL not in line:
+            continue
+        _, found, tail = line.partition(' form=')
+        if not found:
+            continue
+        state = 'form=' + tail.rstrip()
+        if state not in seen:
+            seen.add(state)
+            states.append(state)
+    # 24B119's archive covers P3/XR/unbounded backdrop states and only one SDR combination; fill the SDR blend=3f
+    # closure over (downsample, edge_clear, single_quad) for non-XR displays.
+    for state in list(states):
+        if 'fc_blend_function:49:3f' not in state:
+            continue
+        sdr = _sdr_backdrop_state(state)
+        if sdr not in seen:
+            seen.add(sdr)
+            states.append(sdr)
+    return states
+
+
+def _backdrop_capture_pairs(state: str) -> tuple[tuple[str, str], ...]:
+    if 'fc_extended_range:53:01' in state:
+        return BACKDROP_CAPTURE_TEX['xr']
+    if 'fc_unbounded_range:53:01' in state:
+        return BACKDROP_CAPTURE_TEX['unbounded']
+    return BACKDROP_CAPTURE_TEX['sdr']
+
+
+def archive_backdrop_capture_lines(inventory: str) -> list[str]:
+    """Return QuartzCore's archive backdrop-capture compute states as D lines over their matched surface formats."""
+    return [
+        f'D ok=1 tg=32,32,1 {region} ib=32,32 tex=0:{src},1:{dst}{smp} | {state}'
+        for state in _backdrop_capture_states(inventory)
+        for src, dst in _backdrop_capture_pairs(state)
+        for smp in (('',) if 'fc_backdrop_downsample:53:01' in state else ('', BACKDROP_CAPTURE_LINEAR_SAMPLER))
+        for region in BACKDROP_CAPTURE_REGIONS
+    ]
+
+
 def generate(generator: list[str], arguments: list[str | Path], env: dict[str, str], what: str) -> str:
     """Run the generator; exit with its output's tail if it fails."""
     result = subprocess.run([*generator, *map(str, arguments)], env=env, capture_output=True, text=True, check=False)
@@ -355,13 +429,18 @@ def main() -> None:
     if args.step == 'corpus':
         lines, report = own_build(probe_lines(Path(args.corpus).read_text()), args.build)
         if args.archives:
+            archive_text = Path(args.archives).read_text()
             harvested = set(lines)
             # no device named them: states of tier 1 (pack/make_pack.py cold_line), unless a harvested line is theirs
             lines += [
                 line.replace(' samples=', ' tier=1 samples=', 1)
-                for line in archive_lines(Path(args.archives).read_text())
+                for line in archive_lines(archive_text)
                 if line not in harvested
             ]
+            backdrop = [line for line in archive_backdrop_capture_lines(archive_text) if line not in harvested]
+            lines += backdrop
+            if backdrop:
+                report.append(f'archive backdrop capture kernels: {len(backdrop)} lines')
         lines = stand_in_lines(lines)
         if args.app_states:
             own = app_states(Path(args.app_states).read_text())

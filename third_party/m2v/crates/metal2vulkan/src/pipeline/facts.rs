@@ -695,6 +695,10 @@ pub enum RuntimeFact {
     /// no `PrecisionNote::DeviceNanEncoding` for these writes: the consumer announces it at a
     /// draw or dispatch whose heap holds such a texture.
     HeapHalfTexelWrites { stage: Stage, packed: bool },
+    /// The kernel was compiled under `VariantKey::mask_grid` (`LoweringInputs::mask_grid`):
+    /// `Dispatch::Threads` runs whole nominal threadgroups with `MultiRegion` 1 and masks
+    /// out-of-grid invocations against `DispatchRegion`'s `threads_per_grid`.
+    MaskGrid,
 }
 
 /// What one compile made of a slot of a `RuntimeFact::UniformViewRange`.

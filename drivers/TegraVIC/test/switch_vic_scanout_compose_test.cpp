@@ -68,12 +68,12 @@ extern "C" void switch_gpu_backing_describe(switch_gpu_backing *backing, switch_
 }
 
 extern "C" int switch_gpu_backing_export_read(switch_gpu_backing *backing, switch_gpu_backing_token *token,
-                                              switch_gpu_cpu_lease **lease)
+                                              switch_gpu_snapshot_lease *lease)
 {
     EXPECT_EQ(backing, &targetBacking);
     ++exports;
     *token = {kFence, 2, SWITCH_GPU_ENGINE_VIC, 11};
-    *lease = &targetLease;
+    *lease = {&targetLease, backing, 0};
     return 0;
 }
 
@@ -135,13 +135,13 @@ protected:
         callback = nullptr;
         uses.clear();
         guards.clear();
-        video.lease = &sourceLease;
+        video.lease.lease = &sourceLease;
         video.view.native = &videoBacking;
         video.view.logical = &logicalBacking;
         video.view.guard = {&logicalBacking, &sourceGeneration, 1};
         video.view.representation = {&logicalBacking, &representationGeneration, 9};
         video.allocation.page_count = 4096;
-        card.lease = &sourceLease;
+        card.lease.lease = &sourceLease;
         card.view.native = &cardBacking;
         card.allocation.page_count = 4096;
         auto &v = sources[0];
@@ -222,7 +222,7 @@ TEST_F(SwitchVICScanoutCompose, OneJobReadsEverySourceAndWritesTheDestination)
     EXPECT_TRUE(video);
     EXPECT_TRUE(card);
     EXPECT_EQ(output.view.producer.value, kFence);
-    EXPECT_EQ(output.lease, &targetLease);
+    EXPECT_EQ(output.lease.lease, &targetLease);
     EXPECT_EQ(output.view.layout.planes[0].layout, uint32_t(SWITCH_GPU_BACKING_BLOCK_LINEAR));
     EXPECT_EQ(output.view.layout.planes[0].block_height_log2, 4u);
     EXPECT_EQ(output.view.layout.planes[0].pitch, 2560u);
@@ -259,14 +259,14 @@ TEST_F(SwitchVICScanoutCompose, ARefusedSubmissionReleasesItsMappingsAndNeverExp
     EXPECT_EQ(submit(), -16);
     EXPECT_EQ(mappings, 0u);
     EXPECT_EQ(exports, 0u);
-    EXPECT_EQ(output.lease, nullptr);
+    EXPECT_FALSE(output.lease);
 }
 
 TEST_F(SwitchVICScanoutCompose, ASourceWithoutItsFrameIsRefused)
 {
-    card.lease = nullptr;
+    card.lease = {};
     EXPECT_EQ(submit(), -22);
-    card.lease = &sourceLease;
+    card.lease.lease = &sourceLease;
     sources[1].image.span[0] = uint64_t(4097) << 12;
     EXPECT_EQ(submit(), -22);
     EXPECT_EQ(submissions, 0u);

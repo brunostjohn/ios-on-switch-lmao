@@ -142,6 +142,7 @@ static void sleep_nvkm(void)
 		    "the runlist): %llu us",
 		    us_since(start));
 	start = TGM_DEBUG_PROBES ? nvxnu_nanotime() : 0;
+	nvkm_mmu_pt_quarantine_drain_pending(device->mmu);
 	tgm_stamp_last = tgm_stamp_monotonic(tgm_stamp_last, nvkm_timer_read(device->timer));
 	/* nvgpu_mm_suspend cleans the comptag lines (FLUSH_L2_CLEAN_COMPTAGS) before its L2 flush: the backing store must
 	 * hold every line the L2 loses with its power */
@@ -428,6 +429,7 @@ void tgm_sleep(void)
 	}
 	switch_sleep_mark(SWITCH_STEP_GPU_GATE);
 	sleep_gate();
+	tgm_chan_ramfc_suspend();
 	tgm_deadline_suspend();
 #if TGM_STATS
 	tgm_stats_suspend();
@@ -471,6 +473,7 @@ void tgm_wake(void)
 	wake_fence();
 	tgm_clkgate_enable(tgm_gpu.device);
 	wake_open();
+	tgm_sched_resume();
 	tgm_deadline_resume();
 #if TGM_STATS
 	tgm_stats_resume();
@@ -489,6 +492,7 @@ int tgm_rail_down(void)
 	if (tgm_sleep_plan(tgm_gpu.stage, tgm_gpu.device != NULL) != TGM_SLEEP_FULL)
 		return -EBUSY;
 	sleep_gate();
+	tgm_chan_ramfc_suspend();
 	tgm_deadline_suspend();
 #if TGM_STATS
 	tgm_stats_suspend();

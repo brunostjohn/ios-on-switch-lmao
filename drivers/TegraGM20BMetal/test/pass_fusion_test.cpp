@@ -277,4 +277,35 @@ TEST(AttachmentLifetime, OnlyACompleteInitialClearEliminatesTheShadowInputCopy)
     EXPECT_TRUE(gm20b::attachmentStartsCleared(0, 31, 29, clears));
     EXPECT_FALSE(gm20b::attachmentStartsCleared(0, 65, 64, clears));
 }
+
+TEST(AttachmentLifetime, UntouchedMemorylessElisionAndFusionEligibilityGuardInvariants)
+{
+    Image image;
+    image.va = 0;
+    image.memoryless = true;
+    EXPECT_FALSE(gm20b::fusionTargetEligible(image, 0));
+    EXPECT_FALSE(gm20b::fusionTargetEligible(image, 0, false));
+    EXPECT_TRUE(gm20b::fusionTargetEligible(image, 0, true));
+    image.memoryless = false;
+    EXPECT_FALSE(gm20b::fusionTargetEligible(image, 0, true));
+
+    EXPECT_TRUE(gm20b::canElideMemorylessColor(true, true, false, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessColor(false, true, false, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessColor(true, false, false, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessColor(true, true, true, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessColor(true, true, false, true, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessColor(true, true, false, false, true, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessColor(true, true, false, false, false, true));
+
+    EXPECT_TRUE(gm20b::canElideMemorylessZeta(true, true, false, false, false, false, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessZeta(false, true, false, false, false, false, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessZeta(true, false, false, false, false, false, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessZeta(true, true, true, false, false, false, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessZeta(true, true, false, true, false, false, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessZeta(true, true, false, false, true, false, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessZeta(true, true, false, false, false, true, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessZeta(true, true, false, false, false, false, true, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessZeta(true, true, false, false, false, false, false, true, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessZeta(true, true, false, false, false, false, false, false, true));
+}
 }  // namespace

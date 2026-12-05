@@ -561,7 +561,7 @@
     },
     "//install:release.bzl%release": {
       "general": {
-        "bzlTransitiveDigest": "yP4OMifuFVnUnJElADN5jr1GKxmt5Ug+B2COoRnXNh8=",
+        "bzlTransitiveDigest": "ODa+MK/wdDkykdeLIPQJyfQGXVP5fye6VzLZrGHKwUM=",
         "usagesDigest": "kz4Bx3yrUSQachzleMrWfwpEYNS1LXH8mdZTjqB7yg4=",
         "recordedInputs": [],
         "generatedRepoSpecs": {

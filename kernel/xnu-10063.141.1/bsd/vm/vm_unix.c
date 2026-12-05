@@ -2784,16 +2784,21 @@ switch_ui_scale_page(const void *src, void *dst, unsigned long long src_offset, 
 	const unsigned which = (unsigned)(site - SWITCH_US_CACHE->sites);
 	const struct switch_ui_scale *scale = switch_ui_scale();
 	uint8_t *out = dst;
-	uint8_t patched[2][sizeof(site->edit[0].stock)];
+	uint8_t patched[SWITCH_US_MAX_EDITS][sizeof(site->edit[0].stock)];
+	bool in_chunk[SWITCH_US_MAX_EDITS] = { false };
+	bool matched = false;
 
 	bcopy(src, dst, SWITCH_HG_CHUNK);
 	for (unsigned i = 0; i < site->edits; i++) {
 		const struct switch_us_edit *edit = &site->edit[i];
+		if (edit->fileoff + edit->length <= src_offset || edit->fileoff >= src_offset + SWITCH_HG_CHUNK) {
+			continue;
+		}
 		if (edit->fileoff < src_offset || edit->fileoff + edit->length > src_offset + SWITCH_HG_CHUNK) {
 			return 0;
 		}
 		if (memcmp(out + (edit->fileoff - src_offset), edit->stock, edit->length) != 0) {
-			if (!os_atomic_xchg(&switch_us_logged[which], 1, relaxed)) {
+			if (!(os_atomic_or_orig(&switch_us_logged[which], 2u, relaxed) & 2u)) {
 				printf("SwitchUIScale: %s cache bytes at 0x%llx are not the shipped ones, page left stock\n",
 				    site->name, edit->fileoff);
 			}
@@ -2804,12 +2809,20 @@ switch_ui_scale_page(const void *src, void *dst, unsigned long long src_offset, 
 		} else if (!switch_ui_scale_edit_bytes(edit->kind, scale, patched[i], edit->size)) {
 			return 0;
 		}
+		in_chunk[i] = true;
+		matched = true;
+	}
+	if (!matched) {
+		return 0;
 	}
 	for (unsigned i = 0; i < site->edits; i++) {
+		if (!in_chunk[i]) {
+			continue;
+		}
 		const struct switch_us_edit *edit = &site->edit[i];
 		memcpy(out + (edit->fileoff - src_offset) + edit->at, patched[i], edit->size);
 	}
-	if (!os_atomic_xchg(&switch_us_logged[which], 1, relaxed)) {
+	if (!(os_atomic_or_orig(&switch_us_logged[which], 1u, relaxed) & 1u)) {
 		printf("SwitchUIScale: %s %s at %s\n", site->name, site->applied, scale->name);
 	}
 	return 0;
@@ -2859,7 +2872,7 @@ switch_ui_scale_pager(const struct switch_us_site *site, vm_object_t file_object
 	};
 	memory_object_t mo = apple_protect_pager_setup(file_object, site->page_fileoff,
 	    site->page_fileoff + site->chunk_offset, &crypt_info,
-	    site->chunk_offset, site->chunk_offset + SWITCH_HG_CHUNK, TRUE);
+	    site->chunk_offset, switch_us_site_chunk_end(site), TRUE);
 	if (mo == MEMORY_OBJECT_NULL) {
 		printf("SwitchUIScale: %s pager setup failed, cache text left stock\n", site->name);
 		return MEMORY_OBJECT_NULL;

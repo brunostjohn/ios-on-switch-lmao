@@ -510,7 +510,11 @@ TEST(GM20BFacadeHandlers, AWaitForCompletionAfterScheduledIsWokenByItsRange)
     [kept.lastObject waitUntilCompleted];
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     printf("longest waitUntilCompleted after waitUntilScheduled: %.2f ms\n", longest);
+#if __has_feature(thread_sanitizer)
+    EXPECT_LT(longest, 1500.0);
+#else
     EXPECT_LT(longest, 250.0);
+#endif
 }
 
 // A client's draws alone in their passes over a whole target are measured (band_rates.h): each commit hands its

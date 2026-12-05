@@ -15,24 +15,30 @@
 #include "xr_pools.h"
 #include "zeta_colour.h"
 
+static inline void beginEncoder(__unsafe_unretained SwitchMetalCommandBuffer *cb,
+                                __unsafe_unretained SwitchMetalEncoder *e)
+{
+    if (cb->_active)
+        [(SwitchMetalEncoder *)cb->_active endEncoding];  // Metal: one encoder at a time
+    if (!cb->_recordStartTicks)
+        cb->_recordStartTicks = mach_absolute_time();
+    if (cb->_commandLog)
+        cb->_directIneligible = true;
+    cb->_renderSlots.reset();
+    e->_device = cb->_device;
+    e->_cb = cb;
+    cb->_active = e;
+    cb->_encOpen = false;
+    cb->_encAt = cb->_plan.size();  // its first command is the next one recorded
+    cb->_encOpen = true;
+    cb->_encFailed = false;
+}
+
 @implementation SwitchMetalCommandBuffer (Encoders)
 
 - (void)begin:(__unsafe_unretained SwitchMetalEncoder *)e
 {
-    if (_active)
-        [(SwitchMetalEncoder *)_active endEncoding];  // Metal: one encoder at a time
-    if (!_recordStartTicks)
-        _recordStartTicks = mach_absolute_time();
-    if (_commandLog)
-        _directIneligible = true;
-    _renderSlots.reset();
-    e->_device = _device;
-    e->_cb = self;
-    _active = e;
-    _encOpen = false;
-    _encAt = _plan.size();  // its first command is the next one recorded
-    _encOpen = true;
-    _encFailed = false;
+    beginEncoder(self, e);
 }
 
 static NSUInteger (*gRetainCountIMP)(id, SEL) = nullptr;
@@ -48,30 +54,46 @@ static void resetRenderEncoder(__unsafe_unretained SwitchMetalRenderEncoder *e)
     e->_sampEpoch = 0;
     e->_formVariant = e->_sampledVariant = nullptr;
     e->_formSamplers[0] = e->_formSamplers[1] = 0;
-    e->_cubicTextures[0] = {};
-    e->_cubicTextures[1] = {};
-    e->_sampledSlots = {};
+    if (e->_hasTextureMasks) {
+        e->_cubicTextures[0] = {};
+        e->_cubicTextures[1] = {};
+        e->_rawSrgbTextures[0] = {};
+        e->_rawSrgbTextures[1] = {};
+        e->_sampledSlots = {};
+        e->_hasTextureMasks = false;
+    }
     e->_eligibility = e->_checkedEligibility = 0;
     e->_checkedEpoch = 0;
     e->_checkedPipeline = nullptr;
     e->_drawn = nullptr;
     e->_drawnVariant = nullptr;
-    memset(e->_formats, 0, sizeof(e->_formats));
+    for (uint32_t i = 0; i < e->_count; ++i)
+        e->_formats[i] = 0;
     e->_count = 0;
     e->_zeta = 0;
     e->_samples = 0;
     e->_turn = 0;
     e->_passAt = 0;
-    e->_ds = gm20b::DepthStencilDesc{};
+    if (__builtin_expect(e->_dsSet, 0)) {
+        e->_ds = gm20b::DepthStencilDesc{};
+        e->_dsSet = false;
+    }
     e->_hasForms = false;
+    e->_shadowMode = 0;
+    e->_caVertexSlot = 255;
+    e->_drawReady = false;
     e->_renderAt = 0;
-    e->_visibility = nil;
-    e->_visibilityAccumulate = false;
+    if (__builtin_expect(e->_visibility != nil || e->_visibilityAccumulate, 0)) {
+        e->_visibility = nil;
+        e->_visibilityAccumulate = false;
+    }
     e->_drew = false;
-    e->_tessFactors = nil;
-    e->_tessFactorOffset = e->_tessFactorStride = 0;
-    e->_tessScale = 0;
-    e->_tessScaleSet = NO;
+    if (__builtin_expect(e->_tessFactors != nil || e->_tessScaleSet, 0)) {
+        e->_tessFactors = nil;
+        e->_tessFactorOffset = e->_tessFactorStride = 0;
+        e->_tessScale = 0;
+        e->_tessScaleSet = NO;
+    }
 }
 
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(__unsafe_unretained MTLRenderPassDescriptor *)d
@@ -90,44 +112,20 @@ static void resetRenderEncoder(__unsafe_unretained SwitchMetalRenderEncoder *e)
         }
     }
     if (!e) {
-        e = (__bridge_transfer SwitchMetalRenderEncoder *)gm20bPoolNew([SwitchMetalRenderEncoder class]);
+        e = (__bridge_transfer SwitchMetalRenderEncoder *)gm20bPoolNew(gSwitchMetalRenderEncoderClass);
         if (!_commandLog)
             _recycledRenderEncoder = e;
     }
-    [self begin:e];
+    beginEncoder(self, e);
     if (!_commandLog) {
-        SwitchMetalPass fastFacts;
-        if (gm20bPassReadFast(self, d, e, fastFacts)) {
-            if (!_directIneligible) {
-                bool directOk = e->_visibility == nil && e->_turn == 0;
-                for (uint8_t cm = fastFacts.colorMask; cm && directOk; cm &= uint8_t(cm - 1)) {
-                    const SwitchMetalPass::Color &a = fastFacts.color[__builtin_ctz(cm)];
-                    __unsafe_unretained SwitchMetalTexture *x = (SwitchMetalTexture *)a.texture;
-                    const gm20b::Texture &raw = x->_raw;
-                    if (a.level != 0 || raw.rotation != 0 ||
-                        (a.store != MTLStoreActionStore && a.store != MTLStoreActionDontCare) ||
-                        raw.nativePlane != ~0u || raw.sampled || raw.standIn || raw.xrPlanes || raw.texelRows ||
-                        raw.planarStandIn || gm20bFormatTarget(x) || gm20bWholeViewTarget(x) ||
-                        gm20b::plainRowsPooled(raw) || gm20b::xrPlanesOverlap(raw) ||
-                        raw.type == gm20b::fx::kTexOneDBuffer)
-                        directOk = false;
-                }
-                if (directOk && fastFacts.depth) {
-                    __unsafe_unretained SwitchMetalTexture *z = (SwitchMetalTexture *)fastFacts.depth;
-                    if (z->_raw.format == MTLPixelFormatDepth16Unorm ||
-                        (fastFacts.zeta[0].texture && fastFacts.zeta[0].store != MTLStoreActionStore &&
-                         fastFacts.zeta[0].store != MTLStoreActionDontCare) ||
-                        (fastFacts.zeta[1].texture && fastFacts.zeta[1].store != MTLStoreActionStore &&
-                         fastFacts.zeta[1].store != MTLStoreActionDontCare) ||
-                        (fastFacts.zeta[0].texture && fastFacts.zeta[1].texture &&
-                         fastFacts.zeta[0].texture != fastFacts.zeta[1].texture))
-                        directOk = false;
-                }
-                if (!directOk)
-                    _directIneligible = true;
-            }
-            e->_passAt = uint32_t(_passes.size());
-            _passes.emplace_back(fastFacts);
+        const uint32_t passAt = uint32_t(_passes.size());
+        SwitchMetalPass *fastFacts = _passes.prepareBack();
+        bool directOk = false;
+        if (gm20bPassReadFast(self, d, e, *fastFacts, _directIneligible ? nullptr : &directOk)) {
+            _passes.commitBack();
+            if (!_directIneligible && !directOk)
+                _directIneligible = true;
+            e->_passAt = passAt;
             e->_renderAt = _plan.size();
             gm20bBeginKeptRender(self, e->_passAt);
             SWITCH_METAL_STAT(gm20b::countPass(gm20b::PassOpen::Hit));
@@ -347,7 +345,7 @@ static void resetRenderEncoder(__unsafe_unretained SwitchMetalRenderEncoder *e)
     _directIneligible = true;
     SwitchMetalBlitEncoder *e =
         (__bridge_transfer SwitchMetalBlitEncoder *)gm20bPoolNew([SwitchMetalBlitEncoder class]);
-    [self begin:e];
+    beginEncoder(self, e);
     [self record:cmd(OpBlit)];
     return (id<MTLBlitCommandEncoder>)e;
 }
@@ -363,13 +361,33 @@ static void resetRenderEncoder(__unsafe_unretained SwitchMetalRenderEncoder *e)
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type
 {
     _directIneligible = true;
-    SwitchMetalComputeEncoder *e =
-        (__bridge_transfer SwitchMetalComputeEncoder *)gm20bPoolNew([SwitchMetalComputeEncoder class]);
+    __unsafe_unretained SwitchMetalComputeEncoder *recycled = !_commandLog ? _recycledComputeEncoder : nil;
+    SwitchMetalComputeEncoder *e = nil;
+    if (recycled && recycled->_ended && !recycled->_label && !recycled->_traceId && recycled->_counterPending.empty()) {
+        if (!gRetainCountIMP) {
+            gRetainCountSel = sel_registerName("retainCount");
+            gRetainCountIMP = (NSUInteger (*)(id, SEL))class_getMethodImplementation([NSObject class], gRetainCountSel);
+        }
+        if (gRetainCountIMP(recycled, gRetainCountSel) == 1) {
+            gm20bResetComputeEncoder(recycled);
+            e = recycled;
+        }
+    }
+    if (!e) {
+        e = (__bridge_transfer SwitchMetalComputeEncoder *)gm20bPoolNew(gSwitchMetalComputeEncoderClass);
+        if (!_commandLog)
+            _recycledComputeEncoder = e;
+    }
     e->_type = type;
-    [self begin:e];
-    Cmd m = cmd(OpCompute);
-    m.a = uint32_t(type);
-    [self record:m];
+    beginEncoder(self, e);
+    if (__builtin_expect(!_commandLog, 1)) {
+        _predicates.computeEncoder(uint32_t(type));
+        _plan.recordComputeBegin(uint32_t(type));
+    } else {
+        Cmd m = cmd(OpCompute);
+        m.a = uint32_t(type);
+        [self record:m];
+    }
     return (id<MTLComputeCommandEncoder>)e;
 }
 

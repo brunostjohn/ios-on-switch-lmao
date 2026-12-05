@@ -60,8 +60,9 @@ static void copy_reset_work(void *unused)
 	int cur = __atomic_load_n(&copy_reset.state, __ATOMIC_ACQUIRE);
 
 	(void)unused;
-	__atomic_compare_exchange_n(&copy_reset.again, &second, AGAIN_OFF, false, __ATOMIC_SEQ_CST,
-				    __ATOMIC_RELAXED);
+	if (reset)
+		__atomic_compare_exchange_n(&copy_reset.again, &second, AGAIN_OFF, false,
+					    __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
 	WRITE_ONCE(copy_reset.engine_status, status);
 	for (;;) {
 		int next = 0;

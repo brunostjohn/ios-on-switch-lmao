@@ -111,6 +111,11 @@ static inline int stats_on(void)
 	return TGM_STATS;
 }
 
+static inline int stamps_on(void)
+{
+	return TGM_JOB_STAMPS;
+}
+
 static inline void tgm_stats_l2_inval(const struct tgm_chan *chan, int host_written, int tlb)
 {
 #if TGM_STATS

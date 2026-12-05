@@ -321,6 +321,9 @@ pub fn function_key(
     if inputs.folded_groups {
         h.bytes(b"folded-groups");
     }
+    if inputs.mask_grid {
+        h.bytes(b"mask-grid");
+    }
     // Appended only when set, in its derived `Debug` form (an ordered map of integers and plain
     // enums, a total encoding as `inputs_encoding`'s).
     if !inputs.zeroed_colors.is_empty() {

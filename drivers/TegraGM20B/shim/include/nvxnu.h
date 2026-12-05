@@ -191,6 +191,11 @@ void nvxnu_dcache_sync(void);
 unsigned nvxnu_gpu_ordered_begin(void);
 void nvxnu_gpu_ordered_end(unsigned scope);
 int nvxnu_gpu_ordered(void);
+int nvxnu_pt_quarantine_ready(void);
+int nvxnu_pt_quarantine_flush(void (*fn)(void *arg, int status), void *arg);
+void nvxnu_mmu_invalidate_all(void);
+void nvxnu_mmu_invalidate_all_locked(void);
+void nvxnu_tags_clear_schedule(void);
 nvxnu_u64 nvxnu_current_thread(void);
 
 /* the system's page faults so far (every vm_fault) and the zero-filled ones among them (XNU's vm_stat counters); with the

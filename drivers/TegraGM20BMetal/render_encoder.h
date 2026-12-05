@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 #include "alpha_control.h"
+#include "attachment_lifetime.h"
 #include "attachment_order.h"
 #include "attachment_view.h"
 #include "band_rates.h"
@@ -121,6 +122,7 @@ struct RenderEncoderKept {
     std::vector<std::array<uint32_t, 4>> rects_;
     std::vector<Clear> initialClears_;
     std::vector<bool> tiles_;
+    uint32_t prologueScratch_[1024];
 };
 
 // Cold per-pass arrays reset selectively by RenderEncoder::remake() via dirty masks.
@@ -136,12 +138,21 @@ struct RenderEncoderCold {
     PassDesc pass_;
     Tessellation tess_;
     uint32_t amplificationViewports_[kAmplificationMaps] = {}, amplificationLayers_[kAmplificationMaps] = {};
+    mme::AmplificationWords heldAmplification_ = {~0u};
     uint32_t reachScissor_[4] = {};  // a reach draw's Metal scissor and viewport, each bounding the other
     double reachViewport_[4] = {};
     uint64_t streamVa_[kPackVertexStreams] = {}, streamLimit_[kPackVertexStreams] = {};
     uint32_t streamFormat_[kPackVertexStreams] = {};
     const Texture *shadowOf_[8] = {};
     bool memoryless_[8] = {};
+    ZcullPass zcull_;
+    SeparateZeta separate_;
+    DepthBiasFactors depthBias_;
+    DrawTiming candidate_;
+    DepthStencilDesc ds_;
+    uint32_t stencilRef_[2] = {};
+    uint32_t blendColor_[4] = {};
+    uint32_t compatibleSampleMasks_[4]{};
 };
 
 // Trivially-destructible per-pass hot state reset in one placement-new by RenderEncoder::remake().
@@ -152,6 +163,12 @@ struct RenderEncoderPass {
         kColdTess = 1u << 0,
         kColdAmp = 1u << 1,
         kColdReach = 1u << 2,
+        kColdZcull = 1u << 3,
+        kColdSeparate = 1u << 4,
+        kColdDepthBias = 1u << 5,
+        kColdCandidate = 1u << 6,
+        kColdDs = 1u << 7,
+        kColdBlend = 1u << 8,
     };
 
     struct MovedBindings {
@@ -172,6 +189,7 @@ struct RenderEncoderPass {
     uint16_t streamsBound_ = 0;
     uint8_t shadowMask_ = 0;
     uint8_t memorylessMask_ = 0;
+    uint8_t elidedMemorylessMask_ = 0;
     uint8_t clearableMask_ = 0;
     uint8_t startStampCount_ = 0;
     uint32_t reachStep_ = 0, reachW_ = 0, reachH_ = 0;
@@ -185,14 +203,12 @@ struct RenderEncoderPass {
     uint32_t amplifications_ = 1, amplification_ = 0;
     bool amplifying_ = false, amplificationDirty_ = true;
     bool amplificationScratchDirty_ = true;
-    mme::AmplificationWords heldAmplification_ = {~0u};
     const Pipeline *prepared_ = nullptr;  // what the last prepare() drew with, and its set 0's address
     uint64_t preparedSet_ = 0;
     uint32_t passDraws_ = 0;
-    DrawTiming candidate_;  // the pass's first draw, measured at the pass's end when it stays the only one
     Pipeline *pipeline_ = nullptr, *emitted_ = nullptr;
     const Pipeline *compatible_ = nullptr;
-    uint32_t compatibleSampleMasks_[4]{}, compatibleRasterMask_ = kSampleMaskAll;
+    uint32_t compatibleRasterMask_ = kSampleMaskAll;
     bool skipDraw_ = false;
     bool residualsPushed_ = false;  // the last draw's push words held SlotBindOffset residuals (RenderEncoder::prepare)
     bool spillDirty_ = true;
@@ -201,6 +217,7 @@ struct RenderEncoderPass {
     uint32_t streamFormatKnown_ = 0;
     uint64_t ibVa_ = 0, ibEnd_ = 0;
     uint32_t ibSize_ = 0;
+    const Buffer *ibBuf_ = nullptr;
     uint64_t rootTableVa_[2] = {};
     uint32_t rootTableSlots_[2] = {}, rootBufDirty_[2] = {~0u, ~0u};
     bool rootTableWrites_[2] = {};
@@ -212,27 +229,22 @@ struct RenderEncoderPass {
     uint32_t scissor_[2] = {}, viewport_[8] = {};
     float depthRange_[2] = {0, 1};
     bool scissorDirty_ = true, viewportDirty_ = true;
-    DepthStencilDesc ds_;
+    bool defaultViewport_ = true, defaultViewportWordsReady_ = false;
     const DepthStencilState *dsState_ = &DepthStencilState::metalDefault();
-    uint32_t stencilRef_[2] = {};
     bool dsDirty_ = true;
-    ZcullPass zcull_;                         // zcull.h
     const Pipeline *zcullProgram_ = nullptr;  // the state zcull_ last saw
     Texture *shaderDepth_ = nullptr, *shaderStencil_ = nullptr, *shaderStencilTemp_ = nullptr;
     uint8_t shaderTestsActive_ = 0;
     bool shadowStencil_ = false;  // the draws are a shader-side stencil's (shader_test_push.h shadowStencil)
-    SeparateZeta separate_;
     Texture *separateTemp_ = nullptr;
     const Texture *zetaShadowOf_ = nullptr;
 #if SWITCH_METAL_DIAGNOSTICS
     bool zetaShadowCompressed_ = false;  // Device::probeZetaShadow's: zetaShadowOf_ is copied without its decompress
 #endif
-    DepthBiasFactors depthBias_;
     Raster raster_;
     bool depthClamp_ = false;
     bool clipDirty_ = true;
-    uint32_t clipHeld_ = 0;        // the channel's SET_VIEWPORT_CLIP_CONTROL since the encoder's first bind
-    uint32_t blendColor_[4] = {};  // Metal's default, (0, 0, 0, 0), until the encoder sets one
+    uint32_t clipHeld_ = 0;  // the channel's SET_VIEWPORT_CLIP_CONTROL since the encoder's first bind
     bool blendColorDirty_ = true;
     uint32_t topology_ = ~0u, restart_ = ~0u;
     uint32_t alphaWanted_ = 0;  // the bound Metal state's alpha to coverage and alpha to one (alpha_control.h)
@@ -255,7 +267,6 @@ struct RenderEncoderPass {
     uint32_t probeZcullKeep_ = 0;
 #endif
     uint32_t readBits_ = 0, areaW_ = 0, areaH_ = 0;
-    std::array<uint8_t, 8> ropLayers_ = {};
     bool narrowed_ = false;
     uint64_t drawPixels_ = 0;
     PixelBox drawBox_;
@@ -293,7 +304,13 @@ public:
     // Made again where it is for a new pass: resets only RenderEncoderPass and touched/active slots in RenderEncoderKept.
     void remake();
 
-    void setPipeline(Pipeline *p);
+    void setPipeline(Pipeline *p)
+    {
+        alphaWanted_ = 0;
+        if (pipeline_ == p)
+            return;
+        pipeline_ = p;
+    }
 
     // The bound Metal state's alpha to coverage and alpha to one (alpha_control.h alphaControl), after setPipeline
     void setAlphaControl(uint32_t control)
@@ -306,16 +323,65 @@ public:
     void setBytesAt(int stage, uint32_t slot, uint64_t va, uint32_t length, const uint8_t *cpu,
                     const Buffer *allocation = nullptr);
 
+    bool setNamedBytesBatched(uint32_t stageIdx, uint32_t slot, uint64_t va, uint32_t length, const uint8_t *cpu,
+                              uint64_t resourceVa)
+    {
+        Bound &old = bufs_[stageIdx][slot];
+        if (__builtin_expect(
+                old.va == va && old.size == length && !old.buffer && old.cpu == cpu && old.resourceVa == resourceVa, 0))
+            return false;
+        old = {va, nullptr, 0, cpu, resourceVa, length, true};
+        return true;
+    }
+
+    bool setBufferBatched(uint32_t stageIdx, uint32_t slot, const Buffer *b, uint64_t offset)
+    {
+        const Bound next = b ? Bound{b->va + offset,
+                                     b,
+                                     offset,
+                                     b->cpu && offset < b->length ? b->cpu + offset : nullptr,
+                                     0,
+                                     uint32_t(std::min<uint64_t>(b->length - std::min(offset, b->length), 0xffffffffu)),
+                                     false}
+                             : Bound{};
+        Bound &old = bufs_[stageIdx][slot];
+        if (old.va == next.va && old.size == next.size && old.buffer == next.buffer && old.offset == next.offset &&
+            old.cpu == next.cpu)
+            return false;
+        old = next;
+        return true;
+    }
+
+    bool setBufferOffsetBatched(uint32_t stageIdx, uint32_t slot, uint64_t offset)
+    {
+        const Buffer *b = bufs_[stageIdx][slot].buffer;
+        if (!b)
+            return false;
+        return setBufferBatched(stageIdx, slot, b, offset);
+    }
+
+    void finishBuffersMoved(uint32_t stageIdx, uint32_t mask)
+    {
+        ++bindingRevision_;
+        moved_.buffers[stageIdx] |= mask;
+        touched_.buffers[stageIdx] |= mask;
+        rootBufDirty_[stageIdx] |= mask;
+    }
+
+    void setNamedBytesFast(int stage, uint32_t slot, uint64_t va, uint32_t length, const uint8_t *cpu,
+                           uint64_t resourceVa)
+    {
+        const uint32_t at = uint32_t(stage - 1);
+        if (setNamedBytesBatched(at, slot, va, length, cpu, resourceVa))
+            finishBuffersMoved(at, 1u << slot);
+    }
+
     void setNamedBytesAt(int stage, uint32_t slot, uint64_t va, uint32_t length, const uint8_t *cpu,
                          uint64_t resourceVa)
     {
         if (slot >= 31 || stage < 1 || stage > 2)
             return;
-        Bound &old = bufs_[stage - 1][slot];
-        if (old.va == va && old.size == length && !old.buffer && old.cpu == cpu && old.resourceVa == resourceVa)
-            return;
-        old = {va, nullptr, 0, cpu, resourceVa, length, true};
-        bufferMoved(stage, slot);
+        setNamedBytesFast(stage, slot, va, length, cpu, resourceVa);
     }
 
     void setBuffer(int stage, uint32_t slot, const Buffer *buffer, uint64_t offset);
@@ -331,6 +397,11 @@ public:
         }
     }
 
+    bool hasTouchedStrides() const
+    {
+        return touched_.strides != 0;
+    }
+
     // setVertexAmplificationCount:viewMappings: (amplification.cpp): each draw after draws `count` amplifications, one
     // after another, amplification a through its mapping's viewport and render target offsets (0 past the mappings)
     using RenderEncoderCold::kAmplificationMaps;
@@ -338,7 +409,18 @@ public:
                           const uint32_t (&layers)[kAmplificationMaps]);
 
     // stage 1 vertex, 2 fragment; the one-argument forms bind the fragment stage
-    void setTexture(int stage, uint32_t slot, const Texture *t);
+#define SWITCH_GM20B_INLINE_SET_TEXTURE 1
+
+    void setTexture(int stage, uint32_t slot, const Texture *t)
+    {
+        if (__builtin_expect(t && t->import && t->nativePlane != ~0u, 0))
+            t = resolveNativeTexture(t);
+        const uint32_t at = stage == 1 ? 0 : 1;
+        if (slot < kStageTextures && textures_[at][slot] != t) {
+            textures_[at][slot] = t;
+            textureMoved(at, slot);
+        }
+    }
 
     // what TegraGM20BMetalEncode found this pass reads in its recording, before end()
     void plan(const PassUses &uses)
@@ -346,9 +428,19 @@ public:
         planned_.copyFrom(uses);
     }
 
+    PassUses &plannedUses()
+    {
+        return planned_;
+    }
+
     bool mayFetch() const
     {
         return mayFetch_;
+    }
+
+    const Device *device() const
+    {
+        return dev_;
     }
 
     uint32_t areaWidth() const
@@ -407,7 +499,23 @@ public:
         rootBufDirty_[0] = rootBufDirty_[1] = ~0u;
     }
 
-    void setScissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+    void setScissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+    {
+        if (__builtin_expect(reachStep_ != 0, 0))
+            return setScissorReachSlow(x, y, w, h);
+        const uint32_t x0 = std::min(x, areaW_), y0 = std::min(y, areaH_);
+        w = uint32_t(std::min<uint64_t>(uint64_t(x) + w, areaW_)) - x0;
+        h = uint32_t(std::min<uint64_t>(uint64_t(y) + h, areaH_)) - y0;
+        sc_[0] = x0;
+        sc_[1] = y0;
+        sc_[2] = w;
+        sc_[3] = h;
+        scissor_[0] = (x0 + w) << 16 | x0;
+        scissor_[1] = (y0 + h) << 16 | y0;
+        scissorDirty_ = true;
+        views_.scissors = 1;
+    }
+
     void setBlendColor(const float rgba[4]);
     void setDepthStencil(const DepthStencilState *s);  // null: Metal's default state
     void setStencilReference(uint32_t front, uint32_t back);
@@ -522,7 +630,11 @@ public:
     // false where the driver cannot take it
     bool setVisibility(uint32_t mode, const Buffer *results, uint64_t offset, bool accumulate);
     // the Metal encoder's results to their offsets, at its end (a fused pass's too)
-    void finishVisibility();
+    void finishVisibility()
+    {
+        if (__builtin_expect(visibility_ != nullptr, 0))
+            finishVisibilitySlow();
+    }
     // reach.h: the pass a reach target's, at `step` frame pixels a texel, of a frame `width` x `height`: viewports and
     // scissors in the target's units, no depth/stencil state; and the state set last, its reach twin for the draws after
     void beginReach(uint32_t step, uint32_t width, uint32_t height);
@@ -553,6 +665,9 @@ private:
 #endif
 
     void clearTouchedBindings();
+    void finishVisibilitySlow();
+    const Texture *resolveNativeTexture(const Texture *texture);
+    void setScissorReachSlow(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
     bool indirect(uint32_t primitive, bool indexed, const Buffer *arguments, uint64_t offset, const char **why);
 
     // A draw under vertex amplification is one amplify macro call (amplification.cpp), but where runs of its
@@ -649,10 +764,15 @@ private:
     void noteCandidate(uint64_t units, uint32_t bands);
 #if SWITCH_METAL_DIAGNOSTICS
     void notePrice(uint64_t units, BandGrid grid, uint32_t instances) const;
+    bool measurePass(bool drained);
 #else
     void noteReleaseDraw(uint64_t units, uint32_t bands);
+
+    bool measurePass(bool) const
+    {
+        return false;
+    }
 #endif
-    bool measurePass(bool drained);
     // whether the prepared draw of `pl` is drawn whole, never in bands: it amplifies, or may choose a viewport past 0 and so
     // its scissor, which bands do not narrow; and its words so, an amplify call where it amplifies
     bool drawnWhole(const Pipeline &pl) const;
@@ -704,11 +824,18 @@ private:
         return samplers_[handleStage(e)][e.sampler];
     }
 
+    struct PrecomputedDrawGeometry {
+        PixelBox vp0Limit{};
+        bool hasVp0Limit = false;
+        const Pipeline *geomPipe = nullptr;
+        std::optional<WrittenRegion::Analysis> analysis;
+    };
+
     // the state a draw needs but its draw parameters, which its macro call writes (vertices [vFirst, vFirst + vCount) of
     // the stream are CPU-cleaned): the first vertex a draw of vertices starts at, or the base vertex an indexed one adds to
     // each index
     bool prepare(Pipeline *pl, uint32_t primitive, int32_t first, uint32_t vFirst, uint32_t vCount, bool indexed,
-                 const char **why);
+                 const char **why, const PrecomputedDrawGeometry *pre = nullptr);
     // `pl`'s split twin where the draw is large enough for it to save time and its prologue can read what the draw binds
     Pipeline *splitTwin(Pipeline *pl, WrittenRegion::Analysis &analysis) const;
     // the facts of a draw of `pl` its bindings decide, worked out where the bindings moved since the last draw, never as
@@ -788,6 +915,17 @@ private:
     {
         return planeRect(0, 0, areaW_, areaH_);
     }
+};
+
+class ScopedPassMemorylessHints {
+public:
+    explicit ScopedPassMemorylessHints(PassMemorylessHints hints);
+    ~ScopedPassMemorylessHints();
+    ScopedPassMemorylessHints(const ScopedPassMemorylessHints &) = delete;
+    ScopedPassMemorylessHints &operator=(const ScopedPassMemorylessHints &) = delete;
+
+private:
+    PassMemorylessHints prev_;
 };
 
 }  // namespace gm20b

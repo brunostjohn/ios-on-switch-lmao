@@ -136,6 +136,7 @@ IOReturn AGXDeviceUserClient::boFreeMethod(const TegraGM20BAbiBoFree *in)
 {
 	uint64_t dropVa = 0, dropBytes = 0;
 	bool dropGuard = false;
+	switch_gpu_backing *setBacking = nullptr;
 	IOLockLock(lock_);
 	if (submitGate_.closed() || !parkWaitStableLocked(in->handle)) {
 		IOLockUnlock(lock_);
@@ -153,12 +154,21 @@ IOReturn AGXDeviceUserClient::boFreeMethod(const TegraGM20BAbiBoFree *in)
 		dropBytes = bo->bytes;
 		dropGuard = bo->parkedGuard;
 	}
+	if (bo->backing && switch_gpu_backing_set(bo->backing)) {
+		setBacking = bo->backing;
+		switch_gpu_backing_retain(setBacking);
+	}
 	const IOReturn ret = boFree(in);
 	if (ret != kIOReturnSuccess) {
 		if (Bo *still = findBo(in->handle))
 			still->freeing = false;
 	}
 	IOLockUnlock(lock_);
+	if (setBacking) {
+		if (!ret)
+			switch_gpu_backing_member_freed(setBacking);
+		switch_gpu_backing_release(setBacking);
+	}
 	if (!ret && dropVa)
 		switch_iokit_drop_parked_range(task_, dropVa, dropBytes, dropGuard);
 	return ret;

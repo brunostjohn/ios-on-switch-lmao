@@ -73,13 +73,18 @@ bool Store::open(const std::string &root, uint64_t stack, const gm20b::Digest &r
     if (!writer_.open(path_, identity, kSlots, kDataBytes, error, boot_))
         return false;
     // Retired entries are reclaimed here, before this compiler registers the file
-    if (!crowdedLocked())
+    if (!crowdedLocked()) {
+        ++mappingGen_;
         return true;
+    }
     writer_.close();
     std::string compacted;
     if (!switch_seed_pack::compactStore(path_, identity, kSlots, kDataBytes, compacted, UINT64_MAX, UINT32_MAX, boot_))
         unlink(path_.c_str());
-    return writer_.open(path_, identity, kSlots, kDataBytes, error, boot_);
+    if (!writer_.open(path_, identity, kSlots, kDataBytes, error, boot_))
+        return false;
+    ++mappingGen_;
+    return true;
 }
 
 bool Store::crowdedLocked() const
@@ -171,13 +176,15 @@ void Store::retire(const gm20b::Digest &name, const gm20b::CacheKey &key)
         delta_.push_back({true, false, name, {}});
 }
 
-Store::Put Store::put(const gm20b::Digest &name, const std::string &entry)
+Store::Put Store::put(const gm20b::Digest &name, const std::string &entry, uint64_t *writtenGen)
 {
     std::lock_guard<std::mutex> l(lock_);
     if (entry.size() > UINT32_MAX)
         return Put::Failed;
     switch (writer_.put(name.data(), reinterpret_cast<const uint8_t *>(entry.data()), uint32_t(entry.size()), true)) {
     case switch_seed_pack::StoreWriter::Put::Added:
+        if (writtenGen && mappingGen_ > *writtenGen)
+            *writtenGen = mappingGen_;
         if (compacting_)
             delta_.push_back({false, true, name, entry});
         return Put::Added;
@@ -189,16 +196,21 @@ Store::Put Store::put(const gm20b::Digest &name, const std::string &entry)
 }
 
 Store::Put Store::put(const gm20b::Digest &name, const gm20b::CacheKey &key, const std::string &entry,
-                      gm20b::Digest &at, const std::function<bool(const std::string &held)> &keep)
+                      gm20b::Digest &at, const std::function<bool(const std::string &held)> &keep, uint64_t *writtenGen)
 {
     std::lock_guard<std::mutex> l(lock_);
     if (entry.size() > UINT32_MAX)
         return Put::Failed;
     std::string_view held;
-    if (findViewLocked(name, key, held, at) && keep && keep(std::string(held)))
+    if (findViewLocked(name, key, held, at) && keep && keep(std::string(held))) {
+        if (writtenGen && mappingGen_ > *writtenGen)
+            *writtenGen = mappingGen_;
         return Put::Kept;
+    }
     switch (writer_.put(at.data(), reinterpret_cast<const uint8_t *>(entry.data()), uint32_t(entry.size()), true)) {
     case switch_seed_pack::StoreWriter::Put::Added:
+        if (writtenGen && mappingGen_ > *writtenGen)
+            *writtenGen = mappingGen_;
         if (compacting_)
             delta_.push_back({false, true, at, entry});
         return Put::Added;
@@ -229,7 +241,7 @@ static std::vector<std::vector<uint8_t>> entrySlots(const gm20b::CacheKey &key, 
     return slots;
 }
 
-Store::Put Store::putProgramSlots(const gm20b::CacheKey &key, const std::string &entry)
+Store::Put Store::putProgramSlots(const gm20b::CacheKey &key, const std::string &entry, uint64_t *writtenGen)
 {
     for (std::vector<uint8_t> &slot : entrySlots(key, entry)) {
         if (slot.size() < gm20b::kProgramSlotPage)
@@ -240,6 +252,8 @@ Store::Put Store::putProgramSlots(const gm20b::CacheKey &key, const std::string 
         const auto put = writer_.put(name.data(), slot.data(), uint32_t(slot.size()));
         if (put == switch_seed_pack::StoreWriter::Put::Full)
             return Put::Full;
+        if (writtenGen && mappingGen_ > *writtenGen)
+            *writtenGen = mappingGen_;
         if (put == switch_seed_pack::StoreWriter::Put::Added && compacting_)
             delta_.push_back(
                 {false, false, name, std::string(reinterpret_cast<const char *>(slot.data()), slot.size())});
@@ -286,6 +300,7 @@ bool Store::compactShadowLocked(uint64_t keepBytes, uint32_t keepEntries, std::s
             return false;
         }
         writer_.swap(shadow);
+        ++mappingGen_;
         compacting_ = false;
         delta_.clear();
     }
@@ -321,6 +336,7 @@ bool Store::makeRoom(std::string &error)
             std::lock_guard<std::mutex> l(lock_);
             if (!rename(freshPath.c_str(), path_.c_str())) {
                 writer_.swap(fresh);
+                ++mappingGen_;
                 error = "the full store could not be written again (" + rebuildError + "): made anew";
                 goto done;
             }
@@ -333,7 +349,10 @@ bool Store::makeRoom(std::string &error)
         writer_.close();
         unlink(path_.c_str());
         error = "the full store could not be written again (" + rebuildError + "): made anew";
-        return writer_.open(path_, identity_, kSlots, kDataBytes, error, boot_);
+        if (!writer_.open(path_, identity_, kSlots, kDataBytes, error, boot_))
+            return false;
+        ++mappingGen_;
+        return true;
     }
 done:
     fresh.close();

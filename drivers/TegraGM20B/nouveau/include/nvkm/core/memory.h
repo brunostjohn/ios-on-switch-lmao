@@ -8,6 +8,7 @@ struct nvkm_vmm;
 
 struct nvkm_tags {
 	struct nvkm_mm_node *mn;
+	struct nvkm_tags *next;
 	refcount_t refcount;
 };
 
@@ -63,6 +64,8 @@ void nvkm_memory_tags_put(struct nvkm_memory *, struct nvkm_device *,
 			  struct nvkm_tags **);
 void nvkm_memory_tags_hold(struct nvkm_memory *, struct nvkm_device *,
 			   struct nvkm_tags **);
+void nvkm_memory_tags_drain(struct nvkm_device *,
+			    void (*clear)(struct nvkm_device *, u32, u32));
 
 #define nvkm_memory_target(p) (p)->func->target(p)
 #define nvkm_memory_page(p) (p)->func->page(p)

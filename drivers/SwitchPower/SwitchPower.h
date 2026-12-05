@@ -42,13 +42,15 @@ void switch_5v_rail_vote(unsigned int user_bit, bool need);
 // thread context, it logs). Callers: SwitchTouch (each touch interrupt), NativeLegacyDisplay (a present two or more
 // refresh periods after the last one, while frames keep coming), XNU exec_activate_image (LAUNCH), switch_perf_role
 // (FOREGROUND, a launch counted apart) and IOPMrootDomain at SpringBoard's System Boot Complete (BOOT_DONE, whether or
-// not the boot band's 60 s bound closed the band first).
+// not the boot band's 60 s bound closed the band first). SHELL moves no clock: XNU exec_activate_image sends it when
+// SpringBoard starts, which opens the boot's wait window (SwitchWaitWindows.h) until BOOT_DONE.
 enum {
     SWITCH_PERF_HINT_TOUCH = 1,
     SWITCH_PERF_HINT_FRAME_MISS = 2,
     SWITCH_PERF_HINT_LAUNCH = 3,
     SWITCH_PERF_HINT_BOOT_DONE = 4,
     SWITCH_PERF_HINT_FOREGROUND = 5,
+    SWITCH_PERF_HINT_SHELL = 6,
 };
 
 void switch_perf_hint(unsigned int hint);
@@ -57,6 +59,11 @@ void switch_perf_hint(unsigned int hint);
 // `foreground` to TASK_FOREGROUND_APPLICATION: an app launched or resumed to the front, a prewarmed one included, which
 // no exec marks. That is a FOREGROUND hint.
 void switch_perf_role(bool foreground);
+
+// SwitchTouch's work loop, after an interrupt whose report put a contact down, moved one or lifted one (its stamp in
+// switch_touch_last_contact_change): wakes the governor's owner if that opens the interaction rung. A few loads; a
+// signal only when the rung opens.
+void switch_perf_contact(void);
 
 // The CPU clock the governor last applied, in kHz; 0 when the CPU is not governed (PLL or fixed DFLL mode). Any
 // context (one atomic load): kprof prints it next to its measured per-core clock.

@@ -3,32 +3,32 @@
   "theme": "sequoia",
   "name": "ios-on-switch-lmao",
   "colors": {
-    "primary": "#9A5B00",
-    "light": "#F0A21E",
-    "dark": "#9A5B00"
+    "primary": "#6D4ED8",
+    "light": "#F5A6DB",
+    "dark": "#9D84F6"
   },
   "background": {
     "color": {
-      "light": "#FFFFFF",
-      "dark": "#121315"
+      "light": "#F8F5FE",
+      "dark": "#110D22"
     }
   },
   "fonts": {
     "heading": {
-      "family": "Barlow Semi Condensed",
-      "source": "/fonts/barlow-semi-condensed-600.woff2",
+      "family": "Sora",
+      "source": "/fonts/sora-600.woff2",
       "format": "woff2",
       "weight": 600
     },
     "body": {
-      "family": "Barlow",
-      "source": "/fonts/barlow-400.woff2",
+      "family": "Sora",
+      "source": "/fonts/sora-400.woff2",
       "format": "woff2",
       "weight": 400
     }
   },
   "appearance": {
-    "default": "light"
+    "default": "dark"
   },
   "favicon": "/favicon.svg",
   "logo": {

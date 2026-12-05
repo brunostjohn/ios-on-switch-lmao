@@ -269,7 +269,14 @@ TEST(SwitchCacheHardeningSource, PretranslatedLocksAndPrefetchAtomics)
     const std::string psave = SourceText("../switch/vm/prefetch_save.c");
 
     EXPECT_EQ(pace.find("__ATOMIC_SEQ_CST"), std::string::npos);
-    EXPECT_EQ(pvm.find("__ATOMIC_SEQ_CST"), std::string::npos);
+    // One, once a boot: the fence between the user replay's re-arm and its read of the shutdown request.
+    const size_t fence = pvm.find("__atomic_thread_fence(__ATOMIC_SEQ_CST);");
+    ASSERT_NE(fence, std::string::npos);
+    const size_t token = pvm.find("__ATOMIC_SEQ_CST");
+    EXPECT_GT(token, fence);
+    EXPECT_EQ(pvm.find("__ATOMIC_SEQ_CST", token + 1), std::string::npos);
+    EXPECT_GT(fence, pvm.find("bool switch_vm_prefetch_begin_user("));
+    EXPECT_LT(fence, pvm.find("void switch_vm_prefetch_end_replay(void)"));
     EXPECT_NE(pvm.find("switch_vm_prefetch_wait_save_delay("), std::string::npos);
     EXPECT_NE(psave.find("switch_vm_prefetch_wait_save_delay("), std::string::npos);
 }

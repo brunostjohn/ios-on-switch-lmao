@@ -60,6 +60,16 @@ struct SwitchSdWriteFence {
         return latest;
     }
 
+    uint64_t oldestWaitingNs() const
+    {
+        uint64_t oldest = 0;
+        for (const Barrier *b = waiters; b; b = b->next) {
+            if (b->target > completed && (!oldest || b->beganNs < oldest))
+                oldest = b->beganNs;
+        }
+        return oldest;
+    }
+
     void end(Barrier &barrier, bool preserveFailure)
     {
         Barrier **link = &waiters;

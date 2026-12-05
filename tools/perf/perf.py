@@ -3,7 +3,8 @@
 `pull` copies the running Switch's log archive (`idevicesyslog archive`) and its crash reports (`idevicecrashreport`)
 into a new folder and writes the report there, with every device check (tools/devicerun) in checks.txt; `report`
 reads an archive (or ndjson files) already on disk; `symbols` extracts reusable unslid symbol tables under
-~/Library/Application Support/switch-ios/symbols/<build>/.
+~/Library/Application Support/switch-ios/symbols/<build>/; `shutdown` (and `pull --shutdown`) shuts the Switch down
+cleanly before its card is pulled (shutdown.py).
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from tools.devicerun import devicerun
-from tools.perf import dumps, ips, report, session, source, symbols
+from tools.perf import dumps, ips, report, session, shutdown, source, symbols
 
 KCDATA = Path(__file__).resolve().parents[2] / 'kernel/xnu-12377.121.6/tools/lldbmacros/kcdata.py'
 SESSION = '%Y%m%d-%H%M%S'  # a pulled session's folder: the time of its pull
@@ -133,15 +134,17 @@ def write_reports(paths: list[str], crashes: str | None, args: argparse.Namespac
 
 
 def run_symbols(args: argparse.Namespace) -> int:
+    if (args.dsc or args.binary) and not args.build and not args.out:
+        raise SystemExit('--dsc and --binary need --build (or --out)')
     out_dir = Path(args.out) if args.out else symbols.SYMBOLS_ROOT / args.build
     written = 0
     if args.dsc:
         n = symbols.extract_dsc(Path(args.dsc), out_dir / 'dsc.tsv')
         print(f'wrote {n} shared-cache image ranges to {out_dir / "dsc.tsv"}', file=sys.stderr)
         written += n
-    if args.kernel:
-        n = symbols.extract_macho(Path(args.kernel), out_dir / 'kernel.tsv', relative=False)
-        print(f'wrote {n} kernel symbols to {out_dir / "kernel.tsv"}', file=sys.stderr)
+    for kernel in args.kernel or []:
+        uuid, out, n = symbols.extract_kernel(Path(kernel))
+        print(f'wrote {n} symbols of kernel {uuid} to {out}', file=sys.stderr)
         written += n
     for bin_path in args.binary or []:
         bp = Path(bin_path)
@@ -159,7 +162,7 @@ def _add_report_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument('--start', help="log show's --start, e.g. '2026-11-23 00:15:00'")
     p.add_argument('--end', help="log show's --end")
     p.add_argument('--dsc', help='unslid shared-cache .tsv table, symbol directory, or dyld_shared_cache file')
-    p.add_argument('--kernel', help='unstripped kernel Mach-O or kernel.tsv for kernel addresses')
+    p.add_argument('--kernel', help="a kernel Mach-O, or a <UUID>.tsv table: names that kernel's addresses alone")
     p.add_argument('--symbols', help='symbol dir (default: ~/Library/Application Support/switch-ios/symbols/<build>)')
     p.add_argument('--build', default='', help='IPSW build id (e.g. 24B119) for symbol directory lookup')
 
@@ -175,17 +178,28 @@ def main(argv: list[str] | None = None) -> int:
     pul.add_argument('folder', help='where the session folder is made (absolute under bazel run)')
     pul.add_argument('--udid', help='the device, when more than one is plugged in')
     pul.add_argument('--age', type=int, default=3600, help='seconds of log to pull (default 3600)')
+    pul.add_argument(
+        '--shutdown', action='store_true', help='then shut the Switch down, ready for its card to come out'
+    )
+    off = sub.add_parser('shutdown', help='shut the Switch down over USB and wait until it has left the bus')
+    off.add_argument('--udid', help='the device, when more than one is plugged in')
     for p in (rep, pul):
         _add_report_flags(p)
-    sym = sub.add_parser('symbols', help='extract unslid symbol tables for one build')
-    sym.add_argument('--build', required=True, help='IPSW build id (e.g. 24B119 or 21H461)')
+    sym = sub.add_parser('symbols', help='extract unslid symbol tables for one build or one kernel')
+    sym.add_argument('--build', default='', help='IPSW build id (e.g. 24B119 or 21H461), for --dsc and --binary')
     sym.add_argument('--dsc', help='dyld_shared_cache file to extract image ranges from via ipsw dyld')
-    sym.add_argument('--kernel', help='unstripped kernel Mach-O to extract kernel.tsv from via nm')
+    sym.add_argument(
+        '--kernel',
+        action='append',
+        help='unstripped kernel Mach-O or kernelcache (repeatable): symbols/kernels/<its UUID>.tsv, via nm',
+    )
     sym.add_argument('--binary', action='append', help='unstripped app/bundle Mach-O (repeatable)')
     sym.add_argument('--out', help='output dir (default: ~/Library/Application Support/switch-ios/symbols/<build>)')
     args = parser.parse_args(argv)
     if args.command == 'symbols':
         return run_symbols(args)
+    if args.command == 'shutdown':
+        return shutdown.shut_down(args.udid)
     if args.command == 'pull':
         archive = pull(Path(args.folder), args.udid, args.age)
         logs, crashes = [str(archive)], str(archive.parent / 'crash')
@@ -200,6 +214,9 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(text)
     if args.command == 'pull':
         print(f'wrote {write_checks(logs[0], crashes, Path(logs[0]).parent)}', file=sys.stderr)
+        if args.shutdown:
+            return shutdown.shut_down(args.udid)
+        print(shutdown.HINT, file=sys.stderr)
     return 0
 
 

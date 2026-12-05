@@ -108,6 +108,68 @@ void Device::compAsk(const CompWant &w)
     compStart();
 }
 
+void Device::compAskChunk(uint32_t kind, uint64_t bytes)
+{
+    if (!kind || !bytes)
+        return;
+    compAsk({compBytes(bytes), kind, true});
+}
+
+void Device::compWarmRenderServer()
+{
+    if (!(k_.info().flags & TegraGM20BInfoCompression))
+        return;
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    if (probePlainPrivate.load(std::memory_order_relaxed) || probePlainMemory.load(std::memory_order_relaxed) ||
+        k_.probeDirect.load(std::memory_order_relaxed))
+        return;
+#endif
+    const uint64_t chunkBytes = compChunkBytes();
+    for (const uint32_t kind : {uint32_t(kCompKindC32), uint32_t(kCompKindC64)}) {
+        {
+            std::lock_guard<gm20b::Mutex> l(lock_);
+            if (closing_ || stopping_ || compPool_.hasKind(kind))
+                continue;
+        }
+        Bo bo;
+        if (k_.allocCompressible(chunkBytes, bo) != KERN_SUCCESS)
+            continue;
+        if (k_.bindCompressed(bo, kind) != KERN_SUCCESS) {
+            k_.free(bo);
+            continue;
+        }
+        set_.add(k_, bo, TegraGM20BSurfaceWrite);
+        bool drop = false;
+        {
+            std::lock_guard<gm20b::Mutex> l(lock_);
+            if (closing_ || stopping_) {
+                drop = true;
+            } else {
+                compPool_.addChunk(bo, kind, commits(), compClock());
+                SWITCH_METAL_DIAGNOSTIC(stats.compMade++);
+                SWITCH_METAL_DIAGNOSTIC(stats.compHeld++);
+                SWITCH_METAL_DIAGNOSTIC(stats.compHeldBytes += bo.bytes);
+            }
+        }
+        if (drop)
+            k_.free(bo);
+    }
+}
+
+void Device::compPrearmHeap()
+{
+    if (!(k_.info().flags & TegraGM20BInfoCompression))
+        return;
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    if (probePlainPrivate.load(std::memory_order_relaxed) || probePlainMemory.load(std::memory_order_relaxed) ||
+        k_.probeDirect.load(std::memory_order_relaxed))
+        return;
+#endif
+    std::lock_guard<gm20b::Mutex> l(lock_);
+    if (!closing_ && !stopping_ && !compPool_.hasKind(kCompKindC32))
+        compAskChunk(kCompKindC32, compChunkBytes());
+}
+
 void Device::compStart()
 {
     if (!compThread_.joinable())
@@ -121,10 +183,12 @@ void Device::compStart()
             };
             for (;;) {
                 // what a process that commits nothing stopped using goes when it turns stale, not at its next commit
-                if (const uint64_t at = compDeadline())
+                const uint64_t at = compIdle_.sleeps(compDeadline());
+                if (at)
                     compWake_.wait_until(l, std::chrono::steady_clock::time_point(std::chrono::nanoseconds(at)), asked);
                 else
                     compWake_.wait(l, asked);
+                compIdle_.woke();
                 if (stopping_)
                     return;
                 compRearm_ = false;
@@ -145,6 +209,32 @@ void Device::compStart()
             }
         });
     compWake_.notify_one();
+}
+
+void Device::compRearmIdle(uint64_t dueNs)
+{
+    if (stopping_ || !dueNs)
+        return;
+    if (!compThread_.joinable()) {
+        compRearm_ = true;
+        compStart();
+        return;
+    }
+    if (!compIdle_.wakes(dueNs))
+        return;
+    compRearm_ = true;
+    compWake_.notify_one();
+}
+
+void Device::compLookNow()
+{
+    if (stopping_)
+        return;
+    compRearm_ = true;
+    if (!compThread_.joinable())
+        compStart();
+    else
+        compWake_.notify_one();
 }
 
 void Device::compPrearm(const Texture &m)
@@ -245,6 +335,12 @@ uint64_t Device::compEvictIdleReady(const CompWant &w, bool comptagExhausted, st
         }
     }
     comp_.ready.swap(kept);
+    const size_t before = evict.size();
+    freedBytes += compPool_.takeEmptyForShortage(w, comptagExhausted, freedBytes, evict);
+    for (size_t i = before; i < evict.size(); ++i) {
+        SWITCH_METAL_DIAGNOSTIC(stats.compHeld--);
+        SWITCH_METAL_DIAGNOSTIC(stats.compHeldBytes -= evict[i].bytes);
+    }
     return freedBytes;
 }
 
@@ -281,8 +377,8 @@ void Device::compMake(std::unique_lock<gm20b::Mutex> &l)
             break;
         }
         uint64_t evictedBytes = 0;
-        if (kr != KERN_SUCCESS && compShortage(kr) && !comp_.ready.empty()) {
-            if (comp_.fit(w.bytes, w.kind) != comp_.ready.end()) {
+        if (kr != KERN_SUCCESS && compShortage(kr) && (!comp_.ready.empty() || compPool_.liveChunkCount() != 0)) {
+            if (!w.chunk && comp_.fit(w.bytes, w.kind) != comp_.ready.end()) {
                 if (auto it = std::find(comp_.wanted.begin(), comp_.wanted.end(), w); it != comp_.wanted.end())
                     comp_.wanted.erase(it);
                 continue;
@@ -310,7 +406,16 @@ void Device::compMake(std::unique_lock<gm20b::Mutex> &l)
         if (auto it = std::find(comp_.wanted.begin(), comp_.wanted.end(), w); it != comp_.wanted.end())
             comp_.wanted.erase(it);
         if (kr == KERN_SUCCESS) {
-            compReadyPush(bo, w.kind);
+            if (w.chunk) {
+                compPool_.addChunk(bo, w.kind, commits(), compClock());
+                for (const auto &[texture, pw] : privateWants_)
+                    if (pw.kind == w.kind && compPool_.fits(w.kind, pw.bytes)) {
+                        privateMoveDue_.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+            } else {
+                compReadyPush(bo, w.kind);
+            }
             if (evictedBytes)
                 compGaveBack();
             backingsChanged();
@@ -424,6 +529,8 @@ uint64_t Device::compDeadline() const
             due(b->usedNs.load(std::memory_order_relaxed) + kCompIdleNs);
     for (const CompBo &r : comp_.ready)
         due(r.readyNs + kCompIdleNs);
+    if (const uint64_t poolDue = compPool_.nextIdleDeadline())
+        due(poolDue);
     return at ? std::max(at, compClock() + kCompRecheckNs) : 0;
 }
 
@@ -443,6 +550,14 @@ void Device::compTrim(uint64_t now, DeferredFrees &deferred)
             continue;
         }
         ++it;
+    }
+    std::vector<Bo> idleChunks;
+    compPool_.takeIdle(commits(), now, probeKinds, idleChunks);
+    for (const Bo &bo : idleChunks) {
+        SWITCH_METAL_DIAGNOSTIC(stats.compHeld--);
+        SWITCH_METAL_DIAGNOSTIC(stats.compHeldBytes -= bo.bytes);
+        deferred.add({bo});
+        deferred.noteCompFreed();
     }
 }
 

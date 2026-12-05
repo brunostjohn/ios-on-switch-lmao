@@ -86,7 +86,7 @@ bool ComputeEncoder::icbRegion(Device &dev, const ComputeState &k, const Compute
     for (uint32_t i = 0; i < r.entries; i++) {
         const PackKernelEntry &e = r.entry[i];
         uint32_t *at = set + e.offset / 4;
-        if (e.kind == KernelBuffer) {
+        if (kernelEntryKind(e) == KernelBuffer) {
             const IcbBuffer &b = e.slot < 31 ? buffers[e.slot] : IcbBuffer{};
             const bool ubo = e.offset < kInlineUboBytes && (e.offset % 16) == 0 && (uboMask >> (e.offset / 16) & 1u);
             BufferDescriptor desc;
@@ -101,9 +101,9 @@ bool ComputeEncoder::icbRegion(Device &dev, const ComputeState &k, const Compute
             at[0] = uint32_t(base);
             at[1] = uint32_t(base >> 32);
             at[2] = b.va ? desc.range : 0;
-        } else if (e.kind == KernelTextureTable || e.kind == KernelSamplerTable) {
+        } else if (kernelEntryKind(e) == KernelTextureTable || kernelEntryKind(e) == KernelSamplerTable) {
             tableDescriptor(dev, e, at);
-        } else if (e.kind == KernelSampler) {
+        } else if (kernelEntryKind(e) == KernelSampler) {
             uint32_t tsc = dev.neutralTsc_;
             if (e.slot & kConstexprSamplerSlot) {
                 const uint32_t index = e.slot & ~kConstexprSamplerSlot;
@@ -166,11 +166,11 @@ void ComputeEncoder::inheritBuffers(IcbBuffer (&out)[31], std::array<uint32_t, 3
         const Bound &b = bufs_[slot];
         out[slot] = {b.va, b.size};
         if (b.buffer) {
-            cb_.use(*b.buffer, true);
+            cb_->use(*b.buffer, true);
             if (b.buffer->hostVisible && !b.buffer->wc && b.buffer->cpu)
-                cb_.clean(b.buffer->cpu + b.offset, b.size);
+                cb_->clean(b.buffer->cpu + b.offset, b.size);
         } else if (b.va && !b.kernelMemory) {
-            cb_.useAddress(b.va, b.size, true);
+            cb_->useAddress(b.va, b.size, true);
         }
     }
 }
@@ -194,8 +194,8 @@ bool ComputeEncoder::executeSlots(const IcbExecute &x, const char **why)
         *why = "indirect command buffer bind slots outside its memory";
         return false;
     }
-    cb_.scratch_->bufferWrites.anything();
-    cb_.use(*x.slots, false);
+    cb_->scratch_->bufferWrites.anything();
+    cb_->use(*x.slots, false);
     if (serial_ && dispatched_)
         barrier();
     dispatched_ = true;
@@ -225,11 +225,11 @@ bool ComputeEncoder::executeSlots(const IcbExecute &x, const char **why)
             va[s] = inherited[s].va;
             size[s] = inherited[s].size;
         }
-        cb_.use(*x.binds, false);
+        cb_->use(*x.binds, false);
         room(8 + 3 * 31);
         icb::computeBindHead(p_, va, size, stride, x.bindSlots | x.strideSlots);
-        cb_.segment(start_, p_.at);
-        appendSlots(cb_.segments_, x.binds->va + uint64_t(x.at) * x.bindWords * 4, x.count, x.bindWords);
+        cb_->segment(start_, p_.at);
+        appendSlots(cb_->segments_, x.binds->va + uint64_t(x.at) * x.bindWords * 4, x.count, x.bindWords);
         start_ = p_.at;
         room(4);
         icb::computeBindTail(p_);
@@ -237,19 +237,19 @@ bool ComputeEncoder::executeSlots(const IcbExecute &x, const char **why)
     room(16);
     icb::computeExecuteHead(p_, x.written || x.binds, x.range != nullptr, x.first, x.count);
     if (x.range) {
-        cb_.use(*x.range, false);
+        cb_->use(*x.range, false);
         if (x.range->hostVisible && !x.range->wc && x.range->cpu)
-            cb_.clean(x.range->cpu + x.rangeOffset, 8);
-        cb_.segment(start_, p_.at);
-        cb_.segments_.append({x.range->va + x.rangeOffset, 2, TegraGM20BPushNoPrefetch}, false);
+            cb_->clean(x.range->cpu + x.rangeOffset, 8);
+        cb_->segment(start_, p_.at);
+        cb_->segments_.append({x.range->va + x.rangeOffset, 2, TegraGM20BPushNoPrefetch}, false);
         start_ = p_.at;
     }
-    cb_.segment(start_, p_.at);
-    appendSlots(cb_.segments_, x.slots->va + offset, x.count, x.slotWords);
+    cb_->segment(start_, p_.at);
+    appendSlots(cb_->segments_, x.slots->va + offset, x.count, x.slotWords);
     start_ = p_.at;
     room(4);
     icb::computeExecuteTail(p_);
-    SWITCH_METAL_DIAGNOSTIC(dev_.stats.dispatches += x.count);
+    SWITCH_METAL_DIAGNOSTIC(dev_->stats.dispatches += x.count);
     return true;
 }
 

@@ -3018,7 +3018,7 @@ vm_pageout_scan(void)
 
 	/* Ask the pmap layer to return any pages it no longer needs. */
 	pmap_release_pages_fast();
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
 	(void)switch_vm_contig64_reclaim(
 	    (vm_page_free_wanted > 0 || vm_page_free_wanted_privileged > 0 ||
 	     vm_page_free_count < vm_page_free_min)
@@ -3431,6 +3431,12 @@ reclaim_page:
 					switch_wake = true;
 				}
 			}
+#if SWITCH_RESIDENT_COUNTS
+			if (!object->internal) {
+				switch_vm_resident_count_reclaim(object->object_is_shared_cache, m->vmp_switch_hot, false);
+			}
+#endif
+			SWITCH_VM_PAGE_HOT_CLEAR(m);
 
 			m->vmp_busy = TRUE;
 
@@ -3543,6 +3549,19 @@ reclaim_page:
 			vm_pageout_state.vm_page_xpmapped_min = 0;
 		} else {
 			vm_pageout_state.vm_page_xpmapped_min = (vm_page_external_count * 10) / vm_pageout_state.vm_page_xpmapped_min_divisor;
+		}
+
+		/*
+		 * Switch: the resident set's keep (switch/resident.h), in a branch of its own: it is no term of the clause
+		 * below, takes no exemption from its reactivation limit and spends none of it, and keeps at most
+		 * SWITCH_RESIDENT_KEEP_RUN pages between one steal and the next. The page goes back on the inactive queue as
+		 * it came, with no pmap operation.
+		 */
+		if (__improbable(m->vmp_switch_hot) && !m->vmp_reference && !m->vmp_no_cache && page_from_bg_q == FALSE &&
+		    !object->internal && !m->vmp_dirty && !m->vmp_precious && switch_vm_resident_keep()) {
+			vm_page_enqueue_inactive(m, FALSE);
+			lock_yield_check = TRUE;
+			continue;
 		}
 
 		if (!m->vmp_no_cache &&
@@ -3764,6 +3783,7 @@ throttle_inactive:
 		 * since the last page was 'stolen'
 		 */
 		inactive_reclaim_run = 0;
+		switch_vm_resident_stole();
 
 		/*
 		 *	If it's clean and not precious, we can free the page.
@@ -11234,6 +11254,14 @@ switch_vm_pressure_headroom_pages(void)
 		thresh = (uint64_t)VM_PAGE_COMPRESSOR_COMPACT_THRESHOLD;
 	}
 	return avail > thresh ? avail - thresh : 0;
+}
+
+void switch_vm_jetsam_pages(uint64_t *available, uint64_t *soft_threshold);
+void
+switch_vm_jetsam_pages(uint64_t *available, uint64_t *soft_threshold)
+{
+	*available = (uint64_t)memorystatus_available_pages;
+	*soft_threshold = (uint64_t)memorystatus_available_pages_pressure;
 }
 
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO

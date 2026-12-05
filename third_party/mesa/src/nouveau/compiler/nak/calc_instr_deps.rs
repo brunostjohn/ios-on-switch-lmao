@@ -961,25 +961,29 @@ fn maxwell_pipe(op: &Op) -> MaxwellPipe {
         | Op::F2I(_)
         | Op::I2F(_)
         | Op::I2I(_) => MaxwellPipe::SfuCvt,
-        Op::Ld(_)
-        | Op::St(_)
-        | Op::Ldc(_)
-        | Op::SuLd(_)
-        | Op::SuSt(_)
-        | Op::ALd(_)
-        | Op::ASt(_)
-        | Op::Ipa(_)
-        | Op::S2R(_)
-        | Op::Shfl(_) => MaxwellPipe::LdSt,
-        Op::Tex(_)
-        | Op::Tld(_)
-        | Op::Tld4(_)
-        | Op::Tmml(_)
-        | Op::Txd(_)
-        | Op::Txq(_) => MaxwellPipe::Tex,
+        Op::Ld(_) | Op::St(_) | Op::Ldc(_) => MaxwellPipe::LdSt,
+        Op::Tex(_) => MaxwellPipe::Tex,
         // RRO is fixed-latency half-rate ALU on GM20B (dual-issuing it with ALU
         // traps ILLEGAL_INSTR_ENCODING); POPC/FLO/IMUL are variable-latency MIO.
+        // Unverified MIO/TEX ops (IPA, TXQ, TLD*, SHFL, S2R, SuLd/SuSt, ALd/ASt)
+        // stay single-issued.
         _ => MaxwellPipe::None,
+    }
+}
+
+fn is_maxwell_alu_32i(op: &Op) -> bool {
+    match op {
+        Op::FAdd(o) => o.srcs[1].as_imm_not_f20().is_some(),
+        Op::FMul(o) => o.srcs[1].as_imm_not_f20().is_some(),
+        Op::FFma(o) => matches!(
+            o.srcs[1].src_ref,
+            SrcRef::Imm32(imm) if (imm & 0xfff) != 0
+        ),
+        Op::IAdd2(o) => o.srcs[1].as_imm_not_i20().is_some(),
+        Op::IAdd2X(o) => o.srcs[1].as_imm_not_i20().is_some(),
+        Op::Lop2(o) => o.srcs[1].as_imm_not_i20().is_some(),
+        Op::Lop3(o) => o.srcs[1].as_imm_not_i20().is_some(),
+        _ => false,
     }
 }
 
@@ -1054,7 +1058,13 @@ pub(crate) fn can_dual_issue_shape(
     a: &Instr,
     b: &Instr,
 ) -> bool {
-    if a.needs_yield() || b.needs_yield() {
+    if a.needs_yield()
+        || b.needs_yield()
+        || !a.pred.is_true()
+        || !b.pred.is_true()
+        || is_maxwell_alu_32i(&a.op)
+        || is_maxwell_alu_32i(&b.op)
+    {
         return false;
     }
     if sm.exec_latency(&a.op) != 1 || sm.exec_latency(&b.op) != 1 {
@@ -1116,7 +1126,10 @@ fn can_dual_issue_maxwell(
     if slot == 2 {
         return false;
     }
-    if a.deps.delay != 1 || b.deps.wt_bar_mask != 0 {
+    if a.deps.delay != 1
+        || a.deps.wt_bar_mask != 0
+        || b.deps.wt_bar_mask != 0
+    {
         return false;
     }
     if (a.deps.rd_bar().is_some() && b.deps.rd_bar().is_some())
@@ -1265,142 +1278,120 @@ fn apply_maxwell_dual_issue(f: &mut Function, sm: &ShaderModelInfo) {
     }
 }
 
-fn single_gpr_src(src: &Src) -> Option<u32> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaxwellSlot {
+    Unused,
+    NonGpr,
+    Gpr(u32),
+}
+
+fn maxwell_src_slot(src: &Src) -> MaxwellSlot {
     match src.src_ref {
         SrcRef::Reg(r)
             if r.file() == RegFile::GPR
                 && r.comps() == 1
                 && r.base_idx() < 255 =>
         {
-            Some(r.base_idx())
+            MaxwellSlot::Gpr(r.base_idx())
         }
-        _ => None,
+        _ => MaxwellSlot::NonGpr,
     }
 }
 
-/// Hardware GPR source slots `[A (8..16), B (20..28), C (39..47)]` for SM50/53
-/// ALU/CVT/SFU ops matching `sm50.rs` encodings. Returns `None` for unmapped
-/// ops whose operand collector slot usage should conservatively invalidate reuse.
-fn maxwell_gpr_operand_slots(op: &Op) -> Option<[Option<u32>; 3]> {
+/// Hardware source slots `[A (8..16), B (20..28), C (39..47)]` for SM50/53 ops
+/// matching `sm50.rs` encodings. `NonGpr` marks slots occupied by immediates,
+/// constant buffers, or `rZ` so reuse cannot bridge across them; `None` clears
+/// all reuse state conservatively.
+fn maxwell_operand_slots(op: &Op) -> Option<[MaxwellSlot; 3]> {
+    use MaxwellSlot::{NonGpr, Unused};
+    let s = maxwell_src_slot;
     let slots = match op {
         Op::FAdd(o) => {
             if o.srcs[1].as_imm_not_f20().is_some() {
-                [single_gpr_src(&o.srcs[0]), None, None]
+                [s(&o.srcs[0]), NonGpr, NonGpr]
             } else {
-                [single_gpr_src(&o.srcs[0]), single_gpr_src(&o.srcs[1]), None]
+                [s(&o.srcs[0]), s(&o.srcs[1]), Unused]
             }
         }
         Op::FMul(o) => {
             if o.srcs[1].as_imm_not_f20().is_some() {
-                [single_gpr_src(&o.srcs[0]), None, None]
+                [s(&o.srcs[0]), NonGpr, NonGpr]
             } else {
-                [single_gpr_src(&o.srcs[0]), single_gpr_src(&o.srcs[1]), None]
+                [s(&o.srcs[0]), s(&o.srcs[1]), Unused]
             }
         }
         Op::FFma(o) => {
             if matches!(o.srcs[2].src_ref, SrcRef::CBuf(_)) {
-                [single_gpr_src(&o.srcs[0]), None, single_gpr_src(&o.srcs[1])]
+                [s(&o.srcs[0]), NonGpr, s(&o.srcs[1])]
             } else if matches!(
                 o.srcs[1].src_ref,
                 SrcRef::Imm32(imm) if (imm & 0xfff) != 0
             ) {
-                [single_gpr_src(&o.srcs[0]), None, None]
+                [s(&o.srcs[0]), NonGpr, NonGpr]
             } else {
-                [
-                    single_gpr_src(&o.srcs[0]),
-                    single_gpr_src(&o.srcs[1]),
-                    single_gpr_src(&o.srcs[2]),
-                ]
+                [s(&o.srcs[0]), s(&o.srcs[1]), s(&o.srcs[2])]
             }
         }
-        Op::FMnMx(o) => {
-            [single_gpr_src(&o.srcs[0]), single_gpr_src(&o.srcs[1]), None]
-        }
-        Op::FSet(o) => {
-            [single_gpr_src(&o.srcs[0]), single_gpr_src(&o.srcs[1]), None]
-        }
-        Op::FSetP(o) => {
-            [single_gpr_src(&o.srcs[0]), single_gpr_src(&o.srcs[1]), None]
-        }
-        Op::FSwzAdd(o) => {
-            [single_gpr_src(&o.srcs[0]), single_gpr_src(&o.srcs[1]), None]
-        }
-        Op::HAdd2(o) => {
-            [single_gpr_src(&o.srcs[0]), single_gpr_src(&o.srcs[1]), None]
-        }
-        Op::HMul2(o) => {
-            [single_gpr_src(&o.srcs[0]), single_gpr_src(&o.srcs[1]), None]
-        }
-        Op::HFma2(o) => [
-            single_gpr_src(&o.srcs[0]),
-            single_gpr_src(&o.srcs[1]),
-            single_gpr_src(&o.srcs[2]),
-        ],
-        Op::HSet2(o) => {
-            [single_gpr_src(&o.srcs[0]), single_gpr_src(&o.srcs[1]), None]
-        }
-        Op::HSetP2(o) => {
-            [single_gpr_src(&o.srcs[0]), single_gpr_src(&o.srcs[1]), None]
-        }
+        Op::FMnMx(o) => [s(&o.srcs[0]), s(&o.srcs[1]), Unused],
+        Op::FSet(o) => [s(&o.srcs[0]), s(&o.srcs[1]), Unused],
+        Op::FSetP(o) => [s(&o.srcs[0]), s(&o.srcs[1]), Unused],
+        Op::FSwzAdd(o) => [s(&o.srcs[0]), s(&o.srcs[1]), Unused],
+        Op::HAdd2(o) => [s(&o.srcs[0]), s(&o.srcs[1]), Unused],
+        Op::HMul2(o) => [s(&o.srcs[0]), s(&o.srcs[1]), Unused],
+        Op::HFma2(o) => [s(&o.srcs[0]), s(&o.srcs[1]), s(&o.srcs[2])],
+        Op::HSet2(o) => [s(&o.srcs[0]), s(&o.srcs[1]), Unused],
+        Op::HSetP2(o) => [s(&o.srcs[0]), s(&o.srcs[1]), Unused],
         Op::IAdd2(o) => {
-            [single_gpr_src(&o.srcs[0]), single_gpr_src(&o.srcs[1]), None]
+            if o.srcs[1].as_imm_not_i20().is_some() {
+                [s(&o.srcs[0]), NonGpr, NonGpr]
+            } else {
+                [s(&o.srcs[0]), s(&o.srcs[1]), Unused]
+            }
         }
         Op::IAdd2X(o) => {
-            [single_gpr_src(&o.srcs[0]), single_gpr_src(&o.srcs[1]), None]
+            if o.srcs[1].as_imm_not_i20().is_some() {
+                [s(&o.srcs[0]), NonGpr, NonGpr]
+            } else {
+                [s(&o.srcs[0]), s(&o.srcs[1]), Unused]
+            }
         }
-        Op::IAdd3(o) => [
-            single_gpr_src(&o.srcs[0]),
-            single_gpr_src(&o.srcs[1]),
-            single_gpr_src(&o.srcs[2]),
-        ],
-        Op::IMnMx(o) => {
-            [single_gpr_src(&o.srcs[0]), single_gpr_src(&o.srcs[1]), None]
-        }
-        Op::ISetP(o) => {
-            [single_gpr_src(&o.srcs[0]), single_gpr_src(&o.srcs[1]), None]
-        }
+        Op::IAdd3(o) => [s(&o.srcs[0]), s(&o.srcs[1]), s(&o.srcs[2])],
+        Op::IMnMx(o) => [s(&o.srcs[0]), s(&o.srcs[1]), Unused],
+        Op::ISetP(o) => [s(&o.srcs[0]), s(&o.srcs[1]), Unused],
         Op::Lop2(o) => {
-            [single_gpr_src(&o.srcs[0]), single_gpr_src(&o.srcs[1]), None]
+            if o.srcs[1].as_imm_not_i20().is_some() {
+                [s(&o.srcs[0]), NonGpr, NonGpr]
+            } else {
+                [s(&o.srcs[0]), s(&o.srcs[1]), Unused]
+            }
         }
         Op::Lop3(o) => {
             if o.srcs[1].as_imm_not_i20().is_some() {
-                [single_gpr_src(&o.srcs[0]), None, None]
+                [s(&o.srcs[0]), NonGpr, NonGpr]
             } else {
-                [
-                    single_gpr_src(&o.srcs[0]),
-                    single_gpr_src(&o.srcs[1]),
-                    single_gpr_src(&o.srcs[2]),
-                ]
+                [s(&o.srcs[0]), s(&o.srcs[1]), s(&o.srcs[2])]
             }
         }
-        Op::Lea(o) => [single_gpr_src(&o.a), single_gpr_src(&o.b), None],
-        Op::Sel(o) => {
-            [single_gpr_src(&o.srcs[0]), single_gpr_src(&o.srcs[1]), None]
+        Op::Lea(o) => [s(&o.a), s(&o.b), Unused],
+        Op::Sel(o) => [s(&o.srcs[0]), s(&o.srcs[1]), Unused],
+        Op::Prmt(o) => [s(&o.srcs[0]), s(&o.sel), s(&o.srcs[1])],
+        Op::Shf(o) => [s(&o.low), s(&o.shift), s(&o.high)],
+        Op::Shl(o) => [s(&o.src), s(&o.shift), Unused],
+        Op::Shr(o) => [s(&o.src), s(&o.shift), Unused],
+        Op::Bfe(o) => [s(&o.base), s(&o.range), Unused],
+        Op::Xmad(o) => [s(&o.srcs[0]), s(&o.srcs[1]), s(&o.srcs[2])],
+        Op::Mov(o) => {
+            if matches!(o.src.src_ref, SrcRef::Imm32(_)) {
+                [NonGpr, NonGpr, NonGpr]
+            } else {
+                [Unused, s(&o.src), Unused]
+            }
         }
-        Op::Prmt(o) => [
-            single_gpr_src(&o.srcs[0]),
-            single_gpr_src(&o.sel),
-            single_gpr_src(&o.srcs[1]),
-        ],
-        Op::Shf(o) => [
-            single_gpr_src(&o.low),
-            single_gpr_src(&o.shift),
-            single_gpr_src(&o.high),
-        ],
-        Op::Shl(o) => [single_gpr_src(&o.src), single_gpr_src(&o.shift), None],
-        Op::Shr(o) => [single_gpr_src(&o.src), single_gpr_src(&o.shift), None],
-        Op::Bfe(o) => [single_gpr_src(&o.base), single_gpr_src(&o.range), None],
-        Op::Xmad(o) => [
-            single_gpr_src(&o.srcs[0]),
-            single_gpr_src(&o.srcs[1]),
-            single_gpr_src(&o.srcs[2]),
-        ],
-        Op::Mov(o) => [None, single_gpr_src(&o.src), None],
-        Op::F2F(o) => [None, single_gpr_src(&o.src), None],
-        Op::F2I(o) => [None, single_gpr_src(&o.src), None],
-        Op::I2F(o) => [None, single_gpr_src(&o.src), None],
-        Op::I2I(o) => [None, single_gpr_src(&o.src), None],
-        Op::MuFu(o) => [single_gpr_src(&o.src), None, None],
+        Op::F2F(o) => [Unused, s(&o.src), Unused],
+        Op::F2I(o) => [Unused, s(&o.src), Unused],
+        Op::I2F(o) => [Unused, s(&o.src), Unused],
+        Op::I2I(o) => [Unused, s(&o.src), Unused],
+        Op::MuFu(o) => [s(&o.src), Unused, Unused],
         _ => return None,
     };
     Some(slots)
@@ -1420,15 +1411,25 @@ fn instr_writes_gpr(instr: &Instr, reg_idx: u32) -> bool {
 /// 0..3 for slots A/B/C) across short fixed-latency ALU sequences within a
 /// basic block. Sets active-low no-yield (`deps.yld = true`) across the reuse
 /// span so the warp scheduler does not switch warps and evict the shared reuse
-/// cache, while never suppressing yields across stalls > 2 cycles or waits.
+/// cache, while never spanning dual-issue pairs, scoreboarded or predicated
+/// ops, clobbered slots, waits, or stalls > 2 cycles.
 fn assign_maxwell_reuse_bits(f: &mut Function, sm: &ShaderModelInfo) {
     const MAX_REUSE_STALL: u8 = 2;
 
     for b in &mut f.blocks {
         let mut slot_last: [Option<(u32, usize)>; 3] = [None; 3];
+        let mut prev_was_dual = false;
 
         for ip in 0..b.instrs.len() {
-            if b.instrs[ip].is_branch()
+            let is_dual_first = b.instrs[ip].deps.delay == 0;
+            let is_dual_second = prev_was_dual;
+            prev_was_dual = is_dual_first;
+
+            if is_dual_first
+                || is_dual_second
+                || !b.instrs[ip].pred.is_true()
+                || sm.op_needs_scoreboard(&b.instrs[ip].op)
+                || b.instrs[ip].is_branch()
                 || b.instrs[ip].needs_yield()
                 || b.instrs[ip].deps.wt_bar_mask != 0
                 || matches!(
@@ -1446,34 +1447,35 @@ fn assign_maxwell_reuse_bits(f: &mut Function, sm: &ShaderModelInfo) {
                 continue;
             }
 
-            let Some(slots) = maxwell_gpr_operand_slots(&b.instrs[ip].op)
-            else {
+            let Some(slots) = maxwell_operand_slots(&b.instrs[ip].op) else {
                 slot_last = [None; 3];
                 continue;
             };
 
-            let can_produce = b.instrs[ip].pred.is_true()
-                && !sm.op_needs_scoreboard(&b.instrs[ip].op)
-                && b.instrs[ip].deps.delay <= MAX_REUSE_STALL;
+            let can_produce = b.instrs[ip].deps.delay <= MAX_REUSE_STALL;
 
             for slot in 0..3 {
-                if let Some(reg) = slots[slot] {
-                    if let Some((prev_reg, prod_ip)) = slot_last[slot] {
-                        let same_dual_cycle = ip == prod_ip + 1
-                            && b.instrs[prod_ip].deps.delay == 0;
-                        if prev_reg == reg && !same_dual_cycle {
-                            b.instrs[prod_ip].deps.add_reuse(slot as u8);
-                            for k in prod_ip..ip {
-                                b.instrs[k].deps.set_yield(true);
+                match slots[slot] {
+                    MaxwellSlot::Gpr(reg) => {
+                        if let Some((prev_reg, prod_ip)) = slot_last[slot] {
+                            if prev_reg == reg {
+                                b.instrs[prod_ip].deps.add_reuse(slot as u8);
+                                for k in prod_ip..ip {
+                                    b.instrs[k].deps.set_yield(true);
+                                }
                             }
                         }
-                    }
 
-                    if can_produce && !instr_writes_gpr(&b.instrs[ip], reg) {
-                        slot_last[slot] = Some((reg, ip));
-                    } else {
+                        if can_produce && !instr_writes_gpr(&b.instrs[ip], reg) {
+                            slot_last[slot] = Some((reg, ip));
+                        } else {
+                            slot_last[slot] = None;
+                        }
+                    }
+                    MaxwellSlot::NonGpr => {
                         slot_last[slot] = None;
                     }
+                    MaxwellSlot::Unused => {}
                 }
             }
 

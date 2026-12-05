@@ -28,7 +28,7 @@ void SwitchNativeSurface::free()
     deliverSignals(this);
     switch_vic_events_release(&events);
     if (readLease)
-        switch_gpu_backing_cpu_release_owned(&readLease, 0);
+        switch_gpu_backing_snapshot_release(&readLease);
     if (native)
         switch_gpu_backing_release(native);
     OSObject::free();
@@ -122,7 +122,7 @@ int invalidate(SwitchNativeSurface *native, switch_gpu_backing *logical, switch_
     const int error =
         switch_gpu_backing_cpu_publish_generation(logical, owned, &native->generation, native->live, native->live + 1);
     if (!error && native->readLease)
-        switch_gpu_backing_cpu_release_owned(&native->readLease, 0);
+        switch_gpu_backing_snapshot_release(&native->readLease);
     return error;
 }
 
@@ -291,7 +291,7 @@ void switch_native_surface_release(SwitchNativeSurfaceView *view)
 // The read lease is the publication's until fill moves it into an object.
 struct Fields {
     switch_gpu_backing *native;
-    switch_gpu_cpu_lease *readLease;
+    switch_gpu_snapshot_lease readLease;
     switch_gpu_backing_token producer;
     TegraVICPicture picture;
     TegraVICSurfaceDesc pitch;
@@ -304,7 +304,7 @@ static void fill(SwitchNativeSurface *object, Fields &fields)
     object->native = fields.native;
     switch_gpu_backing_retain(object->native);
     object->readLease = fields.readLease;
-    fields.readLease = nullptr;
+    fields.readLease = {};
     object->producer = fields.producer;
     object->picture = fields.picture;
     object->pitch = fields.pitch;
@@ -477,7 +477,7 @@ int switch_native_surface_publish(const TegraVICSurface *surface, const TegraVIC
     *why = "native export of another surface's picture";
     if (surface->id != picture->surfaceID)
         return -22;
-    Fields fields = {picture->backing, nullptr, {}, *picture, surface->desc, {}, {}};
+    Fields fields = {picture->backing, {}, {}, *picture, surface->desc, {}, {}};
     if ((*why = switch_native_picture(*picture, surface->desc, fields.layout, fields.crop)))
         return -95;
     TegraVICPicture bytePicture = {};
@@ -514,7 +514,7 @@ int switch_native_surface_publish(const TegraVICSurface *surface, const TegraVIC
         error = -12;
     }
     if (fields.readLease)
-        switch_gpu_backing_cpu_release_owned(&fields.readLease, 0);
+        switch_gpu_backing_snapshot_release(&fields.readLease);
     if (!error && fresh)
         *fresh = made;
     if (!error && first)
@@ -599,7 +599,7 @@ int switch_native_surface_publish_gpu(const TegraVICSurface *surface, SwitchNati
     picture.height = desc.height;
     picture.surfaceID = surface->id;
     picture.sampleBytes = 1;
-    Fields fields = {backing, nullptr, {}, picture, desc, {}, {}};
+    Fields fields = {backing, {}, {}, picture, desc, {}, {}};
     TegraVICPicture bytePicture = {};
     TegraVICSurfaceDesc byteTarget = {};
     SwitchVICPlacement placement = {};

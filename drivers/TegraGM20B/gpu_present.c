@@ -293,7 +293,7 @@ out:
 int tgm_present_map(uint64_t va, struct tgm_mem *mem, uint64_t bytes, uint8_t kind)
 {
 	return tgm_present.vm
-		       ? tgm_vm_map_raw(tgm_present.vm, va, bytes, mem, 0, kind, 0, 1, 0, NULL)
+		       ? tgm_vm_map_raw(tgm_present.vm, va, bytes, mem, 0, kind, 0, 1, 1, NULL)
 		       : -ENODEV;
 }
 
@@ -395,7 +395,7 @@ static int present_copy(uint64_t src_va, uint64_t stride, int32_t src_block_log2
 	tgm_present.copy.dst_va = dst_va;
 	tgm_present.copy.dst_pitch = dst_pitch;
 	tgm_present.copy.block_height_log2 = block_height_log2;
-	{
+	if (dst_va || nreads) {
 		const int tlb_kind = tgm_tlb_take(&chan->tlb, &chan->vm->tlb);
 
 		if (tlb_kind != TGM_TLB_NONE) {

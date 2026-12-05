@@ -1,4 +1,9 @@
 #include <switch/bootstrap.h>
+extern bool switch_gpu_addon_access(struct vnode *vp, int mode);
+extern bool switch_gpu_addon_root(struct vnode *vp);
+extern bool switch_gpu_addon_lookup(struct vnode *directory, const char *name, size_t length);
+extern bool switch_gpu_addon_preflight(struct vnode *directory, const char *path, size_t length);
+extern void switch_gpu_addon_note_rename(struct vnode *fvp, struct vnode *tvp);
 /*
  * Copyright (c) 2007-2016 Apple Inc. All rights reserved.
  *
@@ -477,6 +482,7 @@ mac_vnode_notify_rename(vfs_context_t ctx, struct vnode *fvp,
 	kauth_cred_t cred;
 
 	switch_bootstrap_note_rename(fvp, tvp);
+	switch_gpu_addon_note_rename(fvp, tvp);
 
 #if SECURITY_MAC_CHECK_ENFORCE
 	/* 21167099 - only check if we allow write */
@@ -1020,7 +1026,8 @@ mac_vnode_check_access(vfs_context_t ctx, struct vnode *vp,
 	mask = ACCESS_MODE_TO_VNODE_MASK(acc_mode);
 	VFS_KERNEL_DEBUG_START1(29, vp);
 	SWITCH_BOOTSTRAP_MAC_CHECK(!(acc_mode & W_OK) && (switch_bootstrap_access(vp, FREAD) ||
-        (!(acc_mode & X_OK) && switch_bootstrap_app_access(vp, FREAD))), false,
+        (!(acc_mode & X_OK) && switch_bootstrap_app_access(vp, FREAD)) ||
+        switch_gpu_addon_access(vp, (acc_mode & X_OK) ? (FREAD | FEXEC) : FREAD)), false,
         vnode_check_access, cred, vp, mac_vnode_label(vp), mask);
 	VFS_KERNEL_DEBUG_END1(29, vp);
 	return error;
@@ -1195,6 +1202,7 @@ mac_vnode_check_exchangedata(vfs_context_t ctx,
 	int error;
 
 	switch_bootstrap_note_rename(v1, v2);
+	switch_gpu_addon_note_rename(v1, v2);
 
 #if SECURITY_MAC_CHECK_ENFORCE
 	/* 21167099 - only check if we allow write */
@@ -1256,7 +1264,7 @@ mac_vnode_check_getattr(vfs_context_t ctx, struct ucred *file_cred,
 		return 0;
 	}
 	VFS_KERNEL_DEBUG_START1(39, vp);
-	SWITCH_BOOTSTRAP_MAC_CHECK(switch_bootstrap_read_access(vp, FREAD), false, vnode_check_getattr, cred, file_cred, vp, mac_vnode_label(vp), va);
+	SWITCH_BOOTSTRAP_MAC_CHECK(switch_bootstrap_read_access(vp, FREAD) || switch_gpu_addon_root(vp), false, vnode_check_getattr, cred, file_cred, vp, mac_vnode_label(vp), va);
 	VFS_KERNEL_DEBUG_END1(39, vp);
 	return error;
 }
@@ -1279,7 +1287,7 @@ mac_vnode_check_getattrlist(vfs_context_t ctx, struct vnode *vp,
 		return 0;
 	}
 	VFS_KERNEL_DEBUG_START1(40, vp);
-	SWITCH_BOOTSTRAP_MAC_CHECK(switch_bootstrap_read_access(vp, FREAD), false, vnode_check_getattrlist, cred, vp, mac_vnode_label(vp), alist, options);
+	SWITCH_BOOTSTRAP_MAC_CHECK(switch_bootstrap_read_access(vp, FREAD) || switch_gpu_addon_root(vp), false, vnode_check_getattrlist, cred, vp, mac_vnode_label(vp), alist, options);
 	VFS_KERNEL_DEBUG_END1(40, vp);
 
 	/* Falsify results instead of returning error? */
@@ -1684,7 +1692,8 @@ mac_vnode_check_lookup_preflight(vfs_context_t ctx, struct vnode *dvp,
 	}
 	VFS_KERNEL_DEBUG_START1(50, dvp);
 	SWITCH_BOOTSTRAP_MAC_CHECK((switch_bootstrap_preflight(dvp, path, pathlen) ||
-        switch_bootstrap_app_preflight(dvp, path, pathlen)), false,
+        switch_bootstrap_app_preflight(dvp, path, pathlen) ||
+        switch_gpu_addon_preflight(dvp, path, pathlen)), false,
         vnode_check_lookup_preflight, cred, dvp, mac_vnode_label(dvp), path, pathlen);
 	VFS_KERNEL_DEBUG_END1(50, dvp);
 	return error;
@@ -1709,7 +1718,8 @@ mac_vnode_check_lookup(vfs_context_t ctx, struct vnode *dvp,
 	}
 	VFS_KERNEL_DEBUG_START1(51, dvp);
 	SWITCH_BOOTSTRAP_MAC_CHECK((switch_bootstrap_lookup(dvp, cnp->cn_nameptr, cnp->cn_namelen) ||
-        switch_bootstrap_app_lookup(dvp, cnp->cn_nameptr, cnp->cn_namelen)), false, vnode_check_lookup, cred, dvp, mac_vnode_label(dvp), cnp);
+        switch_bootstrap_app_lookup(dvp, cnp->cn_nameptr, cnp->cn_namelen) ||
+        switch_gpu_addon_lookup(dvp, cnp->cn_nameptr, cnp->cn_namelen)), false, vnode_check_lookup, cred, dvp, mac_vnode_label(dvp), cnp);
 	VFS_KERNEL_DEBUG_END1(51, dvp);
 	return error;
 }
@@ -2116,7 +2126,7 @@ mac_vnode_check_stat(vfs_context_t ctx, struct ucred *file_cred,
 		return 0;
 	}
 	VFS_KERNEL_DEBUG_START1(68, vp);
-	SWITCH_BOOTSTRAP_MAC_CHECK(switch_bootstrap_read_access(vp, FREAD), false, vnode_check_stat, cred, file_cred, vp,
+	SWITCH_BOOTSTRAP_MAC_CHECK(switch_bootstrap_read_access(vp, FREAD) || switch_gpu_addon_root(vp), false, vnode_check_stat, cred, file_cred, vp,
 	    mac_vnode_label(vp));
 	VFS_KERNEL_DEBUG_END1(68, vp);
 	return error;

@@ -1,0 +1,117 @@
+# switch_installer: unified desktop GUI, terminal TUI, and agent-friendly CLI for all six desktop platforms.
+#
+#   bazel test //install/installer:all
+#   bazel build //install/installer:desktop
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel/desktop:defs.bzl", "WINDOWS_GUI_LINKOPTS", "desktop_binaries")
+load("//bazel/lint:defs.bzl", "lint_files")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+alias(
+    name = "mock",
+    actual = "//install/session:mock",
+)
+
+_MOCK_FEATURES = select({
+    "//install/session:mock_on": ["mock"],
+    "//conditions:default": [],
+})
+
+_LIB_DEPS = [
+    "//install/catalog:switch_catalog",
+    "//install/disk:switch_disk",
+    "//install/engine:switch_engine",
+    "//install/ipc:switch_ipc",
+    "//install/partition:switch_partition",
+    "//install/session:switch_session",
+    "//install/session:switch_session_live",
+    "//install/tui:switch_tui",
+    "//install/ui:switch_ui",
+    "@installer_crates//:clap",
+    "@installer_crates//:hex",
+    "@installer_crates//:reqwest",
+    "@installer_crates//:serde",
+    "@installer_crates//:serde_json",
+    "@installer_crates//:sha2",
+    "@installer_crates//:thiserror",
+    "@installer_crates//:tokio",
+] + select({
+    "@platforms//os:windows": ["@installer_crates//:windows-sys"],
+    "//conditions:default": [],
+})
+
+rust_library(
+    name = "switch_installer_lib",
+    srcs = [
+        "src/cli/args.rs",
+        "src/cli/mod.rs",
+        "src/cli/overrides.rs",
+        "src/cli/parse_error.rs",
+        "src/commands/discovery.rs",
+        "src/commands/info.rs",
+        "src/commands/mod.rs",
+        "src/commands/plan_exec.rs",
+        "src/commands/plan_resolve.rs",
+        "src/commands/session.rs",
+        "src/commands/session_watch.rs",
+        "src/commands/stream.rs",
+        "src/commands/ui.rs",
+        "src/commands/update.rs",
+        "src/commands/worker.rs",
+        "src/describe.rs",
+        "src/envelope.rs",
+        "src/lib.rs",
+        "src/validate.rs",
+        "src/win_console.rs",
+    ],
+    compile_data = ["SKILL.md"],
+    crate_features = _MOCK_FEATURES,
+    crate_root = "src/lib.rs",
+    rustc_env = {
+        "SWITCH_INSTALLER_VERSION": "0.1.0",
+    },
+    deps = _LIB_DEPS,
+)
+
+rust_binary(
+    name = "switch_installer",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    rustc_flags = select({
+        "@platforms//os:windows": ["-Clink-arg=" + opt for opt in WINDOWS_GUI_LINKOPTS],
+        "//conditions:default": [],
+    }),
+    deps = [":switch_installer_lib"],
+)
+
+desktop_binaries(
+    name = "desktop",
+    binary = ":switch_installer",
+)
+
+rust_test(
+    name = "switch_installer_test",
+    size = "small",
+    srcs = ["tests/installer_test.rs"],
+    crate_features = _MOCK_FEATURES,
+    crate_root = "tests/installer_test.rs",
+    deps = [
+        ":switch_installer_lib",
+        "//install/card:switch_card",
+        "//install/catalog:switch_catalog",
+        "//install/disk:switch_disk",
+        "//install/engine:switch_engine",
+        "//install/ipc:switch_ipc",
+        "//install/session:switch_session",
+        "//install/session:switch_session_live",
+        "@installer_crates//:clap",
+        "@installer_crates//:crc32fast",
+        "@installer_crates//:hex",
+        "@installer_crates//:serde_json",
+        "@installer_crates//:sha2",
+        "@installer_crates//:tempfile",
+    ],
+)

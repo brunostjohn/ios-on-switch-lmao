@@ -476,6 +476,19 @@ fn sm53_half_imm10_legalize_and_encode() {
     assert_eq!(bits(w_mul, 48, 16) & 0xfe80, 0x7800);
     assert_eq!(bits(w_mul, 39, 2), 1); // ftz
 
+    let w_mul_neg = encode(OpHMul2 {
+        dst: gpr(3),
+        srcs: [Src::from(r(1)).fabs().fneg(), imm10_val.into()],
+        saturate: false,
+        ftz: false,
+        dnz: false,
+    });
+    assert_eq!(bits(w_mul_neg, 48, 16) & 0xfe80, 0x7800);
+    assert_eq!(bits(w_mul_neg, 43, 1), 0); // fneg folded into immediate signs
+    assert_eq!(bits(w_mul_neg, 44, 1), 1); // fabs
+    assert_eq!(bits(w_mul_neg, 29, 1), 1); // lo sign flipped (0 -> 1)
+    assert_eq!(bits(w_mul_neg, 56, 1), 0); // hi sign flipped (1 -> 0)
+
     let fma_imm = legalized(
         OpHFma2 {
             dst: d.into(),

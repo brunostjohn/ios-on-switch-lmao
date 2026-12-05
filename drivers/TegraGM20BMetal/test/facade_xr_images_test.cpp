@@ -422,9 +422,11 @@ void writtenOverATiledSurfaceIsHeldInItsLayout()
         SwitchMetalTexture *first =
             (SwitchMetalTexture *)[device newTextureWithDescriptor:rendered(554, 64) iosurface:s plane:0];
         ASSERT_TRUE(first != nil && first->_gm20bOk && first->_raw.blockLinear) << "the kernel tiled it for the target";
+        EXPECT_FALSE(first->_raw.compressed);
         SwitchMetalTexture *t =
             (SwitchMetalTexture *)[device newTextureWithDescriptor:rendered(550, 64) iosurface:s plane:0];
         ASSERT_TRUE(t != nil && t->_gm20bOk) << "Metal makes it";
+        EXPECT_FALSE(t->_raw.compressed);
         ASSERT_TRUE(t->_raw.xrPlanes && t->_raw.luma && t->_raw.chroma);
         const gm20b::Texture &words = *t->_raw.luma;
         EXPECT_TRUE(words.blockLinear);
@@ -436,13 +438,32 @@ void writtenOverATiledSurfaceIsHeldInItsLayout()
     }
     const gm20b::Texture &words = *xr[0]->_raw.luma;
     const uint32_t word = 0x2abcdef1;
-    const uint8_t *base = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(surfaces[0]));
+    const unsigned acquiresBefore = kernel_model::model.cpuAcquireCalls;
+    const uint64_t writesBefore = surfaceWrites(xr[0]->_surfaceWrites);
+    const size_t replaceJob = kernel_model::model.jobs.size();
     [(id<MTLTexture>)xr[0] replaceRegion:MTLRegionMake2D(5, 3, 1, 1) mipmapLevel:0 withBytes:&word bytesPerRow:4];
-    EXPECT_EQ(memcmp(base + tgm_layout_offset(&words.import->layout, 5 * 4, 3), &word, 4), 0)
-        << "the CPU writes the word where the layout holds texel (5, 3)";
+    EXPECT_EQ(kernel_model::model.cpuAcquireCalls, acquiresBefore)
+        << "a tiled IOSurface's CPU copy must use the copy engine, never its disconnected CPU mapping";
+    EXPECT_GT(surfaceWrites(xr[0]->_surfaceWrites), writesBefore);
+    EXPECT_NE(indexOf(events(replaceJob), true, words.va), SIZE_MAX)
+        << "replaceRegion writes the tiled word plane via copy engine DMA";
     uint32_t back = 0;
+    const size_t readJob = kernel_model::model.jobs.size();
     [(id<MTLTexture>)xr[0] getBytes:&back bytesPerRow:4 fromRegion:MTLRegionMake2D(5, 3, 1, 1) mipmapLevel:0];
-    EXPECT_EQ(back, word);
+    EXPECT_EQ(kernel_model::model.cpuAcquireCalls, acquiresBefore);
+    EXPECT_GT(kernel_model::model.jobs.size(), readJob) << "getBytes reads the tiled word plane via copy engine DMA";
+    back = 0x5a5a5a5au;
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        kernel_model::model.refuse = 1000;
+    }
+    [(id<MTLTexture>)xr[0] getBytes:&back bytesPerRow:4 fromRegion:MTLRegionMake2D(5, 3, 1, 1) mipmapLevel:0];
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        kernel_model::model.refuse = 0;
+    }
+    EXPECT_EQ(back, 0x5a5a5a5au) << "a failed tiled transfer must not fall back to CPU detiling";
+    EXPECT_EQ(kernel_model::model.cpuAcquireCalls, acquiresBefore);
     const size_t first = kernel_model::model.jobs.size();
     id<MTLCommandBuffer> cb = [[device newCommandQueue] commandBuffer];
     id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
@@ -463,6 +484,61 @@ void writtenOverATiledSurfaceIsHeldInItsLayout()
         << "the words copied, block-linear to block-linear";
     for (IOSurfaceRef s : surfaces)
         CFRelease(s);
+}
+
+void xrPitchSurfaceReplaceMarksImportHostWritten()
+{
+    kernel_model::model.infoFlags = TegraGM20BInfoSparse | TegraGM20BInfoSurfaceLayout | TegraGM20BInfoSubmitAddress;
+    kernel_model::model.surfaceLayout = 0;
+    id<MTLDevice> device = open(writePack(packKey(MTLPixelFormatBGRA8Unorm), {}, {}, true, "",
+                                          {{"raw.xr.xr_two_planes_frag", MTLPixelFormatRGBA16Float},
+                                           {gm20b::xrConversionOf(554), MTLPixelFormatRGBA16Float}}));
+    ASSERT_TRUE(device != nil);
+    IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef) @{
+        (id)kIOSurfaceWidth : @64,
+        (id)kIOSurfaceHeight : @64,
+        (id)kIOSurfaceBytesPerElement : @4,
+        (id)kIOSurfacePixelFormat : @(uint32_t('w30r'))
+    });
+    ASSERT_TRUE(s);
+    SwitchMetalTexture *first =
+        (SwitchMetalTexture *)[device newTextureWithDescriptor:rendered(554, 64) iosurface:s plane:0];
+    ASSERT_TRUE(first != nil && first->_gm20bOk && !first->_raw.blockLinear);
+    EXPECT_FALSE(first->_raw.compressed);
+    SwitchMetalTexture *xr =
+        (SwitchMetalTexture *)[device newTextureWithDescriptor:rendered(550, 64) iosurface:s plane:0];
+    ASSERT_TRUE(xr != nil && xr->_gm20bOk && xr->_raw.xrPlanes && xr->_raw.luma);
+    EXPECT_FALSE(xr->_raw.compressed);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLBuffer> dst = [device newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared];
+    const auto readFirst = [&] {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromTexture:(id<MTLTexture>)first
+                         sourceSlice:0
+                         sourceLevel:0
+                        sourceOrigin:MTLOriginMake(0, 0, 0)
+                          sourceSize:MTLSizeMake(8, 8, 1)
+                            toBuffer:dst
+                   destinationOffset:0
+              destinationBytesPerRow:32
+            destinationBytesPerImage:256];
+        [b endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        expectRaw(device, cb);
+    };
+    readFirst();
+    const gm20b::Texture &words = *xr->_raw.luma;
+    const uint64_t dirtyBefore = __atomic_load_n(&words.import->cpuDirtyGen, __ATOMIC_ACQUIRE);
+    const uint32_t word = 0x2abcdef1;
+    [(id<MTLTexture>)xr replaceRegion:MTLRegionMake2D(5, 3, 1, 1) mipmapLevel:0 withBytes:&word bytesPerRow:4];
+    EXPECT_GT(__atomic_load_n(&words.import->cpuDirtyGen, __ATOMIC_ACQUIRE), dirtyBefore);
+    const size_t before = kernel_model::model.jobs.size();
+    readFirst();
+    ASSERT_EQ(kernel_model::model.jobs.size(), before + 1);
+    EXPECT_TRUE(kernel_model::model.jobs[before].hostWritten);
+    CFRelease(s);
 }
 
 // Cross-CB persistence of shadow pools (fresh_) and XR stand-ins (standInFresh_): an unchanged IOSurface texture
@@ -592,6 +668,11 @@ TEST(GM20BFacadeXrImages, FortyTwoPlaneTexturesWrittenInAPassRender)
     switch_ios::test::ExpectPassesInFreshProcess([] {
         twoPlaneTexturesWrittenInOnePass(40);
     });
+}
+
+TEST(GM20BFacadeXrImages, XrPitchSurfaceReplaceMarksImportHostWritten)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(xrPitchSurfaceReplaceMarksImportHostWritten);
 }
 
 TEST(GM20BFacadeXrImages, NoImageTagIsAnotherScratchsOrAnotherImages)

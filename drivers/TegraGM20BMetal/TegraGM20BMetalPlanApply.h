@@ -12,6 +12,13 @@ template <typename Sink>
 struct HasInlineScissor<Sink, std::void_t<decltype(std::declval<Sink &>().inlineScissor(
                                   uint32_t{}, uint32_t{}, uint32_t{}, uint32_t{}, bool{}))>> : std::true_type {};
 
+template <typename Sink, typename = void> struct HasRenderBufferBatch : std::false_type {};
+
+template <typename Sink>
+struct HasRenderBufferBatch<Sink, std::void_t<decltype(std::declval<Sink &>().renderBufferBatch(
+                                      uint32_t{}, std::declval<const BufferSnapshots &>(), uint32_t{}, uint32_t{},
+                                      std::declval<StateCursor &>(), bool{}))>> : std::true_type {};
+
 // Of a table's `count` slots, those worth comparing: the ones edited since the applied snapshot `from`, every one where
 // none was applied (kNoSnapshot)
 template <typename Mask> Mask slotsToCompare(const Mask &edited, uint32_t from, size_t count, StateCursor &cursor)
@@ -31,12 +38,21 @@ template <typename Sink>
 void applyBuffers(const BufferSnapshots &table, uint32_t from, uint32_t to, uint32_t stage, StateCursor &cursor,
                   Sink &sink, bool own = false)
 {
-    const auto *chunks = table.chunksData(own);
-    const auto *headers = table.headersData(own);
-    const auto &toHeader = headers[to];
+    if constexpr (HasRenderBufferBatch<Sink>::value) {
+        if (stage <= 2) {
+            sink.renderBufferBatch(stage, table, from, to, cursor, own);
+            return;
+        }
+    }
+    const auto *entries = table.entriesData(own);
+    const auto &toEntry = entries[to];
     const bool hasOld = from != kNoSnapshot;
-    const auto &fromHeader = headers[hasOld ? from : to];
-    const uint32_t edited = hasOld ? table.changedFrom(from, to, own) : table.boundAt(to, own);
+    const uint32_t edited = hasOld ? (to == from + 1 ? toEntry.changed : BufferSnapshots::kAllSlots) : toEntry.bound;
+    if (!hasOld && !edited)
+        return;
+    const auto *chunks = table.chunksData(own);
+    const auto &toHeader = toEntry.header;
+    const auto &fromHeader = entries[hasOld ? from : to].header;
     for (uint32_t slots = hasOld ? slotsToCompare(edited, from, 31, cursor) : (edited & firstSlots<uint32_t>(31));
          slots; slots &= slots - 1) {
         const uint32_t slot = uint32_t(__builtin_ctz(slots));
@@ -51,19 +67,43 @@ void applyObjects(const ObjectSnapshots<N> &table, uint32_t from, uint32_t to, S
                   bool own = false)
 {
     constexpr size_t K = N <= 32 ? 4 : 8;
-    const auto *chunks = table.chunksData(own);
-    const auto *headers = table.headersData(own);
-    const auto *sets = table.setsData(own);
-    const auto &toHeader = headers[to];
-    const auto toSet = sets[to];
+    const auto *entries = table.entriesData(own);
+    const auto &toEntry = entries[to];
+    const auto toSet = toEntry.bound;
     const bool hasOld = from != kNoSnapshot;
-    const auto &fromHeader = headers[hasOld ? from : to];
-    const auto fromSet = sets[hasOld ? from : to];
+    if (!anySlot(toSet)) {
+#if SWITCH_METAL_PROF
+        cursor.slotsInTables += N;
+#else
+        (void)cursor;
+#endif
+        return;
+    }
+    if (!hasOld) {
+        const auto *chunks = table.chunksData(own);
+        const auto &toHeader = toEntry.header;
+#if SWITCH_METAL_PROF
+        cursor.slotsCompared += N;
+        cursor.slotsInTables += N;
+#endif
+        forEachSlot(toSet, [&](uint32_t slot) {
+            apply(slot, chunks[toHeader[slot / K]][slot % K]);
+        });
+        return;
+    }
     using Mask = typename ObjectSnapshots<N>::Mask;
-    const Mask edited = hasOld ? table.changedFrom(from, to, own) : everySlot<Mask>();
-    forEachSlot(slotsToCompare(edited, from, N, cursor) & toSet, [&](uint32_t slot) {
+    const Mask edited = to == from + 1 ? toEntry.changed : everySlot<Mask>();
+    const Mask slots = slotsToCompare(edited, from, N, cursor) & toSet;
+    if (!anySlot(slots))
+        return;
+    const auto *chunks = table.chunksData(own);
+    const auto &toHeader = toEntry.header;
+    const auto &fromEntry = entries[from];
+    const auto &fromHeader = fromEntry.header;
+    const auto fromSet = fromEntry.bound;
+    forEachSlot(slots, [&](uint32_t slot) {
         void *cur = chunks[toHeader[slot / K]][slot % K];
-        if (!hasOld || !hasSlot(fromSet, slot) || cur != chunks[fromHeader[slot / K]][slot % K])
+        if (!hasSlot(fromSet, slot) || cur != chunks[fromHeader[slot / K]][slot % K])
             apply(slot, cur);
     });
 }

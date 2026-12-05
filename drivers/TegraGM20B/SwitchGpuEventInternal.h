@@ -34,6 +34,7 @@ struct switch_gpu_event_signal : SwitchGpuEventRecord {
 
 struct switch_gpu_event {
 	switch_gpu_event *next;
+	IOLock *lock;
 	OSObject *native;
 	switch_gpu_event_signal *signals;
 	struct switch_gpu_event_watch *watches;

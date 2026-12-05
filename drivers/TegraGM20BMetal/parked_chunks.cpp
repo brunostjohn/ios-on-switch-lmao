@@ -167,10 +167,8 @@ void Device::finishParkChunks(std::vector<ParkCandidate> &candidates)
             ch.bo.parked = true;
             ch.bo.cpu = nullptr;
             ch.bo.mapped = 0;
-            if (cand.volatileLive) {
+            if (cand.volatileLive)
                 ch.volatileParked = true;
-                ++ch.purgeEpoch;
-            }
             SWITCH_METAL_DIAGNOSTIC(stats.parkedChunks++);
             SWITCH_METAL_DIAGNOSTIC(stats.parkedChunkBytes += cand.bytes);
             SWITCH_METAL_DIAGNOSTIC(stats.chunkParks++);
@@ -406,10 +404,12 @@ bool Device::unparkVolatileChunkLocked(std::unique_lock<gm20b::Mutex> &l, ChunkV
             SWITCH_METAL_DIAGNOSTIC(stats.poolBytes += chBytes);
             SWITCH_METAL_DIAGNOSTIC(stats.poolChunks++);
         }
-        if (reclaimed)
+        if (reclaimed) {
+            ++slot.purgeEpoch;
             SWITCH_METAL_DIAGNOSTIC(stats.chunkUnparksReclaimed++);
-        else
+        } else {
             SWITCH_METAL_DIAGNOSTIC(stats.chunkUnparksResident++);
+        }
         --offLockChunkOps_;
         chunkReady_.notify_all();
         return true;
@@ -450,8 +450,9 @@ Device::PurgeState Device::setSpanPurgeable(ChunkVec vec, uint32_t zetaIndex, co
             return c.park != ChunkPark::Parking && c.park != ChunkPark::Unparking;
         });
         Chunk &ch = chunkVec(vec, zetaIndex)[span.chunk];
-        const bool wasPurged = purged || (volatileState && ch.purgeEpoch != volatileEpoch);
-        prev = wasPurged ? PurgeState::Empty : (volatileState ? PurgeState::Volatile : PurgeState::NonVolatile);
+        const bool wasVolatile = volatileState;
+        const bool wasPurged = purged || (wasVolatile && ch.purgeEpoch != volatileEpoch);
+        prev = wasPurged ? PurgeState::Empty : (wasVolatile ? PurgeState::Volatile : PurgeState::NonVolatile);
         if (state == PurgeState::KeepCurrent) {
             if (wasPurged)
                 purged = true;
@@ -465,12 +466,13 @@ Device::PurgeState Device::setSpanPurgeable(ChunkVec vec, uint32_t zetaIndex, co
             if (ch.park == ChunkPark::Parked) {
                 if (!unparkVolatileChunkLocked(l, vec, zetaIndex, span.chunk)) {
                     Chunk &after = chunkVec(vec, zetaIndex)[span.chunk];
-                    purged = true;
                     volatileState = true;
                     after.volatileUsed += span.bytes;
-                    volatileEpoch = after.purgeEpoch;
-                    return prev;
+                    return PurgeState::Empty;
                 }
+                const Chunk &after = chunkVec(vec, zetaIndex)[span.chunk];
+                if (wasVolatile && after.purgeEpoch != volatileEpoch)
+                    prev = PurgeState::Empty;
             }
             purged = false;
             return prev;

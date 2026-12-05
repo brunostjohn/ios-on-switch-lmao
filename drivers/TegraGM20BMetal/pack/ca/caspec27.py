@@ -85,11 +85,19 @@ def decode(tables: Tables27, name: str) -> Spec:
     def pipe_field(c: str, _j: int, v: int) -> None:
         setattr(s, 'P' if c == 'P' else 'pipeB', v)
 
+    pdec = {'P': dec['MTLPixelFormat'], 'B': dec['BlendFunction']}
+    at = _Segment(nt['pipeline'], pdec, pipe_field).read(name, 0, s.pflags.add)
+    _decode_fragment(tables, s, name, at)
+    return s
+
+
+def _decode_fragment(tables: Tables27, s: Spec, name: str, at: int) -> None:
+    """FragmentShader::Spec::decode_name: the fragment and image segments of `name` from `at`, into `s`."""
+    dec, nt = tables.dec, tables.t['name_tables']
+
     def frag_field(c: str, _j: int, v: int) -> None:
         setattr(s, 'fragB' if c == 'B' else c, v)
 
-    pdec = {'P': dec['MTLPixelFormat'], 'B': dec['BlendFunction']}
-    at = _Segment(nt['pipeline'], pdec, pipe_field).read(name, 0, s.pflags.add)
     fdec = {
         'T': dec['TextureFunction'],
         'B': dec['BlendFunction'],
@@ -114,7 +122,6 @@ def decode(tables: Tables27, name: str) -> Spec:
         at = _Segment(nt['image'], idec, image_field).read(name, at, image_flag)
     for img in s.images[s.decoded :]:
         img.M = 0  # an image no segment decoded keeps the spec's zeroed bytes
-    return s
 
 
 def vertex_function(tables: Tables27, s: Spec) -> tuple[str, list[Const]]:

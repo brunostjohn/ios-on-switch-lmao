@@ -260,13 +260,15 @@ TEST_F(SubmitCost, ReplacedRecordsKeepTheTimelineReferencesLevel)
 	EXPECT_EQ(held, 1u + 61u);
 }
 
-// A texture newly in the scene costs the first job that reads it the timelines' locks twice: the reference its new record
-// holds, and the app's finished first write dropped as the texture's host acquire. No job after takes either.
+// A texture newly in the scene inherits the compositor timeline's handle from replaced records and drops the app's
+// finished write via its held handle, costing zero global timeline locks on both its first frame and every frame after.
 TEST_F(SubmitCost, ANewTextureCostsOnlyItsFirstJobTheTimelineLocks)
 {
 	scene(60);
+	const uint32_t before = compositor.timeline->refs;
 	draw();
-	EXPECT_EQ(composite().global, 2u);
+	EXPECT_EQ(composite().global, 0u);
+	EXPECT_EQ(compositor.timeline->refs, before + 1u);
 	EXPECT_EQ(composite().global, 0u);
 }
 
@@ -312,6 +314,8 @@ TEST_F(SubmitCost, AFrameTakesOnlyPerBackingOwnershipLocks)
 	EXPECT_EQ(scale.jobOther, 0u);
 	EXPECT_EQ(scroll.display, 2u);
 	EXPECT_EQ(scale.display, 2u);
+	EXPECT_EQ(scroll.displayOther, 0u);
+	EXPECT_EQ(scale.displayOther, 0u);
 }
 
 // An app holding a CPU write lock on one texture leaves it CPU-dirty: cleaning runs under that backing's own lock with
@@ -383,7 +387,7 @@ TEST_F(SubmitCost, AJobWithNoSharedUseTakesNoOwnershipLock)
 {
 	scene(6);
 	const switch_gpu_backing_token completion = compositor.token(++frame);
-	const uint64_t owned = ownership_takes();
+	const uint64_t all = ioLockTakes().load(), owned = ownership_takes();
 	switch_gpu_backing_transaction transaction = {};
 	ASSERT_EQ(switch_gpu_backing_begin_held(nullptr, 0, nullptr, 0, nullptr, 0, &completion,
 						&transaction),
@@ -395,6 +399,7 @@ TEST_F(SubmitCost, AJobWithNoSharedUseTakesNoOwnershipLock)
 	switch_gpu_backing_publish(&transaction);
 	switch_gpu_backing_finish(&transaction);
 	EXPECT_EQ(ownership_takes() - owned, 0u);
+	EXPECT_EQ(ioLockTakes().load() - all, 0u);
 	compositor.fence = frame;
 }
 

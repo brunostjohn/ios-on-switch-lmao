@@ -92,18 +92,40 @@ fn workgroup_barrier_uses_membar_cta_without_ivall() {
         u64::from(w[0]) | (u64::from(w[1]) << 32)
     };
 
-    let wg_scope = barrier_mem_scope(SCOPE_WORKGROUP).unwrap();
-    assert!(matches!(wg_scope, MemScope::CTA));
-    assert_eq!(bits(encode_bar(wg_scope), 8, 2), 0);
+    let wg_shared = barrier_mem_scope(SCOPE_WORKGROUP, nir_var_mem_shared).unwrap();
+    assert!(matches!(wg_shared, MemScope::CTA));
+    assert_eq!(bits(encode_bar(wg_shared), 8, 2), 0);
     assert!(!barrier_needs_global_ivall(
         SCOPE_WORKGROUP,
-        nir_var_mem_global | nir_var_mem_ssbo | nir_var_image,
+        nir_var_mem_shared,
         NIR_MEMORY_ACQUIRE | NIR_MEMORY_RELEASE,
     ));
 
-    let dev_scope = barrier_mem_scope(SCOPE_DEVICE).unwrap();
+    let wg_ssbo = barrier_mem_scope(SCOPE_WORKGROUP, nir_var_mem_ssbo | nir_var_mem_shared).unwrap();
+    assert!(matches!(wg_ssbo, MemScope::GPU));
+    assert_eq!(bits(encode_bar(wg_ssbo), 8, 2), 1);
+    assert!(barrier_needs_global_ivall(
+        SCOPE_WORKGROUP,
+        nir_var_mem_ssbo | nir_var_mem_shared,
+        NIR_MEMORY_ACQUIRE | NIR_MEMORY_RELEASE,
+    ));
+
+    let sg_ssbo = barrier_mem_scope(SCOPE_SUBGROUP, nir_var_mem_ssbo).unwrap();
+    assert!(matches!(sg_ssbo, MemScope::GPU));
+    assert!(barrier_needs_global_ivall(
+        SCOPE_SUBGROUP,
+        nir_var_mem_ssbo,
+        NIR_MEMORY_ACQUIRE,
+    ));
+
+    let dev_scope = barrier_mem_scope(SCOPE_DEVICE, nir_var_image).unwrap();
     assert!(matches!(dev_scope, MemScope::GPU));
     assert_eq!(bits(encode_bar(dev_scope), 8, 2), 1);
+    assert!(barrier_needs_global_ivall(
+        SCOPE_DEVICE,
+        nir_var_image,
+        NIR_MEMORY_ACQUIRE,
+    ));
     assert!(barrier_needs_global_ivall(
         SCOPE_DEVICE,
         nir_var_mem_global,
@@ -113,5 +135,10 @@ fn workgroup_barrier_uses_membar_cta_without_ivall() {
         SCOPE_QUEUE_FAMILY,
         nir_var_mem_global,
         NIR_MEMORY_ACQUIRE,
+    ));
+    assert!(!barrier_needs_global_ivall(
+        SCOPE_DEVICE,
+        nir_var_image,
+        NIR_MEMORY_RELEASE,
     ));
 }

@@ -49,10 +49,11 @@ public:
         return halt_;
     }
 
-    // Encoded ahead: its last encoder ended with nothing left open, so the range may end at position()
+    // Encoded ahead: its last encoder ended with nothing left open, so the range may end at position(). One that has
+    // crossed only events (a wait before the first encoder) holds no work to end a range on.
     bool betweenEncoders() const
     {
-        return at_ > from_ && !re_ && !be_ && !ce_ && !continuing_;
+        return at_ > from_ && encoder_ != SIZE_MAX && !re_ && !be_ && !ceActive_ && !continuing_;
     }
 
     // An encode opened ahead goes on after its command buffer's commit, up to `to` where its range ends; false: as open()
@@ -119,6 +120,7 @@ private:
     bool refused();
     bool stop(uint32_t veto);
     uint32_t ineligible(size_t from, size_t until, size_t &stopAt);
+    bool crossesEvent(size_t at, Op op) const;
     bool enter(size_t begin);
     bool resources(size_t from, size_t to);
     bool borderHeaders(size_t from, size_t to);
@@ -164,7 +166,7 @@ private:
     void shadowCopies(const std::vector<const void *> &back, const std::vector<const void *> &fill);
     void beginKernelShadows(size_t encoderAt);
     void endKernelShadows();
-    bool command(size_t at);
+    bool command(size_t at, const SwitchMetalPlanOperation &op);
     bool beginPass(size_t at);
     bool endEncoder(size_t at);
     bool endEncoders();
@@ -189,7 +191,8 @@ private:
 
     gm20b::RenderEncoder *re_ = nullptr;
     gm20b::BlitEncoder *be_ = nullptr;
-    std::optional<gm20b::ComputeEncoder> ce_;
+    gm20b::ComputeEncoder ce_;
+    bool ceActive_ = false;
     bool serialCompute_ = false, computeUnit_ = false;
     // a predication Start or EndDoWhile naming no buffer withholds the open compute unit's dispatches
     bool unitWithheld_ = false;
@@ -201,7 +204,8 @@ private:
     uint32_t namedBytesChunk_ = UINT32_MAX;
     gm20b::FusionPass fused_;
     size_t fusedAt_ = SIZE_MAX;
-    gm20b::PassUses planned_;
+    gm20b::PassDesc passDesc_;
+    bool passHadWrittenPlanes_ = false;
     size_t renderBegin_ = SIZE_MAX;
     uint32_t passDraws_ = 0;  // the raw command buffer's draws as the open pass began (resolvePasses: whether it drew)
     bool passDrew_ = false;   // the pass closing drew, read before the driver's own draws after it (closeEncoders)
@@ -254,7 +258,7 @@ private:
     // the converted textures the range samples whose surface it also writes: drawn again after each encoder that writes
     // it, ahead of the next work that samples them (remakeImages)
     std::vector<__unsafe_unretained SwitchMetalTexture *> rewritten_;
-    std::set<SwitchMetalTexture *> fresh_;
+    std::set<__unsafe_unretained SwitchMetalTexture *> fresh_;
     gm20b::Texture levelTargets_[8];  // the open pass's level targets: the encoder reads them until its end()
     gm20b::Texture zetaPart_;         // and its depth/stencil attachment's layer
     gm20b::Texture separatePart_[2];  // a separate depth and stencil texture's layers from their slices

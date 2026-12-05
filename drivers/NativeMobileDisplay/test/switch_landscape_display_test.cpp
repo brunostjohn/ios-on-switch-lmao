@@ -91,6 +91,11 @@ struct Display {
     bool transferred = false, copyQueued = false, planeFencePending = false, probeRequest = false;
     bool tapeAttached = false, tapeSettle = false, hwSuspended = false, scanoutStopped = false, kickDeferred = false;
 
+    static bool asyncPresentBusy()
+    {
+        return false;
+    }
+
     Display()
     {
         landscapeState = {};
@@ -231,6 +236,11 @@ struct Display {
     const PlaneSet &planeSetOf(int id) const
     {
         return sets[id >= 0 ? id : Commits::kSlots];
+    }
+
+    bool planeMayReplace() const
+    {
+        return true;
     }
 
 #include "../SwitchLandscapeState.h"

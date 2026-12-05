@@ -38,6 +38,7 @@ VERSION = 37
 SECTIONS = 17  # runtime/pack.h PackSectionCount
 ENTRY_COMPARES = 1  # runtime/pack.h kEntryCompares: a handle's sampler slot the state samples by comparison
 ENTRY_ARRAY_VIEW = 2  # runtime/pack.h kEntryArrayView: a handle bound as a 2D-array view (m2v cube_as_array)
+ENTRY_RAW_UNORM = 4  # runtime/pack.h kEntryRawUnorm: a handle bound as a raw UNORM view of an sRGB texture
 # PackIteratedBlend: count, enable, constants, uniformSlot, uniformOffset, uniformWords, reserved, alphaSource,
 # alphaDest, name, reservedName, constant[8][3], program[128]
 ITERATED = struct.Struct('<BBBBHBBIIQQ24H128I')
@@ -170,7 +171,11 @@ def entry_bytes(entries: list[dict]) -> bytearray:
             tkind = 0 if tk is None else TEX_KINDS[tk[0]]
             skind = 0 if sk is None else (1 if sk[0] == 'slot' else 2)
             stage = 1 if e.get('stage') == 'v' else 2
-            pad = (ENTRY_COMPARES if e.get('compare') else 0) | (ENTRY_ARRAY_VIEW if e.get('array_view') else 0)
+            pad = (
+                (ENTRY_COMPARES if e.get('compare') else 0)
+                | (ENTRY_ARRAY_VIEW if e.get('array_view') else 0)
+                | (ENTRY_RAW_UNORM if e.get('raw_unorm') else 0)
+            )
             pack_handle(
                 ents,
                 off,
@@ -275,6 +280,27 @@ def own_states() -> dict[str, int]:
     return states
 
 
+def quartzcore_flags(key: str) -> int:
+    """Give a record's PipelineQuartzCore and PipelineCaTransform bits (runtime/pack.h) from its state's key.
+
+    QuartzCore's own library's states are the ones the render server asks for, so it places them before Core Animation
+    does. Their key is the journal's with nothing after its functions: another framework's ends with " | l <framework>",
+    and a state of any other library (a bundle's, an app's, one made from source) is keyed by its functions' AIR
+    (" | air ", runtime/render_key.h). The driver's own states are not Core Animation's either. The transform bit is
+    what the runtime reads off the vertex function's name where it makes the state (TegraGM20BMetalStates.mm).
+    """
+    state = key[: len(key) - len(variant_name(key))] if variant_name(key) else key
+    bar1 = state.find(' | v ')
+    if bar1 < 0 or ' | air ' in state or ' | l ' in state:
+        return 0
+    bar2 = state.find(' | ', bar1 + 5)
+    if bar2 >= 0 and state.find(' | ', bar2 + 3) < 0:
+        if f'{state[bar1 + 5 : bar2].rstrip()} | {state[bar2 + 3 :]}' in own_states():
+            return 0
+    vertex = state[bar1 + 5 :].split(' ', 1)[0]
+    return 512 | (1024 if vertex.startswith('fixed_vert_') and vertex.endswith('_spc') else 0)
+
+
 def key_hash(rec: dict, vname: str | None = None) -> int:
     """Give the hash the runtime looks a record up by: its state's key's, a variant's too (PipelineVariantRecord)."""
     raw = rec['key']
@@ -330,6 +356,7 @@ def pipeline_bytes(
         flags |= 128  # PipelineAmplificationInstanced
     if rec.get('raster_ordered'):
         flags |= 256  # PipelineRasterOrdered
+    flags |= quartzcore_flags(rec['key'])
     entry_count = len(rec['entries'])
     head = PIPE_HEAD.pack(
         keyhash,
@@ -792,7 +819,9 @@ def pipeline_sections(
 def compute_facts_bytes(facts: list[dict]) -> bytes:
     """Give the PackComputeStates section: each compute state's answers, ascending by its key's hash."""
     return b''.join(
-        struct.pack('<QIIII', f['hash'], f['max_threads'], f['execution_width'], f['static_memory'], 0)
+        struct.pack(
+            '<QIIII', f['hash'], f['max_threads'], f['execution_width'], f['static_memory'], f.get('flags', 0)
+        )
         for f in sorted(facts, key=lambda f: f['hash'])
     )
 

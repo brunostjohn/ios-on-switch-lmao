@@ -93,6 +93,7 @@ SwitchEMCMove SwitchEMC::moveTo(unsigned asked, switch_emc_reason reason)
 #endif
     cur = actual;
     __atomic_store_n(&curPublished, cur, __ATOMIC_RELEASE);
+    noteRate();
     if (!programMemory(khz[cur], khz[cur], true))
         uncoveredDisplayMemory(khz[cur], "the rate the BPMP set");
     programGpuMc(khz[cur]);
@@ -144,6 +145,7 @@ IOReturn SwitchEMC::governAction(OSObject *owner, void *resume, void *, void *, 
     }
     self->cur = self->reconcileRate(now, resume != nullptr);
     __atomic_store_n(&self->curPublished, self->cur, __ATOMIC_RELEASE);
+    self->noteRate();
 #if SWITCH_STATS_POWER
     self->since = mach_absolute_time();
     self->busyMark = __atomic_load_n(&self->busyTotal, __ATOMIC_RELAXED);

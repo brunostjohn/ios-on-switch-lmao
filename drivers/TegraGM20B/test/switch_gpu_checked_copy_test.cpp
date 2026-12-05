@@ -46,6 +46,7 @@ tgm_chan gpu;
 volatile uint32_t fence;
 unsigned maps, unmaps, execs, commits, aborts, tokenRefs, roomWaits, roomWaitsUnderQueueLock,
 	adoptions, binds, retirementPendingAtRoomWait;
+uint32_t lastExecFlags;
 // A full ring's exec runs the retirement work on another thread, which finds queue.lock held.
 bool retireAtFullRing;
 // Each channel's tokens carry its id; a replaced channel keeps answering for them.
@@ -245,6 +246,10 @@ extern "C" int switch_gpu_vm_map(tgm_vm *vm, uint64_t va, uint64_t bytes, tgm_me
 	return switch_gpu_vm_map_volatile(vm, va, bytes, mem, offset, kind, readOnly, 0, out);
 }
 
+extern "C" void switch_gpu_mapping_mark_l2_flushed(switch_gpu_mapping *)
+{
+}
+
 extern "C" void switch_gpu_vm_unmap(tgm_vm *, switch_gpu_mapping **p)
 {
 	if (!*p)
@@ -307,9 +312,12 @@ extern "C" int switch_gpu_chan_exec_visibility(tgm_chan *, const tgm_push *push,
 					       const tgm_prof *, uint32_t flags)
 {
 	EXPECT_TRUE(entered);
-	EXPECT_TRUE(locked);
-	EXPECT_GT(binds, 0u);
-	EXPECT_TRUE(flags & SWITCH_GPU_SUBMIT_EXTERNAL_VISIBILITY);
+	lastExecFlags = flags;
+	if (count) {
+		EXPECT_TRUE(locked);
+		EXPECT_GT(binds, 0u);
+		EXPECT_TRUE(flags & SWITCH_GPU_SUBMIT_EXTERNAL_VISIBILITY);
+	}
 	execDeps.assign(deps, deps + depCount);
 	++execs;
 	if (nextError) {
@@ -532,24 +540,26 @@ void SwitchGpuEventChannel::reset()
 int SwitchGpuEventJob::prepareKernel(const switch_gpu_event_submission *p)
 {
 	clear();
+	dirty_ = true;
+	kernelPrepared_ = true;
 	borrowedSignals_ = p ? p->signals : nullptr;
 	signalCount_ = p ? p->signal_count : 0;
 	return 0;
 }
 
-int SwitchGpuEventJob::sequence(SwitchGpuEventChannel &)
+int SwitchGpuEventJob::sequenceSlow(SwitchGpuEventChannel &)
 {
 	EXPECT_FALSE(locked);
 	++adoptions;
 	return 0;
 }
 
-int SwitchGpuEventJob::append(switch_gpu_backing_token *, uint32_t, uint32_t *) const
+int SwitchGpuEventJob::appendSlow(switch_gpu_backing_token *, uint32_t, uint32_t *) const
 {
 	return 0;
 }
 
-int SwitchGpuEventJob::captureDependencies(switch_gpu_backing_token *deps, uint32_t count)
+int SwitchGpuEventJob::captureDependenciesSlow(switch_gpu_backing_token *deps, uint32_t count)
 {
 	capturedDeps.assign(deps, deps + count);
 	return capture && !covered ? 1 : 0;
@@ -562,14 +572,14 @@ int SwitchGpuEventJob::inheritDependencies()
 	return 0;
 }
 
-int SwitchGpuEventJob::bind(const switch_gpu_backing_token *)
+int SwitchGpuEventJob::bindSlow(const switch_gpu_backing_token *)
 {
 	EXPECT_TRUE(locked);
 	++binds;
 	return 0;
 }
 
-void SwitchGpuEventJob::commit()
+void SwitchGpuEventJob::commitSlow()
 {
 	for (uint32_t i = 0; i < signalCount_; ++i)
 		borrowedSignals_[i] = nullptr;
@@ -579,10 +589,13 @@ void SwitchGpuEventChannel::destroy()
 {
 }
 
-void SwitchGpuEventJob::clear()
+void SwitchGpuEventJob::clearSlow()
 {
 	borrowedSignals_ = nullptr;
 	signalCount_ = 0;
+	kernelPrepared_ = false;
+	dirty_ = false;
+	channel_ = nullptr;
 }
 
 namespace
@@ -1050,4 +1063,31 @@ TEST_F(CheckedCopy, WriterPromiseErrorAbortsWithoutBindingOrExecuting)
 	EXPECT_EQ(execs, 0u);
 	EXPECT_EQ(aborts, 1u);
 	EXPECT_EQ(tokenRefs, 0u);
+}
+
+TEST_F(CheckedCopy, QueuedFlushesCoalesceWhenBusyAndPropagateTlbInvalAll)
+{
+	auto a = allocation(), b = allocation();
+	for (uint32_t i = 0; i < Jobs; ++i)
+		ASSERT_EQ(copy(a, b), 0);
+	EXPECT_EQ(execs, Jobs);
+
+	unsigned doneCount = 0;
+	auto onDone = [](void *arg, int status) {
+		EXPECT_EQ(status, 0);
+		++*static_cast<unsigned *>(arg);
+	};
+	EXPECT_EQ(switch_gpu_copy_l2_flush_queued(onDone, &doneCount, 0), 0);
+	EXPECT_EQ(switch_gpu_copy_l2_flush_queued(onDone, &doneCount, 1), 0);
+	EXPECT_EQ(execs, Jobs) << "all slots busy: queued without submitting";
+	EXPECT_EQ(doneCount, 0u);
+
+	finish();
+	EXPECT_EQ(execs, Jobs + 1u) << "both queued flushes coalesced into one GPU flush";
+	EXPECT_TRUE(lastExecFlags & SWITCH_GPU_SUBMIT_L2_FLUSH_INVALIDATE);
+	EXPECT_TRUE(lastExecFlags & SWITCH_GPU_SUBMIT_TLB_INVAL_ALL);
+	EXPECT_EQ(doneCount, 0u);
+
+	finish();
+	EXPECT_EQ(doneCount, 2u);
 }

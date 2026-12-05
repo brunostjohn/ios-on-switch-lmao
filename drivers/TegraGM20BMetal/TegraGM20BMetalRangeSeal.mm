@@ -85,8 +85,7 @@ bool SwitchMetalRangeEncode::storeOverlappingPlanes()
 // its draws bind as storage are taken where that layout holds them (gm20b::RenderEncoder::takeStorage)
 static bool storageLaidOut(SwitchMetalCommandBuffer *cb, gm20b::RenderEncoder &open, size_t next, bool own)
 {
-    gm20b::PassDesc b;
-    b.mayFetch = false;
+    SwitchMetalPassStorageMasks b;
     passStorageMasks(cb, next, b, own);
     if (!open.mayFetch() && b.mayFetch)
         return false;
@@ -101,15 +100,20 @@ bool SwitchMetalRangeEncode::endEncoder(size_t at)
         re_->finishVisibility();
     // encoded ahead, the fresh textures the next encoder uses first are written between the two, so it fuses with none;
     // what follows an end there and begins no encoder was recorded on the ended one, which its commit moves inside it
+    // An event the range goes on across (crossesEvent) is neither: nothing fuses over it, and the encoder after it
+    // claims its fresh textures as it is entered.
     bool fresh = false;
     if (!whole_ && at + 1 < to_) {
-        if (!SwitchMetalCommandPlan::isEncoderBegin(cb->_plan.operation(at + 1).op)) {
-            rc_->abandon();
-            abandoned_ = true;
-            return stop(VetoOps);
+        const Op next = cb->_plan.operation(at + 1).op;
+        if (next != OpSignalEvent && next != OpWaitEvent) {
+            if (!SwitchMetalCommandPlan::isEncoderBegin(next)) {
+                rc_->abandon();
+                abandoned_ = true;
+                return stop(VetoOps);
+            }
+            freshAt_ = at + 1;
+            fresh = firstContents_->claim(cb, at + 1, cb->_plan.encoderEnd(at + 1));
         }
-        freshAt_ = at + 1;
-        fresh = firstContents_->claim(cb, at + 1, cb->_plan.encoderEnd(at + 1));
     }
     if (re_ && !fresh && at + 1 < to_ &&
         (own ? cb->_plan.ownOperation(at + 1).op : cb->_plan.operation(at + 1).op) == OpRender) {
@@ -121,72 +125,90 @@ bool SwitchMetalRangeEncode::endEncoder(size_t at)
         const auto &nextHeader = own ? cb->_plan.ownBegin(at + 1) : cb->_plan.begin(at + 1);
         const SwitchMetalPass &openPass = own ? cb->_passes.own(openHeader.pass) : cb->_passes[openHeader.pass];
         const SwitchMetalPass &nextPass = own ? cb->_passes.own(nextHeader.pass) : cb->_passes[nextHeader.pass];
-        const bool coalesceClears = isClearOnlyPassHeader(openHeader) && isClearOnlyPassHeader(nextHeader);
-        if (!re_->turned() && canFusePassHeaders(openPass, nextPass, coalesceClears) &&
-            !gm20bGroupedPass(cb, renderBegin_) && !gm20bGroupedPass(cb, at + 1) && !counters_->at(at) &&
-            !counters_->at(at + 1)) {
-            // the next pass's facts are the next boundary's first pass's
-            const bool shadows = sampledShadows_ || standIns_;
-            const gm20b::FusionPass first =
-                fusedAt_ == renderBegin_ ? fused_ : fusionPass(cb, renderBegin_, shadows, own);
-            fused_ = fusionPass(cb, at + 1, shadows, own);
-            fusedAt_ = at + 1;
-            if (gm20b::canFusePasses(first, fused_) && fusionTestedLaidOut(cb, renderBegin_, at + 1, own) &&
-                storageLaidOut(cb, *re_, at + 1, own)) {
-                continuing_ = true;
-                return true;
+        if (!re_->turned() && openPass.colorMask == nextPass.colorMask && openPass.depth == nextPass.depth &&
+            (!(openPass.colorMask & 1u) || openPass.color[0].texture == nextPass.color[0].texture)) {
+            const bool coalesceClears = !(ahead_ && at + 1 >= gm20bAheadStepUntil()) &&
+                                        isClearOnlyPassHeader(openHeader) && isClearOnlyPassHeader(nextHeader);
+            if (canFusePassHeaders(openPass, nextPass, coalesceClears) && !gm20bGroupedPass(cb, renderBegin_, to_) &&
+                !gm20bGroupedPass(cb, at + 1, to_) && !counters_->at(at) && !counters_->at(at + 1)) {
+                // the next pass's facts are the next boundary's first pass's
+                const gm20b::FusionPass first =
+                    fusedAt_ == renderBegin_ ? fused_ : fusionPass(cb, renderBegin_, own, &fresh_, &standInFresh_);
+                fused_ = fusionPass(cb, at + 1, own, &fresh_, &standInFresh_);
+                fusedAt_ = at + 1;
+                if (gm20b::canFusePasses(first, fused_) && fusionTestedLaidOut(cb, renderBegin_, at + 1, own) &&
+                    storageLaidOut(cb, *re_, at + 1, own)) {
+                    continuing_ = true;
+                    return true;
+                }
             }
         }
     }
     if (!endEncoders())
         return false;
-    if (fresh)
+    if (fresh) {
+        const auto savedSeg = rc_->heldSegment();
         firstContents_->written(*rc_);
+        rc_->restoreHeldSegment(savedSeg);
+    }
     counters_->ended(at);
     re_ = nullptr;
     be_ = nullptr;
     return true;
 }
 
-// The open encoders ended at an encoder's end, the render encoder told what its recording read first
+// The open encoders ended at an encoder's end
 bool SwitchMetalRangeEncode::endEncoders()
 {
-    if (re_)
-        re_->plan(planned_);
     return closeEncoders();
 }
 
 // The open encoders ended, their resolves and stand-ins after them
 bool SwitchMetalRangeEncode::closeEncoders()
 {
-    const bool closing = re_ || be_ || ce_;
+    const bool closing = re_ || be_ || ceActive_;
     passDrew_ = rc_->draws != passDraws_;
     if (re_)
         re_->end();
-    standInBackings();
-    if (re_ && !resolvePasses())
+    if (!standInStores_.empty())
+        standInBackings();
+    if (re_ && (!resolves_.empty() || depthResolve_.into || stencilResolve_.into) && !resolvePasses())
         return false;
     if (be_)
         be_->end();
-    if (ce_) {
-        ce_->end();
-        ce_.reset();
-        endKernelShadows();
+    if (ceActive_) {
+        ce_.end();
+        ceActive_ = false;
+        if (__builtin_expect(encoderShadows_, 0)) {
+            endKernelShadows();
+        } else {
+            if (__builtin_expect(!fresh_.empty(), 0))
+                fresh_.clear();
+            encoderTracked_ = false;
+        }
     }
-    if (!turned_.end(*rc_, why_)) {
+    if (re_ && turned_.active() && !turned_.end(*rc_, why_)) {
         gm20bPassWorkFails(cb_, ahead_, *why_, MTLCommandBufferErrorInternal);
         return fail(PredPassRotated, *why_);
     }
-    if (closing)
+    if (closing && !encoderPlanarCurrent_.empty())
         encoderPlanarCurrent_.clear();
-    if (!storeStandIns() || !storeOverlappingPlanes() || !storeFormatTargets())
+    if (!standInStores_.empty()) {
+        if (!storeStandIns())
+            return false;
+    } else {
+        loadedTargets_ = 0;
+    }
+    if (!overlapStores_.empty() && !storeOverlappingPlanes())
+        return false;
+    if (!formatStores_.empty() && !storeFormatTargets())
         return false;
     if (closing && !planarImagesCurrent_.empty() && encoder_ != SIZE_MAX) {
         const size_t encEnd = std::min(to_, cb_->_plan.encoderEnd(encoder_));
         planarImagesCurrent_.erase(
             std::remove_if(
                 planarImagesCurrent_.begin(), planarImagesCurrent_.end(),
-                [&](SwitchMetalTexture *p) {
+                [&](__unsafe_unretained SwitchMetalTexture *p) {
                     const bool storedHere = std::find(encoderPlanarCurrent_.begin(), encoderPlanarCurrent_.end(), p) !=
                                             encoderPlanarCurrent_.end();
                     bool invalidated = false;
@@ -194,7 +216,8 @@ bool SwitchMetalRangeEncode::closeEncoders()
                         encoder_, encEnd, SwitchMetalResourceKind::Texture, [&](const SwitchMetalRangeResource &use) {
                             if (!(use.access & gm20b::ResourceUse::Write))
                                 return;
-                            SwitchMetalTexture *owner = gm20bStorageOwner((__bridge SwitchMetalTexture *)use.object);
+                            __unsafe_unretained SwitchMetalTexture *owner =
+                                gm20bStorageOwner((__bridge SwitchMetalTexture *)use.object);
                             const bool sameSurface =
                                 p->_surfaceWrites ? use.facts.surfaceWrites == p->_surfaceWrites : owner == p;
                             if (sameSurface && (!storedHere || owner != p))
@@ -204,8 +227,13 @@ bool SwitchMetalRangeEncode::closeEncoders()
                 }),
             planarImagesCurrent_.end());
     }
-    planesBack();
-    return depth16Back() && writtenBack();
+    if (!planeImages_.empty())
+        planesBack();
+    if (depth16Scratch_ && !depth16Back())
+        return false;
+    if ((!shadowsWritten_.empty() || !standInsWritten_.empty() || !planesImaged_.empty()) && !writtenBack())
+        return false;
+    return true;
 }
 
 bool SwitchMetalRangeEncode::seal(size_t to)
@@ -339,32 +367,37 @@ bool SwitchMetalRangeEncode::seal(size_t to)
     }
     {
         const bool needWrittenTargets = !fresh_.empty() || !standInFresh_.empty();
-        std::vector<std::pair<void *, SwitchMetalTexture *>> writtenTargets;
+        std::vector<std::pair<void *, __unsafe_unretained SwitchMetalTexture *>> writtenTargets;
         cb->_plan.forEachResource(
             from_, to, SwitchMetalResourceKind::Texture, [&](const SwitchMetalRangeResource &use) {
                 if (!(use.access & gm20b::ResourceUse::Write))
                     return;
                 __unsafe_unretained SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)use.object;
-                SwitchMetalTexture *owner = gm20bStorageOwner(t);
+                __unsafe_unretained SwitchMetalTexture *owner = gm20bStorageOwner(t);
                 owner->_ownerWriteGen++;
-                t->_shadowCurrent = false;
-                owner->_shadowCurrent = false;
-                t->_standInCurrent = false;
-                owner->_standInCurrent = false;
+                if (__builtin_expect(__atomic_load_n(&t->_shadowCurrent, __ATOMIC_RELAXED), 0))
+                    __atomic_store_n(&t->_shadowCurrent, false, __ATOMIC_RELEASE);
+                if (__builtin_expect(__atomic_load_n(&owner->_shadowCurrent, __ATOMIC_RELAXED), 0))
+                    __atomic_store_n(&owner->_shadowCurrent, false, __ATOMIC_RELEASE);
+                if (__builtin_expect(__atomic_load_n(&t->_standInCurrent, __ATOMIC_RELAXED), 0))
+                    __atomic_store_n(&t->_standInCurrent, false, __ATOMIC_RELEASE);
+                if (__builtin_expect(__atomic_load_n(&owner->_standInCurrent, __ATOMIC_RELAXED), 0))
+                    __atomic_store_n(&owner->_standInCurrent, false, __ATOMIC_RELEASE);
                 if (needWrittenTargets) {
                     void *key =
                         owner->_surfaceWrites ? static_cast<void *>(owner->_surfaceWrites) : (__bridge void *)owner;
                     writtenTargets.emplace_back(key, t);
                 }
             });
-        const auto aliasedWrite = [&](SwitchMetalTexture *owner, SwitchMetalTexture *self) {
+        const auto aliasedWrite = [&](__unsafe_unretained SwitchMetalTexture *owner,
+                                      __unsafe_unretained SwitchMetalTexture *self) {
             void *key = owner->_surfaceWrites ? static_cast<void *>(owner->_surfaceWrites) : (__bridge void *)owner;
             for (const auto &[k, writer] : writtenTargets)
                 if (k == key && writer != self)
                     return true;
             return false;
         };
-        const auto nativeGen = [&](SwitchMetalTexture *owner, bool xrPlanes) -> uint64_t {
+        const auto nativeGen = [&](__unsafe_unretained SwitchMetalTexture *owner, bool xrPlanes) -> uint64_t {
             if (xrPlanes) {
                 const gm20b::Texture *l = rc->readTexture(owner->_raw.luma);
                 const gm20b::Texture *c = rc->readTexture(owner->_raw.chroma);
@@ -375,7 +408,7 @@ bool SwitchMetalRangeEncode::seal(size_t to)
             const gm20b::Texture *r = rc->readTexture(&owner->_raw);
             return r ? r->nativeGeneration : 0;
         };
-        for (SwitchMetalTexture *t : fresh_) {
+        for (__unsafe_unretained SwitchMetalTexture *t : fresh_) {
             const gm20b::Texture &x = t->_raw;
             if (x.surfaceView || x.texelRows || t->_kind == SwitchMetalTextureBuffer)
                 continue;
@@ -389,7 +422,7 @@ bool SwitchMetalRangeEncode::seal(size_t to)
             t->_shadowSeed = t->_surface ? IOSurfaceGetSeed(t->_surface) : 0;
             t->_shadowWrites = t->_surface ? surfaceWrites(t->_surfaceWrites) : t->_ownerWriteGen;
             t->_shadowNativeGen = nativeGen(t, gm20b::xrPlanesPooled(x));
-            t->_shadowCurrent = true;
+            __atomic_store_n(&t->_shadowCurrent, true, __ATOMIC_RELEASE);
         }
         if (!standInFresh_.empty()) {
             cb->_plan.forEachResource(
@@ -400,7 +433,7 @@ bool SwitchMetalRangeEncode::seal(size_t to)
                     __unsafe_unretained SwitchMetalTexture *holder = gm20bStandInHolder(t);
                     if (!holder->_raw.standIn || !standInFresh_.count(holder))
                         return;
-                    SwitchMetalTexture *owner = gm20bStorageOwner(holder);
+                    __unsafe_unretained SwitchMetalTexture *owner = gm20bStorageOwner(holder);
                     const gm20b::Texture &x = holder->_raw;
                     if (x.type == gm20b::fx::kTexOneDBuffer || x.texelRows || owner->_buffer)
                         return;
@@ -417,13 +450,13 @@ bool SwitchMetalRangeEncode::seal(size_t to)
                     holder->_standInWrites =
                         owner->_surface ? surfaceWrites(owner->_surfaceWrites) : owner->_ownerWriteGen;
                     holder->_standInNativeGen = nativeGen(owner, owner->_raw.xrPlanes);
-                    holder->_standInCurrent = true;
+                    __atomic_store_n(&holder->_standInCurrent, true, __ATOMIC_RELEASE);
                 });
         }
     }
     cb->_seqno = seq;
     cb->_channelGeneration = generation_;
-    cb->_stamp = cb->_segs.size() == 1 && !cb->_segs.front().event ? rc->stamp : 0;
+    cb->_stamp = rc->stamp;
 #if SWITCH_METAL_DIAGNOSTICS
     if (!cb->_firstStamp)
         cb->_firstStamp = rc->stamp;

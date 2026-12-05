@@ -3,6 +3,7 @@ import plistlib
 import shutil
 import struct
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 from tools.common import macho
@@ -26,11 +27,28 @@ def sign_file(path: Path, identifier: str | None = None, entitlements: Path | No
         args += ['--identifier', identifier]
     if entitlements:
         args += ['--entitlements', str(entitlements)]
-    subprocess.run([*args, str(path)], check=True, capture_output=True)
+    result = subprocess.run([*args, str(path)], capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f'codesign failed for {path}: {result.stderr.strip() or result.stdout.strip()}')
+
+
+def _copy_bundle_tree(source: Path, destination: Path) -> None:
+    """Copy a bundle, preserving relative in-bundle symlinks while dereferencing Bazel sandbox symlinks."""
+    destination.mkdir(parents=True, exist_ok=True)
+    for path in sorted(source.rglob('*')):
+        dest = destination / path.relative_to(source)
+        if path.is_symlink() and not path.readlink().is_absolute():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.symlink_to(path.readlink())
+        elif path.is_dir():
+            dest.mkdir(parents=True, exist_ok=True)
+        elif path.is_file():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, dest)
 
 
 def sign_bundle(source: Path, destination: Path, entitlements: Path) -> Path:
-    shutil.copytree(source, destination, symlinks=True)
+    _copy_bundle_tree(source, destination)
     for path in [destination, *destination.rglob('*')]:
         if not path.is_symlink():
             path.chmod(path.stat().st_mode | 0o200)
@@ -62,7 +80,21 @@ def sign_bundle(source: Path, destination: Path, entitlements: Path) -> Path:
     return destination
 
 
-def sign(entries: dict, work: Path) -> None:
+def merged_entitlements(image: Path, added: Mapping[str, object], path: Path) -> Path:
+    """Write the image's own entitlements plus `added` to `path`: an explicit --entitlements replaces the whole set."""
+    shown = subprocess.run(
+        ['/usr/bin/codesign', '-d', '--entitlements', '-', '--xml', str(image)], check=True, capture_output=True
+    ).stdout
+    if not shown.strip():
+        raise ValueError(f'{image} shows no entitlements to extend')
+    current = plistlib.loads(shown)
+    path.write_bytes(plistlib.dumps({**current, **added}, sort_keys=True))
+    return path
+
+
+def sign(entries: dict, work: Path, entitlements: Mapping[str, Mapping[str, object]] | None = None) -> None:
+    """Re-sign every Mach-O in `entries`, adding `entitlements[name]` to the named members' own entitlements."""
+    pending = dict(entitlements or {})
     target = work / 'image'
     for name, (member, data) in list(entries.items()):
         if not member.isfile() or data[:4] not in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe'):
@@ -70,7 +102,9 @@ def sign(entries: dict, work: Path) -> None:
         thin = arm64_slice(data)
         macho.macho(thin)
         target.write_bytes(thin)
-        sign_file(target)
+        added = pending.pop(name, None)
+        merged = merged_entitlements(target, added, work / 'entitlements.plist') if added else None
+        sign_file(target, entitlements=merged)
         subprocess.run(['/usr/bin/codesign', '--verify', '--strict', str(target)], check=True, capture_output=True)
         updated = target.read_bytes()
         image = macho.macho(updated)
@@ -78,6 +112,8 @@ def sign(entries: dict, work: Path) -> None:
         signed_member = copy.copy(member)
         signed_member.size = len(updated)
         entries[name] = signed_member, updated
+    if pending:
+        raise ValueError('entitlements for members that are not Mach-O images: ' + ', '.join(sorted(pending)))
 
 
 def check_signature(data: bytes, image: dict, expected_identifier: str | None = None) -> None:

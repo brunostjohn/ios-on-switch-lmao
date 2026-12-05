@@ -87,6 +87,59 @@ void switch_gpu_backing_leave(switch_gpu_backing *backing, bool)
 
 namespace switch_gpu_ownership
 {
+extern "C" int switch_gpu_backing_preclean_needed(const switch_gpu_backing_use *uses,
+						  uint32_t count)
+{
+	for (uint32_t i = 0; i < count; ++i) {
+		const auto *backing = uses[i].backing;
+		if (backing && (__atomic_load_n(&backing->dirty, __ATOMIC_ACQUIRE) &
+				SWITCH_GPU_BACKING_CPU_DIRTY))
+			return 1;
+	}
+	return 0;
+}
+
+extern "C" void switch_gpu_backing_preclean(const switch_gpu_backing_use *uses, uint32_t count)
+{
+	for (uint32_t i = 0; i < count; ++i) {
+		auto *backing = uses[i].backing;
+		if (!backing || !(__atomic_load_n(&backing->dirty, __ATOMIC_ACQUIRE) &
+				  SWITCH_GPU_BACKING_CPU_DIRTY))
+			continue;
+		switch_gpu_backing_claim(backing);
+		const bool dirty = (__atomic_load_n(&backing->dirty, __ATOMIC_RELAXED) &
+				    SWITCH_GPU_BACKING_CPU_DIRTY) != 0;
+		const auto *pages = backing->pages;
+		const uint64_t clean_start = backing->clean_start;
+		const uint64_t host_epoch = backing->host_epoch;
+		const uint64_t size = uint64_t(pages->count) << 12;
+		const bool concurrent = backing->cpu_writers != 0;
+		const uint32_t surface_id = backing->surface_id;
+		switch_gpu_backing_unclaim(backing);
+		if (!dirty || clean_start >= size)
+			continue;
+#if TGM_STATS
+		if (concurrent)
+			switch_gpu_concurrent_clean_note(surface_id, size - clean_start);
+#else
+		(void)concurrent;
+		(void)surface_id;
+#endif
+		switch_gpu_backing_cache(pages->addresses, pages->count, clean_start,
+					 size - clean_start, 0);
+		switch_gpu_backing_claim(backing);
+		if (backing->pages == pages && backing->host_epoch == host_epoch &&
+		    backing->clean_start == clean_start && !backing->cpu_writers) {
+			++backing->host_epoch;
+			backing->clean_start = 0;
+			__atomic_fetch_and(&backing->dirty, ~uint32_t(SWITCH_GPU_BACKING_CPU_DIRTY),
+					   __ATOMIC_RELEASE);
+			backing->initial_clean = true;
+		}
+		switch_gpu_backing_unclaim(backing);
+	}
+}
+
 void hold_ordered(switch_gpu_backing_transaction *transaction)
 {
 	struct PreClean {

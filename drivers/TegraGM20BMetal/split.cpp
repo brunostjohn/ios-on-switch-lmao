@@ -21,6 +21,7 @@ namespace {
 enum : uint32_t {
     WAIT_FOR_IDLE = NVB1C0_WAIT_FOR_IDLE,
     INVALIDATE_SHADER_CACHES = NVB1C0_INVALIDATE_SHADER_CACHES,
+    INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI = NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI,
     INVALIDATE_SKED_CACHES = NVB1C0_INVALIDATE_SKED_CACHES,
     SEND_PCAS_A = NVB1C0_SEND_PCAS_A,
     SEND_SIGNALING_PCAS_B = NVB1C0_SEND_SIGNALING_PCAS_B,
@@ -80,6 +81,7 @@ void Device::offerSplit(Pipeline &pl, SplitSource &&source)
         return;
     pl.ownedSplitSource = std::make_unique<SplitSource>(std::move(source));
     __atomic_store_n(&pl.splitSource, pl.ownedSplitSource.get(), __ATOMIC_RELEASE);
+    anySplitPipeline_.store(true, std::memory_order_relaxed);
 }
 
 bool Device::placeSplitPrograms(const SplitSource &source, PlacedProgram &fs, uint32_t &prologue,
@@ -176,8 +178,9 @@ Pipeline *RenderEncoder::splitTwin(Pipeline *pl, WrittenRegion::Analysis &analys
     if (cb_->forceWholePrograms_)
         return whole(SplitWhole::Forced);
 #endif
-    // priced by its pixel limit, as the pass's plan admitted its state (TegraGM20BMetalSplitPlan.h): no vertex is read
-    const PixelBox box = analysis.geometry().limit;
+    PixelBox box;
+    if (!analysis.bounds(box))
+        box = analysis.geometry().limit;
     bool forced = false;
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     forced = cb_->splitForced_;
@@ -365,6 +368,8 @@ void CommandBuffer::launchPrologues()
     } else {
         p.m(INVALIDATE_SHADER_CACHES, kInvalidateData | kFlushData | kInvalidateConstant, SUBC_COMPUTE);
     }
+    // Prologue loads use LDG.E.CI (non-coherent RO/texture data cache) from recycled upload/UBO memory.
+    p.m(INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0, SUBC_COMPUTE);
     p.m(INVALIDATE_SKED_CACHES, 0, SUBC_COMPUTE);
     auto launch = [&](const SplitState &split, const uint64_t *cbuf, const uint32_t *bytes, uint32_t groups) {
         uint64_t qmdVa = 0;

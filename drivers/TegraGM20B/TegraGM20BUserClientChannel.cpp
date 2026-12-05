@@ -8,17 +8,43 @@
 #include "TegraGM20BRecord.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 
-// lock_ held. A Map into VA no binding holds publishes its binding with the submit gate open: no job in flight can have
-// resolved that VA. A cut (an Unmap, or a Map over a live binding) closes the gate first: its retirement snapshot and the
-// bind epoch it publishes must have no kick between them (tgm_vm_bind_wait), which a job inside the gate could make.
+void AGXDeviceUserClient::ensurePitchRowsLocked(const TegraGM20BAbiVmBind *in, uint32_t count)
+{
+	for (uint32_t i = 0; i < count; ++i) {
+		const TegraGM20BAbiBindOp &op = in->ops[i];
+		if ((op.op != TegraGM20BBindMap && op.op != TegraGM20BBindMapVolatile) || op.kind)
+			continue;
+		Bo *bo = findBo(op.handle);
+		if (!bo || !bo->coh || bo->layoutAsked || !tgm_coh_is_block_linear(bo->coh))
+			continue;
+		tgm_coh *coh = bo->coh;
+		OSObject *object = bo->surface;
+		bo->layoutAsked = true;
+		tgm_coh_hold_asker(coh);
+		if (object)
+			object->retain();
+		IOLockUnlock(lock_);
+		const bool exclusive =
+			object && switch_gpu_surface_layout_exclusive(object, true) == 0;
+		(void)tgm_coherency_layout(coh, 0, 0, 0, 0, 0);
+		if (exclusive)
+			switch_gpu_surface_layout_exclusive(object, false);
+		tgm_coh_put_asker(coh);
+		if (object)
+			object->release();
+		IOLockLock(lock_);
+		if (submitGate_.closed())
+			return;
+	}
+}
+
+// lock_ held. VmBind never closes submitGate_: cuts publish the new binding table and bind epoch atomically, then seal
+// retired bindings against any SubmitJob in flight that resolved an older generation.
 IOReturn AGXDeviceUserClient::vmBind(const TegraGM20BAbiVmBind *in, uint32_t count)
 {
-	const bool cuts = bindCuts(in, count);
-	if (cuts && !submitGate_.beginMutation(lock_)) {
-		switch_refusal("vm-bind", "shut",
-			       "%u bind ops: the connection's submissions are shut", count);
+	ensurePitchRowsLocked(in, count);
+	if (submitGate_.closed())
 		return kIOReturnNotOpen;
-	}
 	BindingTable::Snapshot *snapshot = BindingTable::prepare(nbinds_ + 2 * count);
 	IOReturn ret = snapshot ? kIOReturnSuccess : kIOReturnNoMemory;
 	if (!snapshot)
@@ -31,29 +57,7 @@ IOReturn AGXDeviceUserClient::vmBind(const TegraGM20BAbiVmBind *in, uint32_t cou
 		publishBindings(snapshot);
 	else
 		BindingTable::discard(snapshot);
-	if (cuts)
-		submitGate_.endMutation(lock_);
 	return ret;
-}
-
-// lock_ held: whether an op would take VA from a live binding (one that is the same binding again changes nothing).
-bool AGXDeviceUserClient::bindCuts(const TegraGM20BAbiVmBind *in, uint32_t count)
-{
-	for (uint32_t i = 0; i < count; i++) {
-		const TegraGM20BAbiBindOp &op = in->ops[i];
-		if (!op.range || op.va > UINT64_MAX - op.range)
-			continue;
-		const uint32_t after =
-			switch_gpu_binding_upper(binds_, nbinds_, op.va + op.range - 1);
-		const Binding *b = after ? &binds_[after - 1] : nullptr;
-		if (!b || b->va + b->range <= op.va)
-			continue;
-		const bool mapsBo =
-			op.op == TegraGM20BBindMap || op.op == TegraGM20BBindMapVolatile;
-		if (!bindingIs(*b, op, mapsBo ? findBo(op.handle) : nullptr))
-			return true;
-	}
-	return false;
 }
 
 IOReturn AGXDeviceUserClient::bindOp(const TegraGM20BAbiBindOp &op, bool &changed)
@@ -176,7 +180,14 @@ IOReturn AGXDeviceUserClient::surfaceLayoutInfo(const TegraGM20BAbiSurfaceLayout
 	const bool firstAsk = !bo->layoutAsked;
 	bo->layoutAsked = true;
 	SwitchGpuSurfaceGeometry surface = {};
-	if (switch_gpu_surface_geometry(surfaceId, task_, bo->pas, bo->npages, &surface)) {
+	const bool heldCurrent =
+		bo->surface && bo->representation &&
+		__atomic_load_n(bo->representation, __ATOMIC_ACQUIRE) == bo->representationValue;
+	const int gotGeometry = heldCurrent
+					? switch_gpu_surface_geometry_held(bo->surface, &surface)
+					: switch_gpu_surface_geometry(surfaceId, task_, bo->pas,
+								      bo->npages, &surface);
+	if (gotGeometry) {
 		switch_refusal(
 			"iosurface-layout", "geometry",
 			"IOSurface %u: import %llu of %u pages is not its memory in this task",

@@ -434,12 +434,23 @@ static void switch_test_interrupted_retries(void)
     assert(switch_test_receipt == SwitchMigrationComplete && switch_test_ready);
     assert(![files fileExistsAtPath:pending]);
 
-    // ETIMEDOUT during runtime re-arms migration.pending and resumes at runtime.
+    // A runtime stage that used up the budget keeps the jobs it loaded and commits.
     switch_test_reset();
     switch_test_expire_runtime = true;
-    assert(switch_test_run() == ETIMEDOUT);
-    assert([files fileExistsAtPath:pending]);
+    assert(!switch_test_run());
+    assert(![switch_test_calls containsObject:@"rollback"]);
+    assert(switch_test_receipt == SwitchMigrationComplete && switch_test_ready);
+    assert(![files fileExistsAtPath:pending]);
     switch_test_expire_runtime = false;
+
+    // ETIMEDOUT from the runtime stage re-arms migration.pending and resumes at runtime.
+    switch_test_reset();
+    switch_test_failure = @"runtime";
+    switch_test_failure_code = ETIMEDOUT;
+    assert(switch_test_run() == ETIMEDOUT);
+    assert([switch_test_calls containsObject:@"rollback"]);
+    assert([files fileExistsAtPath:pending]);
+    switch_test_failure = nil;
     switch_test_home = 1;
     [switch_test_calls removeAllObjects];
     assert(!switch_test_run());
@@ -625,7 +636,8 @@ static void switch_test_transactions(void)
     assert(([switch_test_calls isEqual:@[ @"not-ready" ]]));
 
     switch_test_reset();
-    switch_test_expire_runtime = true;
+    switch_test_failure = @"runtime";
+    switch_test_failure_code = ETIMEDOUT;
     assert(switch_test_run() == ETIMEDOUT && !switch_test_ready);
     assert([switch_test_calls containsObject:@"rollback"] && switch_test_receipt == SwitchMigrationFailed);
     assert(switch_test_budget == 15000);

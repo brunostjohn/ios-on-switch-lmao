@@ -27,7 +27,7 @@
 // its compute_key.h key and the reason, then for a made kernel its PackKernel (direct_compute.h; program 0), its code,
 // shader data and constant buffer types, its sampler headers, which its sampler entries number from 0 (slot 0x80 | n), its
 // argument table's words (u32 count and words), and its state's answers as the runtime's compute prepare gives them
-// (runtime/pack.h PackComputeFacts: three u32).
+// (runtime/pack.h PackComputeFacts: four u32).
 // And per state the corpus names, once: "DRFL", u32 0 for a render state (under its key less any variant name) or 1 for a
 // compute state (under a kernel key of it), the key, and its reflection (runtime/reflection_blob.h: u32 length, bytes).
 // And per corpus line that makes a render state: "DFKY", u32 24, its fast key (TegraGM20BMetalPipelineKey.h fastKey), the
@@ -309,7 +309,7 @@ void makeState(gm20b::Direct &direct, Writer &w, id<MTLLibrary> qc, const std::s
 }
 
 void kernel(Writer &w, const std::string &key, gm20b::CompileOutcome outcome, const std::string &why,
-            const gm20b::ComputeRecord &rec, const uint32_t facts[3])
+            const gm20b::ComputeRecord &rec, const uint32_t facts[4])
 {
     if (!head(w, "DKRN", key, outcome, why))
         return;
@@ -319,7 +319,7 @@ void kernel(Writer &w, const std::string &key, gm20b::CompileOutcome outcome, co
     w.bytes(rec.cbufType, rec.cbufs);
     w.list(rec.samplers);
     w.list(rec.spill);
-    w.bytes(facts, 3 * sizeof *facts);
+    w.bytes(facts, 4 * sizeof *facts);
 }
 
 }  // namespace
@@ -382,15 +382,26 @@ int main(int argc, char **argv)
         uint32_t kernels[3] = {}, kernelsDropped = 0;
         probe::eachKernel(
             libraries, text,
-            [](const probe::Kernel &k, std::string &why) {
-                return offline::kernelMade(k.descriptor, why);
+            [](probe::Kernel &k, std::string &why) {
+                if (!offline::kernelMade(k.descriptor, why))
+                    return false;
+                if (k.shape.regionMode == gm20b::kComputeRegionSplit) {
+                    uint32_t facts[4] = {};
+                    std::string factsWhy;
+                    if (offline::kernelFacts(k.descriptor, facts, factsWhy) &&
+                        (facts[3] & gm20b::kComputeFactsMaskGrid) != 0) {
+                        k.shape.regionMode = gm20b::kComputeRegionMasked;
+                        k.shape.edge[0] = k.shape.edge[1] = k.shape.edge[2] = 0;
+                    }
+                }
+                return true;
             },
             [&](const probe::Kernel &k) {
                 std::unique_ptr<gm20b::KernelDispatch> ask;
                 probe::dispatchOf(k.shape, k.shape.threads, k.textures, ask);
                 gm20b::ComputeRecord rec;
                 std::string why;
-                uint32_t facts[3] = {};
+                uint32_t facts[4] = {};
                 const gm20b::CompileOutcome outcome =
                     !offline::kernelFacts(k.descriptor, facts, why)
                         ? gm20b::CompileOutcome::Refused
@@ -431,7 +442,7 @@ int main(int argc, char **argv)
                 }
                 gm20b::ComputeRecord rec;
                 std::string why;
-                uint32_t facts[3] = {};
+                uint32_t facts[4] = {};
                 const gm20b::CompileOutcome outcome = !offline::kernelFacts(desc, facts, why)
                                                           ? gm20b::CompileOutcome::Refused
                                                           : direct.kernel(desc, ask.dispatch(), ok.key, rec, why);

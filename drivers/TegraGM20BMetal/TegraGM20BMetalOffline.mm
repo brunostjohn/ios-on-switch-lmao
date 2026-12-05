@@ -515,7 +515,7 @@ bool kernelMade(MTLComputePipelineDescriptor *descriptor, std::string &why)
     return false;
 }
 
-bool kernelFacts(MTLComputePipelineDescriptor *descriptor, uint32_t facts[3], std::string &why)
+bool kernelFacts(MTLComputePipelineDescriptor *descriptor, uint32_t facts[4], std::string &why)
 {
     NmbOfflineComputePipelineDescriptor p = {};
     std::vector<NmbOfflineFunction *> linked;

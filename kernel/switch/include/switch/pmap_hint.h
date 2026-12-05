@@ -217,6 +217,30 @@ static inline bool switch_pmap_hint_promote_block(uint64_t *block, uint64_t bloc
     return true;
 }
 
+/*
+ * Enters a hinted block into sixteen empty slots. Empty is not the same as absent from every TLB: a remove driven from
+ * a page's PV list clears the PTE under that page's lock alone and invalidates afterwards, so a 4 KiB entry for one of
+ * these addresses can still be live on another core. A 64 KiB entry loaded over it is a TLB conflict, which is why
+ * the block goes in through the same invalidate-then-make transition as a fold.
+ */
+static inline bool switch_pmap_hint_install_block(uint64_t *block, uint64_t block_va, uint64_t base_pte,
+                                                  const switch_pmap_hint_bbm_ops_t *ops, void *ctx)
+{
+    if ((base_pte & SWITCH_PMAP_HINT_BIT) == 0ULL ||
+        (base_pte & SWITCH_PMAP_PTE_PA_MASK & SWITCH_PMAP_HINT_MASK) != 0ULL) {
+        return false;
+    }
+    uint64_t next[SWITCH_PMAP_HINT_HW_PTES];
+    for (uint32_t i = 0; i < SWITCH_PMAP_HINT_HW_PTES; ++i) {
+        if (block[i] != SWITCH_PMAP_PTE_EMPTY) {
+            return false;
+        }
+        next[i] = base_pte + ((uint64_t)i << SWITCH_PMAP_HINT_HW_SHIFT);
+    }
+    switch_pmap_hint_bbm_transition(block, block_va, next, ops, ctx);
+    return true;
+}
+
 static inline bool switch_pmap_hint_unfold_block(uint64_t *block, uint64_t block_va,
                                                  const switch_pmap_hint_bbm_ops_t *ops, void *ctx)
 {
@@ -345,6 +369,12 @@ static inline bool switch_vm_contig_block_start(uint64_t obj_offset, uint8_t pha
     }
     return true;
 }
+
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_KPROF) && SWITCH_KPROF
+#define SWITCH_HINT_COUNT(counter) os_atomic_inc(&(counter), relaxed)
+#else
+#define SWITCH_HINT_COUNT(counter) ((void)0)
+#endif
 
 #ifdef __cplusplus
 }

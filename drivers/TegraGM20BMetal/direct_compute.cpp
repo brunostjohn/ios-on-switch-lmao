@@ -156,7 +156,13 @@ private:
         if (vkFormatSrgb(kw.viewFormat))
             word0 |= kKernelWindowSrgb;
         const uint8_t slot = uint8_t(w.slot) | (w.viewType == kViewType2DArray ? kKernelTextureArray : 0);
-        entries.push_back({offset, kw.plane ? KernelTexturePlane : KernelTexture, slot, word0});
+        if (kw.level && (kw.plane || kw.level > kKernelLevelViews)) {
+            why = "a view of level " + std::to_string(kw.level - 1) + " alone the record cannot name at " +
+                  std::to_string(offset);
+            return false;
+        }
+        const uint8_t kind = kw.plane ? KernelTexturePlane : kw.level ? kernelLevelView(kw.level - 1) : KernelTexture;
+        entries.push_back({offset, kind, slot, word0});
         return true;
     }
 
@@ -184,7 +190,7 @@ private:
 void attachResiduals(const NmbDirectKernel &k, std::vector<PackKernelEntry> &entries)
 {
     for (PackKernelEntry &e : entries)
-        if (e.kind == KernelBuffer && e.slot < 32)
+        if (kernelEntryKind(e) == KernelBuffer && e.slot < 32)
             e.window |= uint32_t(k.residualWord[e.slot]) << 24;
 }
 
@@ -312,8 +318,9 @@ CompileOutcome directKernel(const NmbDirectKernel &k, const StageCompile &compil
             const uint32_t offset = cbufUboOffset(made.stage.cbufTypes, nullptr, c);
             const bool named =
                 std::any_of(entries.entries.begin(), entries.entries.end(), [&](const PackKernelEntry &e) {
-                    return e.offset == offset && (e.kind == KernelBuffer || e.kind == KernelSpillTable ||
-                                                  e.kind == KernelTextureTable || e.kind == KernelSamplerTable);
+                    return e.offset == offset &&
+                           (kernelEntryKind(e) == KernelBuffer || kernelEntryKind(e) == KernelSpillTable ||
+                            kernelEntryKind(e) == KernelTextureTable || kernelEntryKind(e) == KernelSamplerTable);
                 });
             if (!named) {
                 why = "a kernel reading a set-0 uniform buffer its record does not name";
@@ -336,7 +343,7 @@ CompileOutcome directKernel(const NmbDirectKernel &k, const StageCompile &compil
     r.entries = uint8_t(entries.entries.size());
     std::copy(entries.entries.begin(), entries.entries.end(), r.entry);
     for (uint32_t i = 0; i < r.entries; i++)
-        if (r.entry[i].kind == KernelSpillTable)
+        if (kernelEntryKind(r.entry[i]) == KernelSpillTable)
             r.spillEntry = uint8_t(i + 1);
     if (bool(r.spillEntry) != bool(k.spillWords)) {
         why = "an argument table its layout and its words disagree on";
@@ -346,12 +353,12 @@ CompileOutcome directKernel(const NmbDirectKernel &k, const StageCompile &compil
     out.spill = spillOf(k.spill, k.spillWords);
     for (size_t i = 0; i < entries.entries.size(); ++i) {
         const auto &entry = entries.entries[i];
-        const bool texture = entry.kind == KernelTexture || entry.kind == KernelTexturePlane;
+        const bool texture = kernelEntryKind(entry) == KernelTexture || kernelEntryKind(entry) == KernelTexturePlane;
         const uint8_t slot = texture ? kernelTextureSlot(entry) : entry.slot;
         if (slot >= 32)
             continue;
         const uint32_t bit = 1u << slot;
-        if ((entry.kind == KernelBuffer && (k.bufferReads & bit) && !(k.bufferWrites & bit)) ||
+        if ((kernelEntryKind(entry) == KernelBuffer && (k.bufferReads & bit) && !(k.bufferWrites & bit)) ||
             (texture && (k.textureReads & bit) && !(k.textureWrites & bit)))
             r.readOnlyEntries |= 1ull << i;
     }

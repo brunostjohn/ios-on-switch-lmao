@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 #include <gtest/gtest.h>
+#include <IOKit/IOLocks.h>
 #include "bazel/testing/fresh_process.h"
 #include "drivers/TegraGM20B/TegraGM20BGpu.h"
 #include "drivers/TegraGM20B/TegraGM20BLayoutAsk.h"
@@ -947,6 +948,19 @@ TEST_F(Coherency, CompressedNonScanoutSurfaceKeepsKindAndRefusesCpuFallback)
 		EXPECT_EQ(fused.height, 128u);
 		EXPECT_EQ(fused.row_bytes, layout.row_bytes);
 		EXPECT_EQ(fused.y_log2, layout.y_log2);
+		tgm_layout heldLayout = {};
+		int heldCompressed = 0;
+		const uint64_t locksBefore = ioLockTakes().load();
+		EXPECT_EQ(tegra_gm20b_surface_held_info(hold, &heldLayout, &heldCompressed), 1);
+		EXPECT_EQ(ioLockTakes().load(), locksBefore);
+		EXPECT_EQ(heldCompressed, 1);
+		EXPECT_EQ(heldLayout.y_log2, layout.y_log2);
+		tgm_layout queryLayout = {};
+		int queryCompressed = 0;
+		EXPECT_EQ(tegra_gm20b_surface_query(p[0], &queryLayout, &queryCompressed), 1);
+		EXPECT_EQ(ioLockTakes().load(), locksBefore + 1u);
+		EXPECT_EQ(queryCompressed, 1);
+		EXPECT_EQ(queryLayout.y_log2, layout.y_log2);
 		tegra_gm20b_surface_unhold(hold);
 	}
 

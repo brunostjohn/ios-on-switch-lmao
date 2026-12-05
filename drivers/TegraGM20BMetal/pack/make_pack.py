@@ -124,8 +124,10 @@ OS_BUILD = re.compile(r' os=\S+')
 # programs in the shader heap at its first lookup (gpu.cpp Device::pipeline), so the pack's size is file size only.
 CA_TIERS = ('corpus', 'demand', 'manifest', 'variants', 'blend', 'fetch', 'closure')
 # The tiers the generator derives and no device or manifest named: their states are laid after the launch set
-# (runtime/pack.h PackHeader::tier0), their lines marked by cold_line
+# (runtime/pack.h PackHeader::tier0), their lines marked by cold_line. On iOS 27 (24B119), glass and blur family
+# variants, their context closure, and their primary blend forms stay in tier 0 to avoid cold-tier stalls.
 COLD_TIERS = ('variants', 'blend', 'fetch', 'closure')
+HOT_GLASS_BLUR_BLENDS = frozenset({'non', 'cpy', 'add'})
 
 
 def cold_line(line: str) -> str:
@@ -133,11 +135,33 @@ def cold_line(line: str) -> str:
     return line.replace(' samples=', ' tier=1 samples=', 1)
 
 
+def cold_ca_line(tables: object, tier: str, line: str) -> bool:
+    """Whether a Core Animation state of `tier` is placed in tier 1 instead of tier 0."""
+    if tier not in COLD_TIERS:
+        return False
+    if not getattr(tables, 'v27', None):
+        return True
+    if tier == 'variants':
+        return False
+    if tier not in ('blend', 'closure'):
+        return True
+    import caspec  # noqa: PLC0415
+    import caspec27  # noqa: PLC0415
+
+    name = caspec.corpus_fields(line)[0]
+    s = caspec.decode(tables, name) if name else None
+    tf = next((code for code, idx in tables.dec['TextureFunction'].items() if idx == s.T), '') if s else ''
+    if not any(tf in family for family in caspec27.VARIANT_FAMILIES):
+        return True
+    blend = next((code for code, idx in tables.dec['BlendFunction'].items() if idx == s.pipeB), '')
+    return tier != 'closure' and blend not in HOT_GLASS_BLUR_BLENDS
+
+
 def ca_corpus(qc: Path, corpus: Path, work: Path, names: list[str] = (), preferences: Path = STAGER) -> Path:
     """Give the corpus with its Core Animation lines as harvested and those made from their names (ca/ tables).
 
-    RenderBox's states follow the corpus's own, with the tier-1 closure rb/rbclosure.py makes of them. Without this
-    QuartzCore's tables in ca/, the corpus as it is.
+    RenderBox's states follow the corpus's own, with the tier-1 closure rb/rbclosure.py makes of them (target-retargeted
+    forms promoted to tier 0). Without this QuartzCore's tables in ca/, the corpus as it is.
     """
     digest = hashlib.sha256(qc.read_bytes()).hexdigest()
     for path in sorted((HERE / 'ca').glob('qc-*.json')):
@@ -157,9 +181,11 @@ def ca_corpus(qc: Path, corpus: Path, work: Path, names: list[str] = (), prefere
     cif10 = deepcolour.cif10(preferences)
     print(f'make_pack: CADeviceUseCIF10 as {preferences.name} leaves it: {"MobileGestalt" if cif10 is None else cif10}')
     renderbox, why = renderbox_tagger(digest)
+    rb_clos = renderbox_closure(digest, lines)
+    hot_rb = renderbox_hot_closure_keys(digest, lines)
     with open(out, 'w') as dst:
         dst.writelines(renderbox(line) for line in lines if not caspec.corpus_fields(line)[0])
-        dst.writelines(cold_line(renderbox(line)) + '\n' for line in renderbox_closure(digest, lines))
+        dst.writelines((str if state_key(line) in hot_rb else cold_line)(renderbox(line)) + '\n' for line in rb_clos)
         for tier, made in ca_states(path, corpus, names, cif10):
             dst.writelines(line + '\n' for line in made)
             print(f'make_pack: Core Animation states, {tier}: {len(made)}')
@@ -196,6 +222,17 @@ def renderbox_closure(digest: str, lines: list[str]) -> list[str]:
     return made
 
 
+def renderbox_hot_closure_keys(digest: str, lines: list[str]) -> set[str]:
+    """Give the RenderBox closure state keys promoted into tier 0 for `digest`."""
+    sys.path.insert(0, str(HERE / 'rb'))
+    import rbclosure  # noqa: PLC0415 (rb/ is only on the path here)
+
+    hot = rbclosure.hot_made_keys(HERE / 'rb', digest, lines, state_key)
+    if hot:
+        print(f'make_pack: RenderBox states, closure tier 0: {len(hot)}')
+    return hot
+
+
 def ca_states(
     tables_path: Path, corpus: Path, names: list[str] = (), cif10: bool | None = None
 ) -> list[tuple[str, list[str]]]:
@@ -229,7 +266,13 @@ def ca_states(
         out.append((tier, [line for line in (caspec.state_line(tables, n) for n in labels) if fresh(line)]))
     why: dict[str, int] = {}
     tagged = [
-        (tier, [(cold_line if tier in COLD_TIERS else str)(caset.with_fetch_rung(tables, line, why)) for line in lines])
+        (
+            tier,
+            [
+                (cold_line if cold_ca_line(tables, tier, line) else str)(caset.with_fetch_rung(tables, line, why))
+                for line in lines
+            ],
+        )
         for tier, lines in out
     ]
     for reason, count in sorted(why.items()):

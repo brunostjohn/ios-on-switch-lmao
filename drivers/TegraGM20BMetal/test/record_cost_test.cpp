@@ -1120,4 +1120,37 @@ TEST(GM20BRecordCost, StampSlotChurnKeepsRecordingsPooledAndZeroAbandons)
 #endif
 }
 
+TEST(GM20BRecordCost, BlitFillBufferRecordsWithZeroMallocs)
+{
+    Bench &b = bench();
+    ASSERT_TRUE(b.device != nil);
+    id<MTLBuffer> buf = [b.device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    ASSERT_NE(buf, nil);
+    for (int i = 0; i < 4; ++i)
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [b.queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            for (int j = 0; j < 16; ++j)
+                [blit fillBuffer:buf range:NSMakeRange(size_t(j) * 256, 256) value:uint8_t(i + j)];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+        }
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [b.queue commandBuffer];
+        record_count rec{};
+        record_count_start();
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        for (int i = 0; i < 16; ++i)
+            [blit fillBuffer:buf range:NSMakeRange(size_t(i) * 256, 256) value:uint8_t(i)];
+        [blit endEncoding];
+        record_count_stop(&rec);
+        EXPECT_EQ(rec.mallocs, 0u);
+        [cb commit];
+        [cb waitUntilCompleted];
+        ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+    }
+}
+
 }  // namespace

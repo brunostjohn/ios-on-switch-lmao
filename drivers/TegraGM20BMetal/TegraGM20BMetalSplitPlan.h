@@ -16,26 +16,31 @@ inline gm20b::Pipeline *nativeOf(const gm20b::RasterState &state)
     return drawn;
 }
 
+struct SwitchMetalPassStorageMasks {
+    uint8_t storageMask = 0;
+    uint8_t arrayedStorageMask = 0;
+    bool mayFetch = false;
+};
+
 // The colors the pass's draws bind as storage images, and of those as 2D arrays (gm20b::PassDesc::storageMask,
 // arrayedStorageMask)
+template <typename Masks>
 __attribute__((objc_externally_retained)) inline void passStorageMasks(SwitchMetalCommandBuffer *cb, size_t begin,
-                                                                       gm20b::PassDesc &p, bool own = false)
+                                                                       Masks &p, bool own = false)
 {
     const void *lastPipe = nullptr, *lastNative = nullptr, *lastVar = nullptr;
-    gm20b::Pipeline *lastDrawn = nullptr;
     bool haveLast = false;
     cb->_plan.forEachRasterGroup(
         begin,
         [&](const gm20b::RasterState &state, uint32_t) {
-            gm20b::Pipeline *native = lastDrawn;
-            if (!haveLast || state.pipeline != lastPipe || state.nativePipeline != lastNative ||
-                state.nativeVariant != lastVar) {
-                lastPipe = state.pipeline;
-                lastNative = state.nativePipeline;
-                lastVar = state.nativeVariant;
-                native = lastDrawn = nativeOf(state);
-                haveLast = true;
-            }
+            if (haveLast && state.pipeline == lastPipe && state.nativePipeline == lastNative &&
+                state.nativeVariant == lastVar)
+                return;
+            lastPipe = state.pipeline;
+            lastNative = state.nativePipeline;
+            lastVar = state.nativeVariant;
+            gm20b::Pipeline *native = nativeOf(state);
+            haveLast = true;
             if (native) {
                 p.storageMask |= native->storageBits;
                 if (native->fetchBits)
@@ -87,7 +92,8 @@ inline void splitPassArea(const SwitchMetalPass &pass, uint32_t &areaW, uint32_t
 }
 
 __attribute__((objc_externally_retained)) inline void planSplitPrograms(SwitchMetalCommandBuffer *cb, size_t begin,
-                                                                        gm20b::RenderEncoder &encoder, bool own = false)
+                                                                        gm20b::RenderEncoder &encoder, bool own = false,
+                                                                        size_t limit = SIZE_MAX)
 {
     SWITCH_METAL_ENCODE_SPAN(SplitPlan);
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
@@ -97,10 +103,37 @@ __attribute__((objc_externally_retained)) inline void planSplitPrograms(SwitchMe
         return;
     }
 #endif
-    if (begin < encoder.splitPlanScannedTo())
+    if (__builtin_expect(!encoder.device()->anySplitPipeline(), 1)) {
+        encoder.setSplitPlanScannedTo(SIZE_MAX);
         return;
-    encoder.beginSplitPlan();
+    }
+    const size_t scanned = encoder.splitPlanScannedTo();
+    size_t scanEnd = limit;
+    if (own) {
+        size_t segEnd = cb->_plan.size();
+        if (cb->_segNext < cb->_segs.size()) {
+            const size_t to = cb->_segs[cb->_segNext].to;
+            if (to > begin && to < segEnd)
+                segEnd = to;
+        }
+        scanEnd = std::min(scanEnd, segEnd);
+    } else {
+        const size_t passEnd = cb->_plan.begin(begin).end;
+        scanEnd = scanEnd == SIZE_MAX ? passEnd : std::max(scanEnd, passEnd);
+    }
+    if (scanEnd <= scanned)
+        return;
+    if (!scanned)
+        encoder.beginSplitPlan();
     bool added = false;
+    const auto candidateHasSplit = [](const gm20b::Pipeline *cand) -> bool {
+        if (!cand)
+            return false;
+        if (__atomic_load_n(&cand->splitSource, __ATOMIC_ACQUIRE))
+            return true;
+        const auto *variants = __atomic_load_n(&cand->variantTable, __ATOMIC_ACQUIRE);
+        return variants && variants->hasSplit;
+    };
     const auto planCandidate = [&](gm20b::Pipeline *cand, uint32_t draws, uint64_t pixels, const void *owner) {
         if (!cand)
             return;
@@ -108,11 +141,22 @@ __attribute__((objc_externally_retained)) inline void planSplitPrograms(SwitchMe
             encoder.addSplitCandidates(cand, draws, pixels, owner);
             added = true;
         }
+        if (const auto *variants = __atomic_load_n(&cand->variantTable, __ATOMIC_ACQUIRE);
+            variants && variants->hasSplit) {
+            for (const auto &vp : variants->pipelines)
+                if (vp && __atomic_load_n(&vp->splitSource, __ATOMIC_ACQUIRE)) {
+                    encoder.addSplitCandidates(vp.get(), draws, pixels, owner);
+                    added = true;
+                }
+        }
     };
     const auto addPass = [&](size_t passAt, uint32_t areaW, uint32_t areaH, bool turned, bool ownRead) {
         const void *lastPipe = nullptr, *lastNative = nullptr, *lastVar = nullptr;
         gm20b::Pipeline *lastDrawn = nullptr;
         const gm20b::SplitSource *lastSource = nullptr;
+        const gm20b::VariantTable *lastVariants = nullptr;
+        gm20b::Pipeline *lastFetchFree = nullptr, *lastBlendTwin = nullptr, *lastBarrierTwin = nullptr;
+        bool lastMaySplit = false;
         bool haveLast = false;
         cb->_plan.forEachRasterGroupArea(
             passAt,
@@ -123,60 +167,74 @@ __attribute__((objc_externally_retained)) inline void planSplitPrograms(SwitchMe
                     lastNative = state.nativePipeline;
                     lastVar = state.nativeVariant;
                     lastDrawn = nativeOf(state);
-                    lastSource = lastDrawn ? __atomic_load_n(&lastDrawn->splitSource, __ATOMIC_ACQUIRE) : nullptr;
+                    lastSource = lastDrawn && !(turned && lastDrawn->turnedVariant)
+                                     ? __atomic_load_n(&lastDrawn->splitSource, __ATOMIC_ACQUIRE)
+                                     : nullptr;
+                    lastVariants = lastDrawn ? __atomic_load_n(&lastDrawn->variantTable, __ATOMIC_ACQUIRE) : nullptr;
+                    if (lastVariants && !lastVariants->hasSplit)
+                        lastVariants = nullptr;
+                    lastFetchFree = lastBlendTwin = lastBarrierTwin = nullptr;
+                    if (lastDrawn && lastDrawn->storageBits) {
+                        gm20b::Pipeline *ff = __atomic_load_n(&lastDrawn->fetchFree, __ATOMIC_ACQUIRE);
+                        gm20b::Pipeline *bt = __atomic_load_n(&lastDrawn->blendTwin, __ATOMIC_ACQUIRE);
+                        gm20b::Pipeline *rt = __atomic_load_n(&lastDrawn->barrierTwin, __ATOMIC_ACQUIRE);
+                        if (candidateHasSplit(ff))
+                            lastFetchFree = ff;
+                        if (candidateHasSplit(bt))
+                            lastBlendTwin = bt;
+                        if (candidateHasSplit(rt))
+                            lastBarrierTwin = rt;
+                    }
+                    lastMaySplit = lastSource || lastVariants || lastFetchFree || lastBlendTwin || lastBarrierTwin;
                     haveLast = true;
                 }
-                if (!lastDrawn)
+                if (!lastMaySplit)
                     return;
                 uint64_t pixels = gm20b::rasterPixelLimit(state, areaW, areaH);
                 if (scissorBounded && uint64_t(maxScissorPixels) < pixels)
                     pixels = maxScissorPixels;
-                if (lastSource && !(turned && lastDrawn->turnedVariant)) {
+                if (lastSource) {
                     encoder.addSplitCandidates(lastDrawn, draws, pixels, lastDrawn);
                     added = true;
                 }
-                if (const gm20b::VariantTable *vt = __atomic_load_n(&lastDrawn->variantTable, __ATOMIC_ACQUIRE)) {
-                    for (const auto &vp : vt->pipelines)
+                if (lastVariants) {
+                    for (const auto &vp : lastVariants->pipelines)
                         planCandidate(vp.get(), draws, pixels, lastDrawn);
                 }
-                if (lastDrawn->storageBits) {
-                    planCandidate(__atomic_load_n(&lastDrawn->fetchFree, __ATOMIC_ACQUIRE), draws, pixels, lastDrawn);
-                    planCandidate(__atomic_load_n(&lastDrawn->blendTwin, __ATOMIC_ACQUIRE), draws, pixels, lastDrawn);
-                    planCandidate(__atomic_load_n(&lastDrawn->barrierTwin, __ATOMIC_ACQUIRE), draws, pixels, lastDrawn);
-                }
+                if (lastFetchFree)
+                    planCandidate(lastFetchFree, draws, pixels, lastDrawn);
+                if (lastBlendTwin)
+                    planCandidate(lastBlendTwin, draws, pixels, lastDrawn);
+                if (lastBarrierTwin)
+                    planCandidate(lastBarrierTwin, draws, pixels, lastDrawn);
             },
             ownRead);
     };
-    if (own) {
-        size_t segEnd = cb->_plan.size();
-        if (cb->_segNext < cb->_segs.size()) {
-            const size_t to = cb->_segs[cb->_segNext].to;
-            if (to > begin && to < segEnd)
-                segEnd = to;
-        }
-        for (size_t k = begin; k < segEnd;) {
-            const Op op = cb->_plan.ownOperation(k).op;
+    size_t k = std::max(begin, scanned);
+    while (k < scanEnd) {
+        const Op op = own ? cb->_plan.ownOperation(k).op : cb->_plan.operation(k).op;
+        if (SwitchMetalCommandPlan::isEncoderBegin(op)) {
+            const size_t next = own ? cb->_plan.ownBegin(k).end : cb->_plan.begin(k).end;
+            if (next <= k || next > scanEnd)
+                break;
             if (op == OpRender) {
                 if (k == begin) {
-                    addPass(k, encoder.areaWidth(), encoder.areaHeight(), encoder.turned(), true);
+                    addPass(k, encoder.areaWidth(), encoder.areaHeight(), encoder.turned(), own);
                 } else {
-                    const SwitchMetalPass &pass = cb->_passes.own(cb->_plan.ownBegin(k).pass);
+                    const SwitchMetalPass &pass =
+                        own ? cb->_passes.own(cb->_plan.ownBegin(k).pass) : cb->_passes[cb->_plan.begin(k).pass];
                     uint32_t areaW = 0, areaH = 0;
                     bool passTurned = false;
                     splitPassArea(pass, areaW, areaH, passTurned);
-                    addPass(k, areaW, areaH, passTurned, true);
+                    addPass(k, areaW, areaH, passTurned, own);
                 }
             }
-            const size_t next = SwitchMetalCommandPlan::isEncoderBegin(op) ? cb->_plan.ownBegin(k).end : k + 1;
-            k = next > k ? next : k + 1;
+            k = next;
+        } else {
+            ++k;
         }
-        if (added)
-            encoder.finishSplitPlan();
-        encoder.setSplitPlanScannedTo(segEnd);
-    } else {
-        addPass(begin, encoder.areaWidth(), encoder.areaHeight(), encoder.turned(), false);
-        if (added)
-            encoder.finishSplitPlan();
-        encoder.setSplitPlanScannedTo(cb->_plan.begin(begin).end);
     }
+    if (added)
+        encoder.finishSplitPlan();
+    encoder.setSplitPlanScannedTo(k);
 }

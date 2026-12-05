@@ -907,13 +907,16 @@ impl SM50Op for OpHMul2 {
     fn encode(&self, e: &mut SM50Encoder<'_>) {
         assert!(e.sm.sm() >= 53);
         let [a, b] = &self.srcs;
-        if let Some((lo, hi)) = sm53_half_imm10(b) {
+        if let Some((mut lo, mut hi)) = sm53_half_imm10(b) {
+            if a.src_mod.has_fneg() {
+                lo ^= 0x8000;
+                hi ^= 0x8000;
+            }
             e.set_opcode(0x7800);
             e.set_dst(&self.dst);
             e.set_reg_src_ref(8..16, &a.src_ref);
             e.set_sm53_half_imm10(lo, hi);
             e.set_field(39..41, sm53_half_fmz(self.ftz, self.dnz));
-            e.set_bit(43, a.src_mod.has_fneg());
             e.set_bit(44, a.src_mod.has_fabs());
             e.set_field(47..49, sm53_half_swizzle(a));
             e.set_field(49..51, 0_u8);

@@ -159,32 +159,37 @@ inline uint32_t *entryOpening(Push &p, EntryForm f, uint32_t **samplerSlot = nul
 inline Opened passOpening(Push &p, PassForm pass, SwitchForm switchForm, EntryForm entry, BarrierEngine before,
                           bool invalidateConstants = false, bool alreadyIdle = false, bool flushShader = false)
 {
+    constexpr uint32_t kFlushData = NVDEF(NVB197, INVALIDATE_SHADER_CACHES, FLUSH_DATA, TRUE),
+                       kData = NVDEF(NVB197, INVALIDATE_SHADER_CACHES, DATA, TRUE),
+                       kDataNoWfi = NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, GLOBAL_DATA, TRUE),
+                       kConstNoWfi = NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, CONSTANT, TRUE);
     if (before == BarrierEngine::None && relaxed(entry))
         return Opened::First;
     if (before == BarrierEngine::ThreeD && (pass == PassForm::PixelOrdered || pass == PassForm::None)) {
-        if (pass == PassForm::PixelOrdered)
-            barrier_forms_detail::barrier(p, switch_gm20b_pixel_shader_barrier);
+        if (pass == PassForm::PixelOrdered) {
+            p.m(NVB197_PIXEL_SHADER_BARRIER, 0);
+            p.m(SWITCH_NVB197_INVALIDATE_TEXTURE_DATA_CACHE_PIXEL_ORDERED, 0);
+        }
         return Opened::Pass;
     }
     if ((before == BarrierEngine::Copy || before == BarrierEngine::Compute) && relaxed(switchForm)) {
         if (switchForm != SwitchForm::None) {
-            barrier_forms_detail::barrier(p, switch_gm20b_invalidate_shader_caches_no_wfi,
-                                          uint32_t(SWITCH_GM20B_SHADER_DATA | SWITCH_GM20B_SHADER_CONSTANTS));
-            barrier_forms_detail::barrier(p, switch_gm20b_invalidate_texture_data);
+            p.m(NVB197_INVALIDATE_SHADER_CACHES_NO_WFI, kDataNoWfi | kConstNoWfi);
+            p.m(NVB197_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
         }
         return Opened::Switch;
     }
     if (before == BarrierEngine::ThreeD && (alreadyIdle || flushShader)) {
         if (flushShader)
-            barrier_forms_detail::barrier(p, switch_gm20b_invalidate_shader_caches,
-                                          uint32_t(SWITCH_GM20B_SHADER_FLUSH_DATA | SWITCH_GM20B_SHADER_DATA));
-        barrier_forms_detail::barrier(
-            p, switch_gm20b_invalidate_shader_caches_no_wfi,
-            uint32_t(SWITCH_GM20B_SHADER_DATA | (invalidateConstants ? SWITCH_GM20B_SHADER_CONSTANTS : 0u)));
-        barrier_forms_detail::barrier(p, switch_gm20b_invalidate_texture_data);
+            p.m(NVB197_INVALIDATE_SHADER_CACHES, kFlushData | kData);
+        p.m(NVB197_INVALIDATE_SHADER_CACHES_NO_WFI, kDataNoWfi | (invalidateConstants ? kConstNoWfi : 0u));
+        p.m(NVB197_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
         return Opened::Today;
     }
-    barrier_forms_detail::barrier(p, switch_gm20b_pass_drain, invalidateConstants || before != BarrierEngine::ThreeD);
+    const bool invConst = invalidateConstants || before != BarrierEngine::ThreeD;
+    p.m(NVB197_WAIT_FOR_IDLE, 0);
+    p.m(NVB197_INVALIDATE_SHADER_CACHES_NO_WFI, kDataNoWfi | (invConst ? kConstNoWfi : 0u));
+    p.m(NVB197_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
     return Opened::Today;
 }
 
@@ -227,9 +232,8 @@ inline Opened computeEncoderOpening(Push &p, SwitchForm switchForm, EntryForm en
             p.m(NVB1C0_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, 0, SUBC_COMPUTE);
     };
     const bool first = before == BarrierEngine::None && relaxed(entry);
-    const bool switched =
-        (before != BarrierEngine::None && before != BarrierEngine::Compute && relaxed(switchForm)) ||
-        (before == BarrierEngine::Compute && alreadyIdle);
+    const bool switched = (before != BarrierEngine::None && before != BarrierEngine::Compute && relaxed(switchForm)) ||
+                          (before == BarrierEngine::Compute && alreadyIdle);
     if (!first && !switched) {
         p.m(NVB1C0_INVALIDATE_SHADER_CACHES, flushData | data | constant, SUBC_COMPUTE);
         p.m(NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0, SUBC_COMPUTE);

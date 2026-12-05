@@ -146,13 +146,12 @@ TEST_F(ExecWfi, VolatileL2FlushWithoutVisibleWordEmitsOnlyOneL2Flush)
 	uint32_t seqno = 0;
 
 	switch_exec_chan_read(copyChan, &before);
-	EXPECT_EQ(switch_gpu_chan_exec_events(
-			  switch_exec_chan_tgm(copyChan), &kPush, 1, nullptr, 0, nullptr, 0,
-			  nullptr, 0, &seqno, nullptr,
-			  SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT |
-				  SWITCH_GPU_SUBMIT_VOLATILE_VISIBILITY |
-				  SWITCH_GPU_SUBMIT_L2_FLUSH_INVALIDATE,
-			  nullptr, 0, nullptr),
+	EXPECT_EQ(switch_gpu_chan_exec_events(switch_exec_chan_tgm(copyChan), &kPush, 1, nullptr, 0,
+					      nullptr, 0, nullptr, 0, &seqno, nullptr,
+					      SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT |
+						      SWITCH_GPU_SUBMIT_VOLATILE_VISIBILITY |
+						      SWITCH_GPU_SUBMIT_L2_FLUSH_INVALIDATE,
+					      nullptr, 0, nullptr),
 		  0);
 	switch_exec_chan_read(copyChan, &after);
 	switch_exec_chan_count_wfis(copyChan, before.push_cur, after.push_cur, &counts);
@@ -281,5 +280,14 @@ TEST_F(ExecWfi, AHostWrittenAcquireInvalidatesTheL2WithoutDrainingTheGpu)
 	EXPECT_EQ(tlbUnmap.l2_flushes, 1u);
 	EXPECT_EQ(tlbUnmap.method_wfis, 1u);
 	EXPECT_EQ(tlbUnmap.fb_flushes, 2u);
+
+	const auto tlbAll = submit(SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT |
+					   SWITCH_GPU_SUBMIT_L2_FLUSH_INVALIDATE |
+					   SWITCH_GPU_SUBMIT_TLB_INVAL_ALL,
+				   nullptr, 0);
+	EXPECT_EQ(tlbAll.l2_invalidates, 1u);
+	EXPECT_EQ(tlbAll.l2_flushes, 1u);
+	EXPECT_EQ(tlbAll.method_wfis, 1u);
+	EXPECT_EQ(tlbAll.fb_flushes, 2u);
 }
 }  // namespace

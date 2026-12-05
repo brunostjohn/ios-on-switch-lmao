@@ -229,6 +229,7 @@ fn every_fact() -> Vec<RuntimeFact> {
         RuntimeFact::MovableStorageWrites {
             early_variant: true,
         },
+        RuntimeFact::MaskGrid,
     ]
 }
 
@@ -320,6 +321,7 @@ fn variant(f: &RuntimeFact) -> usize {
         RuntimeFact::HeapHalfTexelWrites { .. } => 81,
         RuntimeFact::MovableStorageWrites { .. } => 82,
         RuntimeFact::LayeredStorage => 83,
+        RuntimeFact::MaskGrid => 84,
     }
 }
 
@@ -327,7 +329,7 @@ fn variant(f: &RuntimeFact) -> usize {
 fn mechanism_is_total_over_every_fact_and_profile() {
     let facts = every_fact();
     let covered: std::collections::BTreeSet<usize> = facts.iter().map(variant).collect();
-    assert_eq!(covered, (0..84).collect(), "every_fact misses a variant");
+    assert_eq!(covered, (0..85).collect(), "every_fact misses a variant");
     for (stem, _) in super::committed_profiles() {
         let dev = device(&stem);
         let p = dev.profile();
@@ -397,6 +399,7 @@ fn mechanism_is_total_over_every_fact_and_profile() {
                 | RuntimeFact::AmplificationDraws { .. }
                 | RuntimeFact::ViewportCompensation { .. }
                 | RuntimeFact::FoldedGroups
+                | RuntimeFact::MaskGrid
                 | RuntimeFact::ZeroedColor { .. }
                 | RuntimeFact::DroppedColor { .. }
                 | RuntimeFact::DepthClampRange

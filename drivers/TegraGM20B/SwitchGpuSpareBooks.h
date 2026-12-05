@@ -58,8 +58,8 @@ inline void switch_gpu_spare_books_init(switch_gpu_spare_books &b)
 	b = {};
 	b.clock = SWITCH_GPU_SPARE_SEEDED;
 	for (const switch_gpu_spare_warm &w : SWITCH_GPU_SPARE_WARM) {
-		const uint32_t s = switch_gpu_spare_slot(SWITCH_GPU_SPARE_CACHED,
-							 switch_gpu_spare_class_up(w.bytes));
+		const uint32_t s =
+			switch_gpu_spare_slot(w.kind, switch_gpu_spare_class_up(w.bytes));
 		b.floor[s] = w.ready;
 		b.reserved[s] = w.reserved;
 	}

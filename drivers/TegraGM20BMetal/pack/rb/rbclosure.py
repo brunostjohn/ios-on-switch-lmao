@@ -117,6 +117,33 @@ def made(directory: Path, digest: str, corpus: Iterable[str], key: Callable[[str
     return lines(*found, corpus, key) if found else []
 
 
+def hot_target_keys(
+    tables: rbspec.Tables, closure: Closure, corpus: Iterable[str], key: Callable[[str], str]
+) -> set[str]:
+    """Give keys of corpus RenderBox states retargeted across the closure's targets with their own shape and mode."""
+    seeds = [line.rstrip('\n') for line in corpus if rbspec.renderbox_line(line)]
+    have = {key(line) for line in seeds}
+    out: set[str] = set()
+    for seed in seeds:
+        spec = rbspec.decode(seed)
+        if spec is None or spec.function in closure.exempt:
+            continue
+        if placed(tables, closure, list(spec.words), spec.colours) != (list(spec.words), spec.colours):
+            continue
+        for words, colours in _targets(tables, closure, spec):
+            w, c = placed(tables, closure, words, colours)
+            k = key(_remade(seed, spec, w, c))
+            if k not in have:
+                out.add(k)
+    return out
+
+
+def hot_made_keys(directory: Path, digest: str, corpus: Iterable[str], key: Callable[[str], str]) -> set[str]:
+    """Give the keys of target-retargeted RenderBox closure states promoted to tier 0 for `digest`."""
+    found = for_quartzcore(directory, digest)
+    return hot_target_keys(*found, corpus, key) if found else set()
+
+
 def lines(tables: rbspec.Tables, closure: Closure, corpus: Iterable[str], key: Callable[[str], str]) -> list[str]:
     """Give the closure's states of the corpus's RenderBox lines that the corpus lacks, each once by `key`.
 

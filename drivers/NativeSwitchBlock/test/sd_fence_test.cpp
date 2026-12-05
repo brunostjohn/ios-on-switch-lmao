@@ -158,18 +158,95 @@ TEST(SdFence, WriteFenceReleasesOnceTargetCompletesAndTracksBarrierClass)
     EXPECT_TRUE(fence.awaiting());
     EXPECT_EQ(fence.awaitedBeforeNs(), 100u);
     EXPECT_EQ(fence.awaitedBeforeNs(0), 0u);
+    EXPECT_EQ(fence.oldestWaitingNs(), 100u);
 
     fence.submitted = 8;
     fence.begin(urgent, 200, 0);
     EXPECT_EQ(fence.awaitedBeforeNs(), 200u);
     EXPECT_EQ(fence.awaitedBeforeNs(0), 200u);
+    EXPECT_EQ(fence.oldestWaitingNs(), 100u);
 
     // Completing all 8 writes clears awaiting() and awaitedBeforeNs() even before woken threads call end().
     fence.finish(8, false);
     EXPECT_FALSE(fence.awaiting());
     EXPECT_EQ(fence.awaitedBeforeNs(), 0u);
     EXPECT_EQ(fence.awaitedBeforeNs(0), 0u);
+    EXPECT_EQ(fence.oldestWaitingNs(), 0u);
 
     fence.end(urgent, false);
     fence.end(bg, false);
+}
+
+// APFS's transaction flush with the card's cache full (captures 5 and 6 of 2 Dec): 60 metadata writes, then the
+// barrier, with page-ins at tier 0 throughout. What the reads are owed for the slow writes must not hold the barrier's
+// own writes back for long: 60 slow writes are 0.57 s of card time alone. A tier-0 barrier's writes rank with the
+// tier-0 reads and are older; in a row, the 35 still queued kept a UI read waiting 334 ms, so the reads take the time
+// they are owed between them and the barrier ends 165 ms later for it.
+TEST(SdFence, ASynchronizeWhileWritesAreSlowIsNotHeldByWhatReadsAreOwed)
+{
+    std::vector<Arrival> background;
+    for (int i = 0; i < 60; ++i)
+        background.push_back(
+            {static_cast<uint64_t>(i) * 5 * kMs, 198000000 + static_cast<uint64_t>(i) * 24, 8, 0, true});
+    for (int i = 0; i < 600; ++i)
+        background.push_back(
+            {static_cast<uint64_t>(i) * 2500 * kUs, 30000000 + static_cast<uint64_t>(i) * 977, 32, 0, false});
+    for (uint8_t syncKlass : {uint8_t{0}, uint8_t{2}}) {
+        Card card(Rule::kNew, background, 10, 350 * kMs);
+        card.slowWrites();
+        card.syncAt({{300 * kMs, false, syncKlass}});
+        const Result result = card.run();
+        EXPECT_TRUE(result.fenced);
+        EXPECT_TRUE(result.ordered);
+        EXPECT_TRUE(result.writesFirst);
+        EXPECT_TRUE(result.intact);
+        EXPECT_EQ(result.syncsEnded, 1u);
+        std::printf("sync barrier (tier %u) after 60 slow writes under page-ins: sync %.1f ms, worst write %.1f ms, UI "
+                    "10 faults %.1f ms, worst UI request %.1f ms\n",
+                    syncKlass, result.syncWorstNs / 1e6, result.worstWriteNs / 1e6, result.uiTotalNs / 1e6,
+                    result.uiWorstNs / 1e6);
+        EXPECT_LT(result.syncWorstNs, 600 * kMs);
+        EXPECT_LT(result.uiWorstNs, 60 * kMs);
+    }
+}
+
+TEST(SdFence, SyncBarrierNeverStarvesUnderContinuousTierZeroReadFlood)
+{
+    std::vector<Arrival> background = scattered(10, kMs, 64, 2, false, 31);
+    const auto writes = scattered(80, 2 * kMs, 8, 3, true, 32);
+    background.insert(background.end(), writes.begin(), writes.end());
+    for (int i = 0; i < 800; ++i)
+        background.push_back(
+            {3 * kMs + static_cast<uint64_t>(i) * 500 * kUs, 30000000 + static_cast<uint64_t>(i) * 977, 32, 0, false});
+    for (uint8_t syncKlass : {uint8_t{0}, uint8_t{2}}) {
+        Card card(Rule::kNew, background, 0, 0);
+        card.syncAt({{3 * kMs, false, syncKlass}});
+        const Result result = card.run();
+        EXPECT_TRUE(result.fenced);
+        EXPECT_TRUE(result.ordered);
+        EXPECT_TRUE(result.writesFirst);
+        EXPECT_TRUE(result.intact);
+        EXPECT_EQ(result.syncsEnded, 1u);
+        std::printf("sync barrier (tier %u, 80 writes) under tier-0 read flood: sync %.1f ms\n", syncKlass,
+                    result.syncWorstNs / 1e6);
+        EXPECT_LT(result.syncWorstNs, 260 * kMs);
+    }
+
+    std::vector<Arrival> uiLoad = scattered(40, 2 * kMs, 8, 3, true, 33);
+    for (int i = 0; i < 250; ++i)
+        uiLoad.push_back(
+            {3 * kMs + static_cast<uint64_t>(i) * 1200 * kUs, 30000000 + static_cast<uint64_t>(i) * 977, 32, 0, false});
+    Card withSync(Rule::kNew, uiLoad, 10, 5 * kMs);
+    withSync.syncAt({{3 * kMs, false, 2}});
+    Card withoutSync(Rule::kNew, uiLoad, 10, 5 * kMs);
+    const Result synced = withSync.run();
+    const Result plain = withoutSync.run();
+    EXPECT_TRUE(synced.fenced);
+    EXPECT_EQ(synced.syncsEnded, 1u);
+    std::printf("sync barrier + UI faults: sync %.1f ms, UI %.1f -> %.1f ms (worst %.1f -> %.1f ms)\n",
+                synced.syncWorstNs / 1e6, plain.uiTotalNs / 1e6, synced.uiTotalNs / 1e6, plain.uiWorstNs / 1e6,
+                synced.uiWorstNs / 1e6);
+    EXPECT_LT(synced.syncWorstNs, 160 * kMs);
+    EXPECT_LE(synced.uiTotalNs, plain.uiTotalNs + 15 * kMs);
+    EXPECT_LT(synced.uiWorstNs, 10 * kMs);
 }

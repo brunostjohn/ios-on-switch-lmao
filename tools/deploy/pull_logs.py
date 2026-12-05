@@ -410,7 +410,7 @@ def main(argv: list[str] | None = None) -> int:
         if not volume:
             raise host.HostError('no iPad Data volume {} on {}'.format(spec['volumes']['data']['uuid'], card.disk))
         out = Path(args.out or paths.state_dir() / 'device-logs' / time.strftime('boot-%m%d-%H%M'))
-        with cards.mounted(volume, log) as data:
+        with cards.mounted(volume, log, read_only=True) as data:
             what = Pull(not args.no_logarchive, not args.no_csstore, not args.no_launchd, paths.located(args.kcdata))
             pull(data, out, log, what)
             if args.harvest:

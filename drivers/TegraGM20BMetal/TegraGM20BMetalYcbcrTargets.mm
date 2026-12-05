@@ -250,6 +250,13 @@ static bool remadeForStandIn(uint32_t format)
 
 uint32_t standInTargetFormat(MTLRenderPipelineDescriptor *d)
 {
+    uint32_t formats[8];
+    if (__builtin_expect(gm20bReadRenderPipelineColorFormats(d, formats), 1)) {
+        for (NSUInteger c = 0; c < 8; c++)
+            if (formats[c] && remadeForStandIn(formats[c]))
+                return formats[c];
+        return 0;
+    }
     for (NSUInteger c = 0; c < 8; c++)
         if (const uint32_t format = uint32_t(d.colorAttachments[c].pixelFormat); remadeForStandIn(format))
             return format;

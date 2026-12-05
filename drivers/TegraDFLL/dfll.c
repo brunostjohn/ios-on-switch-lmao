@@ -274,7 +274,7 @@ int tegra_dfll_cpu_enable(unsigned long rate_hz, char *why, size_t len)
 	int ret = 0;
 
 	if (rate_hz > TEGRA_DFLL_CPU_MAX_HZ) {
-		return fail(why, len, -EINVAL, "%lu kHz is above Horizon's %lu kHz CPU maximum",
+		return fail(why, len, -EINVAL, "%lu kHz is above NVIDIA's %lu kHz CPU maximum",
 			    rate_hz / 1000, TEGRA_DFLL_CPU_MAX_HZ / 1000);
 	}
 	lock();

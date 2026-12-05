@@ -105,10 +105,18 @@ void settle_refs(const switch_gpu_backing_transaction &transaction, uint32_t use
 {
 	const auto *timeline = transaction.timeline;
 	if (used < transaction.refs) {
-		timeline->release(&transaction.completion, transaction.refs - used);
+		if (transaction.handle && timeline->release_handle)
+			timeline->release_handle(transaction.handle, transaction.refs - used);
+		else
+			timeline->release(&transaction.completion, transaction.refs - used);
 	} else if (used > transaction.refs) {
-		const void *handle = nullptr;
-		(void)timeline->retain(&transaction.completion, used - transaction.refs, &handle);
+		if (transaction.handle && timeline->retain_handle) {
+			timeline->retain_handle(transaction.handle, used - transaction.refs);
+		} else {
+			const void *handle = nullptr;
+			(void)timeline->retain(&transaction.completion, used - transaction.refs,
+					       &handle);
+		}
 	}
 }
 }  // namespace
@@ -120,8 +128,11 @@ extern "C" int switch_gpu_backing_dependencies(const switch_gpu_backing_transact
 	if (!transaction || !needed || (capacity && !out) || !holds(transaction))
 		return -22;
 	*needed = 0;
+	const bool is_gm20b = transaction->completion.engine == SWITCH_GPU_ENGINE_GM20B;
 	for (uint32_t i = 0; i < transaction->count; ++i) {
 		const auto &use = transaction->uses[i];
+		if (is_gm20b && (use.reserved & kUseNoConflict))
+			continue;
 		for (uint32_t j = 0; j < use.backing->access_count; ++j) {
 			auto &access = use.backing->accesses[j];
 			if (!conflicts(access.access, use.access) ||
@@ -307,8 +318,14 @@ extern "C" void switch_gpu_backing_abort(switch_gpu_backing_transaction *transac
 			switch_gpu_backing_drop_token(transaction->completion);
 		--transaction->prepared;
 	}
-	if (transaction->refs)
-		transaction->timeline->release(&transaction->completion, transaction->refs);
+	if (transaction->refs) {
+		if (transaction->handle && transaction->timeline->release_handle)
+			transaction->timeline->release_handle(transaction->handle,
+							      transaction->refs);
+		else
+			transaction->timeline->release(&transaction->completion,
+						       transaction->refs);
+	}
 	unlock_transaction(transaction);
 }
 

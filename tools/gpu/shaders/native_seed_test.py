@@ -141,7 +141,7 @@ class NativeSeedTests(unittest.TestCase):
 
     def test_missing_duplicate_and_mislabeled_regions_fail_coverage(self):
         original = self.region_rows()
-        for change in ('missing', 'duplicate', 'shape', 'mode', 'mask', 'key', 'input'):
+        for change in ('missing', 'duplicate', 'shape', 'mode', 'mode_int', 'mask', 'key', 'input'):
             with self.subTest(change=change):
                 rows = copy.deepcopy(original)
                 if change == 'missing':
@@ -152,6 +152,8 @@ class NativeSeedTests(unittest.TestCase):
                     rows[1]['local'][0] = 4
                 elif change == 'mode':
                     rows[1]['regionMode'] = False
+                elif change == 'mode_int':
+                    rows[1]['regionMode'] = 1
                 elif change == 'mask':
                     rows[1]['region'] = 15
                 elif change == 'key':

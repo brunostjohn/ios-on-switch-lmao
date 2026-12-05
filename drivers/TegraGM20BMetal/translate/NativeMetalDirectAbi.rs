@@ -70,6 +70,7 @@ pub struct NmbDirectWrite {
     pub view_type: i32,
     pub format: u32,
     pub compare: u32,
+    pub raw_unorm: u32,
 }
 
 #[repr(C)]

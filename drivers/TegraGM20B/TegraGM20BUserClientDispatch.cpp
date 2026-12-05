@@ -393,6 +393,8 @@ IOReturn AGXDeviceUserClient::run(uint32_t method, const void *in, uint32_t inSi
 	if (method == TegraGM20BMethodResourceSetCreate)
 		return resourceSetCreate(static_cast<const TegraGM20BAbiResourceSetCreate *>(in),
 					 static_cast<TegraGM20BAbiResourceSetCreateReply *>(out));
+	if (method == TegraGM20BMethodResourceSetRelease)
+		return resourceSetRelease(static_cast<const TegraGM20BAbiResourceSetRelease *>(in));
 	if (method == TegraGM20BMethodWriterPromise) {
 		if (static_cast<const TegraGM20BAbiWriterPromise *>(in)->op == TegraGM20BPromiseArm)
 			return armPromises(static_cast<const TegraGM20BAbiWriterPromise *>(in));
@@ -604,9 +606,6 @@ IOReturn AGXDeviceUserClient::run(uint32_t method, const void *in, uint32_t inSi
 	case TegraGM20BMethodSurfaceLayout:
 		ret = surfaceLayout(static_cast<const TegraGM20BAbiSurfaceLayout *>(in),
 				    static_cast<TegraGM20BAbiSurfaceLayoutReply *>(out));
-		break;
-	case TegraGM20BMethodResourceSetRelease:
-		ret = resourceSetRelease(static_cast<const TegraGM20BAbiResourceSetRelease *>(in));
 		break;
 #if TGM_DEBUG_PROBES
 	case TegraGM20BMethodGrPreempt: {

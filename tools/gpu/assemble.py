@@ -33,7 +33,7 @@ def main() -> None:
     for path in [out, *out.rglob('*')]:
         path.chmod(0o755 if path.is_dir() or path == executable else 0o644)
     files = sorted(p for p in (out / 'ngpu').rglob('*') if p.is_file())
-    lines = [stage_format.tree_header()]
+    lines = [stage_format.tree_header(), stage_format.icon_pixels_header()]
     for path, digest in zip(files, hashing.sha256_files(files), strict=True):
         name = path.relative_to(out).as_posix()
         lines.append(stage_format.file_record(name, digest, path.stat().st_size, path.stat().st_mode & 0o777, name))

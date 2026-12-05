@@ -203,7 +203,9 @@ host_test(
     copts = ["-Idrivers/TegraGM20B"],
     data = [
         "//drivers/TegraGM20BMetal:draw.cpp",
+        "//drivers/TegraGM20BMetal:draw_bands.h",
         "//drivers/TegraGM20BMetal:draw_prepare.cpp",
+        "//drivers/TegraGM20BMetal:fetch_free.h",
         "//drivers/TegraGM20BMetal:pass_end.cpp",
     ],
     deps = [

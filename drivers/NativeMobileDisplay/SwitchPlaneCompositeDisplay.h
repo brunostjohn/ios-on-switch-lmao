@@ -295,7 +295,7 @@ int planeCompositeSlot(const switch_display::Overlay wanted[2], const int select
         }
         SwitchNativeScanout &dst = work.sources[i];
         dst = *src;
-        dst.lease = nullptr;
+        dst.lease = {};
         dst.promiseCount = 0;
         dst.view.owner = nullptr;
         dst.view.descriptor = nullptr;

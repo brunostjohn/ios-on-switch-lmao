@@ -47,7 +47,8 @@ static void splice(SwitchMetalCommandBuffer *cb, SwitchMetalSubRecorder *s)
         gm20bUseResidencySet(cb, set);
     const size_t chunkBase = cb->_bytes.chunks.size(), passBase = cb->_passes.size(), shadowBase = cb->_shadow.size();
     cb->_shadow.append(s->_shadow.ownData(), s->_shadow.ownData() + s->_shadow.size());
-    cb->_borderSamplers |= s->_borderSamplers;
+    if (s->_borderSamplers)
+        cb->_borderSamplers.raise();
     if (!s->_bytes.chunks.empty()) {
         cb->_bytes.chunks.append(s->_bytes.chunks.ownData(), s->_bytes.chunks.ownData() + s->_bytes.chunks.size());
         cb->_bytes.at = cb->_bytes.chunks.size();  // a later setBytes takes a chunk of its own: these are full
@@ -56,8 +57,10 @@ static void splice(SwitchMetalCommandBuffer *cb, SwitchMetalSubRecorder *s)
         s->_bytes = {};
     }
     cb->_passes.append(s->_passes.ownData(), s->_passes.ownData() + s->_passes.size());
-    cb->_sampledShadows |= s->_sampledShadows;
-    cb->_standIns |= s->_standIns;
+    if (s->_sampledShadows)
+        cb->_sampledShadows.raise();
+    if (s->_standIns)
+        cb->_standIns.raise();
     if (!cb->_pred0 && s->_pred0) {
         cb->_pred0 = s->_pred0;
         cb->_predA = s->_predA;
@@ -185,15 +188,15 @@ static void splice(SwitchMetalCommandBuffer *cb, SwitchMetalSubRecorder *s)
 
 @end
 
-bool gm20bContinuesPass(SwitchMetalCommandBuffer *cb, size_t at)
+bool gm20bContinuesPass(SwitchMetalCommandBuffer *cb, size_t at, size_t limit)
 {
-    return at < cb->_plan.size() && cb->_plan.operation(at).op == OpRender &&
+    return at < limit && at < cb->_plan.size() && cb->_plan.operation(at).op == OpRender &&
            cb->_passes[cb->_plan.legacy(at).x].continues;
 }
 
-bool gm20bGroupedPass(SwitchMetalCommandBuffer *cb, size_t begin)
+bool gm20bGroupedPass(SwitchMetalCommandBuffer *cb, size_t begin, size_t limit)
 {
-    return gm20bContinuesPass(cb, begin) || gm20bContinuesPass(cb, cb->_plan.encoderEnd(begin));
+    return gm20bContinuesPass(cb, begin, limit) || gm20bContinuesPass(cb, cb->_plan.encoderEnd(begin), limit);
 }
 
 // A draw on a sub-encoder after its parallel encoder ended is Metal's validation error, which an M4 Max with validation

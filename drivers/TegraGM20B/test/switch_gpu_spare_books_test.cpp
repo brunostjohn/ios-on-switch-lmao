@@ -175,9 +175,10 @@ TEST(SpareBooks, EveryWarmClassIsReadyFromBootUnderTheCap)
 	Pool p;
 	p.refill();
 	for (const switch_gpu_spare_warm &w : SWITCH_GPU_SPARE_WARM)
-		EXPECT_EQ(p.b.ready[classOf(w.bytes)], w.ready) << (w.bytes >> 10) << " KiB";
+		EXPECT_EQ(p.b.ready[slotOf(w.bytes, w.kind)], w.ready) << (w.bytes >> 10) << " KiB";
 	EXPECT_EQ(p.b.held, switch_gpu_spare_warm_bytes());
-	EXPECT_EQ(p.readyBytes(SWITCH_GPU_SPARE_WC), 0u) << "the warm table is all cached";
+	EXPECT_EQ(p.readyBytes(SWITCH_GPU_SPARE_WC), 24 * kMiB)
+		<< "the warm table holds one 24 MiB WC spare for system coherent fallbacks";
 	EXPECT_LE(p.peak, kCap);
 }
 
@@ -358,8 +359,9 @@ TEST(SpareBooks, TheTwoKindsNeverServeEachOther)
 	p.refill();
 	const uint32_t cached = slotOf(4 * kMiB, SWITCH_GPU_SPARE_CACHED);
 	const uint32_t wc = slotOf(4 * kMiB, SWITCH_GPU_SPARE_WC);
+	const uint16_t cachedBefore = p.b.ready[cached];
 	EXPECT_FALSE(p.take(4 * kMiB, true, SWITCH_GPU_SPARE_WC));
-	EXPECT_EQ(p.b.ready[cached], 2);
+	EXPECT_EQ(p.b.ready[cached], cachedBefore);
 	p.free(4 * kMiB, SWITCH_GPU_SPARE_WC);
 	EXPECT_EQ(p.b.ready[wc], 1);
 	EXPECT_TRUE(p.take(4 * kMiB, true));
@@ -396,8 +398,8 @@ TEST(SpareBooks, BothKindsShareTheCap)
 {
 	Pool p;
 	p.refill();
+	EXPECT_TRUE(p.take(24 * kMiB, false, SWITCH_GPU_SPARE_WC));
 	EXPECT_FALSE(p.take(16 * kMiB, false, SWITCH_GPU_SPARE_WC));
-	EXPECT_FALSE(p.take(24 * kMiB, false, SWITCH_GPU_SPARE_WC));
 	p.settle();
 	EXPECT_LE(p.peak, kCap);
 	EXPECT_EQ(p.readyBytes(SWITCH_GPU_SPARE_WC), 40 * kMiB);
@@ -417,32 +419,34 @@ TEST(SpareBooks, AClassAskedLaterTakesTheRoomOfTheLeastRecentlyAsked)
 	EXPECT_EQ(p.b.ready[slotOf(8 * kMiB, SWITCH_GPU_SPARE_WC)], 1);
 	EXPECT_TRUE(p.take(16 * kMiB, true));
 	EXPECT_TRUE(p.take(16 * kMiB, true));
-	p.free(24 * kMiB, SWITCH_GPU_SPARE_WC);
-	EXPECT_EQ(p.b.ready[slotOf(24 * kMiB, SWITCH_GPU_SPARE_WC)], 1) << "kept while it fits";
+	p.free(16 * kMiB, SWITCH_GPU_SPARE_WC);
+	EXPECT_EQ(p.b.ready[slotOf(16 * kMiB, SWITCH_GPU_SPARE_WC)], 1) << "kept while it fits";
 	p.settle();
 	EXPECT_EQ(p.b.ready[slotOf(16 * kMiB, SWITCH_GPU_SPARE_CACHED)], 2);
-	EXPECT_EQ(p.b.ready[slotOf(24 * kMiB, SWITCH_GPU_SPARE_WC)], 0);
+	EXPECT_EQ(p.b.ready[slotOf(16 * kMiB, SWITCH_GPU_SPARE_WC)], 0);
 	EXPECT_EQ(p.b.ready[slotOf(8 * kMiB, SWITCH_GPU_SPARE_WC)], 1);
 	EXPECT_LE(p.peak, kCap);
 }
 
-// gpu.path.fresh_spare: a 24 MiB Shared buffer, a system BO (the GPU pool refused it as past the client's share), made,
-// freed and made again. Beside the full warm table (96.5 MiB of the 120 MiB cap) a 24 MiB write-combined spare needs
-// 120.5 MiB: its refill takes the room of one warm 4 MiB spare nobody asked for, the smallest that covers the 512 KiB,
-// so the second ask hits.
-TEST(SpareBooks, FreshSpareTakesTheRoomOfAWarmClassNobodyAsked)
+// gpu.path.fresh_spare: a 24 MiB Shared buffer from system memory hits the warm 24 MiB WC spare from boot, while a
+// newly demanded class (8 MiB WC) takes the room of a warm class nobody asked for.
+TEST(SpareBooks, FreshSpareHitsWarmWcFromBootAndNewDemandEvictsUnusedWarm)
 {
 	Pool p;
 	p.refill();
 	for (int round = 0; round < 2; ++round) {
-		p.take(24 * kMiB, false, SWITCH_GPU_SPARE_WC);
+		EXPECT_TRUE(p.take(24 * kMiB, false, SWITCH_GPU_SPARE_WC));
 		p.settle();
 		p.free(24 * kMiB, SWITCH_GPU_SPARE_WC);
 		p.settle();
 	}
 	EXPECT_LE(p.peak, kCap);
-	EXPECT_EQ(p.misses, 1u);
-	EXPECT_EQ(p.evicted[slotOf(4 * kMiB, SWITCH_GPU_SPARE_CACHED)], 1u);
+	EXPECT_EQ(p.misses, 0u);
+	EXPECT_FALSE(p.take(8 * kMiB, false, SWITCH_GPU_SPARE_WC));
+	p.settle();
+	EXPECT_LE(p.peak, kCap);
+	EXPECT_EQ(p.b.ready[slotOf(8 * kMiB, SWITCH_GPU_SPARE_WC)], 1);
+	EXPECT_EQ(p.evicted[slotOf(8 * kMiB, SWITCH_GPU_SPARE_CACHED)], 1u);
 	EXPECT_EQ(p.b.ready[slotOf(24 * kMiB, SWITCH_GPU_SPARE_CACHED)], 2);
 }
 
@@ -518,11 +522,11 @@ TEST(SpareBooks, TheReplayedDemandPerClass)
 	replayDemand(twice);
 	replayDemand(twice);
 	printDemand("replayed demand, two passes in one boot:", twice);
-	EXPECT_EQ(twice.served[slotOf(24 * kMiB, SWITCH_GPU_SPARE_WC)], 1u)
-		<< "the second pass's write-combined ask finds the spare its first miss taught";
+	EXPECT_EQ(twice.served[slotOf(24 * kMiB, SWITCH_GPU_SPARE_WC)], 2u)
+		<< "both passes' write-combined asks hit the warm 24 MiB WC spare";
 	EXPECT_LE(p.peak, kCap);
-	EXPECT_EQ(p.served[slotOf(24 * kMiB, SWITCH_GPU_SPARE_WC)], 0u)
-		<< "a class's first ask of a boot misses without a record";
+	EXPECT_EQ(p.served[slotOf(24 * kMiB, SWITCH_GPU_SPARE_WC)], 1u)
+		<< "the warm 24 MiB WC spare serves the first ask from boot";
 	EXPECT_EQ(p.served[slotOf(24 * kMiB, SWITCH_GPU_SPARE_CACHED)], 13u);
 }
 
@@ -534,7 +538,7 @@ TEST(SpareBooks, ReservedWarmClassRefillsBeforeOtherWarmClassesAndNeverEvicts)
 	EXPECT_EQ(first, reserved24);
 	p.refill();
 	EXPECT_EQ(p.b.ready[reserved24], 2);
-	EXPECT_FALSE(p.take(24 * kMiB, false, SWITCH_GPU_SPARE_WC));
+	EXPECT_FALSE(p.take(32 * kMiB, false, SWITCH_GPU_SPARE_WC));
 	p.settle();
 	EXPECT_EQ(p.b.ready[reserved24], 2);
 	EXPECT_EQ(p.evicted[reserved24], 0u);

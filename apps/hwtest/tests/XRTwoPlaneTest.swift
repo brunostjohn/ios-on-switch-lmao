@@ -65,8 +65,7 @@ struct XRTwoPlaneTest: HWTest {
         let directShadows = moved("xr_plane_shadows")
         let cells = XRTwoPlaneCells(gpu: gpu)
         let blend = try await cells.blendWrong()
-        let storage = try await cells.fetchWrong(barrier: false)
-        let barrier = try await cells.fetchWrong(barrier: true)
+        let caFill = try await cells.caFillWrong()
         let cellShadows = moved("xr_plane_shadows") - directShadows
         let narrow = try await cells.narrowWrong()
         let narrowShadows = moved("xr_plane_shadows") - directShadows - cellShadows
@@ -93,13 +92,10 @@ struct XRTwoPlaneTest: HWTest {
         metrics.set("blend_wrong", blend.wrong)
         metrics.set("blend_off_by_one", blend.offByOne)
         metrics.set("blend_interlocked", blend.interlocked)
-        metrics.set("fetch_storage_wrong", storage.wrong)
-        metrics.set("fetch_storage_off_by_one", storage.offByOne)
-        metrics.set("fetch_storage_interlocked", storage.interlocked)
-        metrics.set("fetch_barrier_wrong", barrier.wrong)
-        metrics.set("fetch_barrier_off_by_one", barrier.offByOne)
-        metrics.set("fetch_barrier_interlocked", barrier.interlocked)
-        metrics.set("fetch_barrier_drawn", barrier.fetched)
+        metrics.set("ca_fill_wrong", caFill.wrong)
+        metrics.set("ca_fill_off_by_one", caFill.offByOne)
+        metrics.set("ca_fill_interlocked", caFill.interlocked)
+        metrics.set("ca_fill_fetched", caFill.fetched)
         metrics.set("pair_nearest", nearest.paired ? 1 : 0)
         metrics.set("pair_nearest_apart", nearestApart)
         metrics.set("pair_linear", linear.paired ? 1 : 0)
@@ -136,12 +132,8 @@ struct XRTwoPlaneTest: HWTest {
                     blend.wrong == 0 && blend.interlocked == 0
                 ),
                 (
-                    "Core Animation's blended fills in the storage form are source-over, within one code",
-                    storage.wrong == 0 && storage.interlocked > 0
-                ),
-                (
-                    "Core Animation's blended fills in the barrier form are source-over, within one code",
-                    barrier.wrong == 0 && barrier.interlocked == 0 && barrier.fetched > 0
+                    "Core Animation's blended fills are source-over, within one code, blended by the ROP",
+                    caFill.wrong == 0 && caFill.interlocked == 0 && caFill.fetched == 0
                 ),
                 (
                     "nearest samples through the header pair are the codes' values",

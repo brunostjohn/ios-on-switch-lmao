@@ -32,12 +32,15 @@ public:
 
     void clear()
     {
-        pending_.clear();
+        if (!dirty_)
+            return;
+        if (!pending_.empty())
+            pending_.clear();
         overflowLimit_ = {};
         boxCount_ = 0;
-        if (uint64_t rows = dirtyTileRows_) {
+        if (__builtin_expect(dirtyTileRows_ != 0, 0)) {
             if (grid_) {
-                for (; rows; rows &= rows - 1)
+                for (uint64_t rows = dirtyTileRows_; rows; rows &= rows - 1)
                     grid_->tiles[uint32_t(__builtin_ctzll(rows))] = 0;
             }
             dirtyTileRows_ = 0;
@@ -46,6 +49,7 @@ public:
         outOfGrid_ = false;
         outOfGridBox_ = {};
         lastNonOverlappingQuad_ = false;
+        dirty_ = false;
     }
 
     // the list, its capacity for another region (the render encoder's next pass: no allocation a steady frame)
@@ -58,11 +62,14 @@ public:
     void adopt(std::vector<Analysis> &&storage)
     {
         pending_ = std::move(storage);
+        dirty_ = true;
         clear();
     }
 
     void setLastNonOverlappingQuad(bool value)
     {
+        if (value)
+            dirty_ = true;
         lastNonOverlappingQuad_ = value;
     }
 
@@ -122,6 +129,7 @@ public:
         const PixelBox &limit = analysis.geometry().limit;
         if (limit.empty())
             return;
+        dirty_ = true;
         if (analysis.evaluated() || !analysis.geometry().bounded) {
             recordBox(analysis.cachedBox());
             return;
@@ -498,6 +506,7 @@ private:
     bool tileOnly_ = false;
     bool outOfGrid_ = false;
     bool lastNonOverlappingQuad_ = false;
+    bool dirty_ = false;
     std::unique_ptr<RopLayers> ropLayers_;
 };
 

@@ -56,6 +56,11 @@ inline void (*checkJob)(const uint32_t *words, const TegraGM20BAbiPush *pushes, 
 // Each call as it arrives, before the model takes it and outside callLock: a test holds one open there while others go on,
 // or answers it (anything but KERN_SUCCESS)
 inline std::atomic<int (*)(uint32_t method, const void *input)> arriving{nullptr};
+// Each call as the model has answered it, on the thread that made it
+inline std::atomic<void (*)(uint32_t method)> returning{nullptr};
+// A completed job's signal of `value` on the event imported from `port`: the kernel raises the event itself, which
+// the model leaves to a test that has one (kernel_event_signals.h). Process-long once set: clearHooks leaves it.
+inline std::atomic<void (*)(uint32_t port, uint64_t value)> signalled{nullptr};
 
 enum class ParkState : uint8_t {
     Live = 0,
@@ -105,6 +110,7 @@ struct Job {
     std::vector<uint32_t> words;  // its pushes' method stream, in push order, where the model's memory holds them
     std::vector<TegraGM20BAbiPush> pushes;  // a SubmitJob's GP entries
     bool hostWritten = false;               // the kernel drops the GPU L2's lines before the job (gpu_exec.c)
+    std::vector<TegraGM20BAbiEventUse> signals;  // the event signals it carries, released into a word or not
 };
 
 struct Slot {
@@ -359,6 +365,16 @@ struct Model {
     uint64_t nextEvent = 1;
     std::vector<uint64_t> eventWords;  // EventWord's handles, in order
 
+    // Under callLock, before the job's fence completes: a signal is the kernel's to deliver, and the command buffer
+    // that keeps the event alive completes on the fence
+    void signalsCompleted(const Job &job)
+    {
+        const auto deliver = signalled.load(std::memory_order_acquire);
+        for (const TegraGM20BAbiEventUse &signal : job.signals)
+            if (const auto event = events.find(signal.handle); deliver && event != events.end())
+                deliver(event->second, signal.value);
+    }
+
     // WriterPromise's calls, in order; a Make is answered with the next promise, which its record's `promise` holds (an
     // Arm's is its mask, and `ns` its bound); promiseCalled runs after each is recorded, under callLock
     struct PromiseCall {
@@ -525,11 +541,11 @@ struct Model {
     }
 
     int run(Slot &s, uint32_t channel, std::vector<TegraGM20BAbiSurfaceUse> uses, TegraGM20BAbiExecReply &reply,
-            uint32_t flags, std::vector<uint32_t> words = {})
+            uint32_t flags, std::vector<uint32_t> words = {}, std::vector<TegraGM20BAbiEventUse> signals = {})
     {
         for (auto &use : uses)
             use.handle = resolve(use) ? resolve(use) : use.handle;
-        Job job{channel, ++s.submitted, s.uid, std::move(uses), flags, std::move(words), {}, false};
+        Job job{channel, ++s.submitted, s.uid, std::move(uses), flags, std::move(words), {}, false, std::move(signals)};
         for (const auto &use : job.uses) {
             if (use.access & TegraGM20BSurfaceWrite)
                 undefined.erase(use.handle);
@@ -537,8 +553,10 @@ struct Model {
                 staleReads++;
         }
         jobs.push_back(job);
-        if (!inFlight && !jobAdded)
+        if (!inFlight && !jobAdded) {
+            signalsCompleted(job);
             __atomic_store_n(&fence(channel - 1).completed, job.seqno, __ATOMIC_RELEASE);
+        }
         reply = {job.seqno, 0};
         return KERN_SUCCESS;
     }
@@ -660,8 +678,17 @@ struct Model {
             promiseDue[kept->promise[i] % TegraGM20BMaxPromises] = 0;
         }
         submitJobs++;
+        std::vector<TegraGM20BAbiEventUse> signals;
+        if (head->flags & TegraGM20BJobHasEvents) {
+            const auto *events = reinterpret_cast<const TegraGM20BAbiSubmitEvents *>(
+                reinterpret_cast<const uint8_t *>(kept) +
+                ((head->flags & TegraGM20BJobFulfills) ? sizeof(TegraGM20BAbiJobPromises) : 0));
+            const auto *first = reinterpret_cast<const TegraGM20BAbiEventUse *>(events + 1) + events->wait_count;
+            signals.assign(first, first + events->signal_count);
+        }
         const auto *pushes = reinterpret_cast<const TegraGM20BAbiPush *>(head + 1);
-        const int kr = run(*s, head->channel, std::move(uses), reply, head->flags, pushWords(pushes, head->push_count));
+        const int kr = run(*s, head->channel, std::move(uses), reply, head->flags, pushWords(pushes, head->push_count),
+                           std::move(signals));
         jobs.back().hostWritten = hostWritten;
         jobs.back().pushes.assign(pushes, pushes + head->push_count);
         if ((head->flags & TegraGM20BJobFulfills) && !inFlight && !jobAdded)
@@ -874,6 +901,7 @@ inline void clearHooks()
     for (auto &[connection, other] : model.others)
         clear(*other);
     arriving.store(nullptr, std::memory_order_release);
+    returning.store(nullptr, std::memory_order_release);
 }
 
 // clearHooks at scope exit: declared after what a test's hooks capture, it goes before them
@@ -901,6 +929,17 @@ extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint3
     if (const auto hook = kernel_model::arriving.load(std::memory_order_acquire))
         if (const int kr = hook(method, input); kr != KERN_SUCCESS)
             return kr;
+
+    struct Returned {
+        uint32_t method;
+
+        ~Returned()
+        {
+            if (const auto hook = kernel_model::returning.load(std::memory_order_acquire))
+                hook(method);
+        }
+    } returned{method};
+
     kernel_model::Model &model = kernel_model::connected(connection);
     std::unique_lock<std::mutex> hold(kernel_model::callLock, std::defer_lock);
     if (method != TegraGM20BMethodWaitFence && method != kernel_model::kMethodCompileWait)

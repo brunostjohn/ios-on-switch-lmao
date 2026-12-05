@@ -46,32 +46,41 @@ void Device::scrubbedFree(const Scrub &s, DeferredFrees *deferred)
     ch = Chunk();
 }
 
-void Device::retireScrubs(DeferredFrees *deferred)
+bool Device::retireScrubs(DeferredFrees *deferred)
 {
-    for (auto it = scrubbing_.begin(); it != scrubbing_.end();) {
-        const ScrubFate fate = scrubFate(
-            [&] {
-                return done(it->seqno);
-            },
-            [&] {
-                return channelCurrent(it->generation);
-            },
-            [&] {
-                return killed(it->seqno);
-            });
-        if (fate == ScrubFate::Waiting) {
-            ++it;
-            continue;
+    std::vector<Scrub> ready;
+    bool retiredAny = false;
+    {
+        std::lock_guard<gm20b::UnfairMutex> sl(scrubLock_);
+        for (auto it = scrubbing_.begin(); it != scrubbing_.end();) {
+            const ScrubFate fate = scrubFate(
+                [&] {
+                    return done(it->seqno);
+                },
+                [&] {
+                    return channelCurrent(it->generation);
+                },
+                [&] {
+                    return killed(it->seqno);
+                });
+            if (fate == ScrubFate::Waiting) {
+                ++it;
+                continue;
+            }
+            retiredAny = true;
+            if (fate == ScrubFate::Zeroed) {
+                ready.push_back(*it);
+            } else {
+                // its job was on a channel since lost, or a kill covered it: it may never have run
+                scrubWanted_.push_back(*it);
+                scrubDue_.store(true, std::memory_order_relaxed);
+            }
+            it = scrubbing_.erase(it);
         }
-        if (fate == ScrubFate::Zeroed) {
-            scrubbedFree(*it, deferred);
-        } else {
-            // its job was on a channel since lost, or a kill covered it: it may never have run
-            scrubWanted_.push_back(*it);
-            scrubDue_.store(true, std::memory_order_relaxed);
-        }
-        it = scrubbing_.erase(it);
     }
+    for (const Scrub &s : ready)
+        scrubbedFree(s, deferred);
+    return retiredAny;
 }
 
 void Device::scrubInto(CommandBuffer &cb)
@@ -79,10 +88,20 @@ void Device::scrubInto(CommandBuffer &cb)
     scrubsReturned(cb);
     if (!scrubDue_.load(std::memory_order_relaxed))
         return;
+    bool hasScrubbing = false;
     {
+        std::lock_guard<gm20b::UnfairMutex> sl(scrubLock_);
+        hasScrubbing = !scrubbing_.empty();
+        if (!hasScrubbing) {
+            cb.scrubs_.swap(scrubWanted_);
+            scrubDue_.store(false, std::memory_order_relaxed);
+        }
+    }
+    if (hasScrubbing) {
         DeferredFrees deferred(*this);
         std::lock_guard<gm20b::Mutex> l(lock_);
         retireScrubs(&deferred);
+        std::lock_guard<gm20b::UnfairMutex> sl(scrubLock_);
         cb.scrubs_.swap(scrubWanted_);
         scrubDue_.store(false, std::memory_order_relaxed);
     }
@@ -107,7 +126,7 @@ void Device::scrubsSubmitted(CommandBuffer &cb, uint32_t seqno)
     if (cb.scrubs_.empty())
         return;
     const uint64_t generation = channelGeneration();
-    std::lock_guard<gm20b::Mutex> l(lock_);
+    std::lock_guard<gm20b::UnfairMutex> sl(scrubLock_);
     for (Scrub &s : cb.scrubs_) {
         s.seqno = seqno;
         s.generation = generation;
@@ -120,7 +139,7 @@ void Device::scrubsReturned(CommandBuffer &cb)
 {
     if (cb.scrubs_.empty())
         return;
-    std::lock_guard<gm20b::Mutex> l(lock_);
+    std::lock_guard<gm20b::UnfairMutex> sl(scrubLock_);
     scrubWanted_.insert(scrubWanted_.end(), cb.scrubs_.begin(), cb.scrubs_.end());
     scrubDue_.store(true, std::memory_order_relaxed);
     cb.scrubs_.clear();

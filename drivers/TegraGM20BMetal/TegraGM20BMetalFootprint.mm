@@ -12,7 +12,7 @@
 #include <malloc/malloc.h>
 #include <unistd.h>
 
-#if SWITCH_METAL_STATS
+#if SWITCH_METAL_DIAGNOSTICS
 namespace {
 
 // The ledger system call's records (XNU osfmk/kern/ledger.h, bsd/kern/sys_generic.c ledger())
@@ -143,6 +143,7 @@ StoreRegion storeRegion()
 
 }  // namespace
 
+#if SWITCH_METAL_STATS
 // The tick's last line: a new one when what the device holds moved by a quarter MiB or the footprint by a MiB
 constexpr int64_t kHeldStep = 256 << 10, kFootprintStep = 1 << 20;
 
@@ -177,7 +178,10 @@ void gm20bMemoryTick()
            kb(int64_t(h.parkedHeaps)), h.parkedHeapCount, kb(f.footprint), limit, kb(f.iokit));
 }
 
-void logGivenBack(size_t relieved, const gm20b::Device::Trimmed &kept, const gm20b::Device::PurgeStats &purge)
+#endif
+
+void logGivenBack(const char *why, size_t relieved, const gm20b::Device::Trimmed &kept,
+                  const gm20b::Device::PurgeStats &purge)
 {
     Footprint f;
     const bool ledgered = ledgerFootprint(f);
@@ -197,8 +201,9 @@ void logGivenBack(size_t relieved, const gm20b::Device::Trimmed &kept, const gm2
     d.arenaUse(arenaPlaced, arenaVolatile, &arenaGiven);
     os_log(
         gm20bLog(),
-        "SwitchMetal: idle memory given back: footprint %llu KB = internal %llu KB (malloc %llu KB in use of %llu, raw "
-        "pool "
+        "SwitchMetal: memory given back (%{public}s): footprint %llu KB of limit %llu KB; surface imports still held "
+        "%llu KB in %llu (wired: charged as non-volatile to their creators); footprint = internal %llu KB (malloc "
+        "%llu KB in use of %llu, raw pool "
         "%llu KB in %llu chunks with heaps %llu KB (%llu KB placed, %llu KB volatile, %llu KB given back), shader heap "
         "copies %llu KB, "
         "neither malloc's "
@@ -209,7 +214,9 @@ void logGivenBack(size_t relieved, const gm20b::Device::Trimmed &kept, const gm2
         "%d, resident %llu KB); malloc gave back %llu KB; trim let go %zu kept surface imports (%llu KB) and %zu pass "
         "copies naming %zu textures; volatile purge %u (%llu KB), kept %u (%llu KB: committed %u/%u, leases %u, "
         "in-flight %u, busy %u, non-empty %u); parked chunks %llu KB in %u, heaps %llu KB in %u",
-        kb(f.footprint), kb(f.internal - f.alternate), kb(int64_t(heap.size_in_use)), kb(int64_t(heap.size_allocated)),
+        why, kb(f.footprint), (unsigned long long)(f.limit >> 10), kb(int64_t(d.stats.importBytes.load())),
+        (unsigned long long)d.stats.imports.load(), kb(f.internal - f.alternate), kb(int64_t(heap.size_in_use)),
+        kb(int64_t(heap.size_allocated)),
         kb(pool), (unsigned long long)d.stats.poolChunks.load(), kb(int64_t(d.arenaBytes())), kb(int64_t(arenaPlaced)),
         kb(int64_t(arenaVolatile)), kb(int64_t(arenaGiven)), kb(copies), kb(rest),
         kb(f.compressed - f.alternateCompressed), kb(f.iokit), kb(chunksMapped), kb(int64_t(d.wcChunkBytesHeld())),

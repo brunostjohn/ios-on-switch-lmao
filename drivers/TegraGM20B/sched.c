@@ -56,9 +56,16 @@ static struct {
 	struct nvkm_cgrp *unit[SCHED_UNITS];
 	u8 level[SCHED_UNITS];
 	u16 entries[SCHED_UNITS], order[SCHED_ORDER];
+	struct tgm_preempt_state preempt;
 } rl[SCHED_RUNLS];
 
 static int gr_runl_id = -1;
+static struct nvkm_device *sched_device;
+static void *preempt_work;
+static int sched_suspended;
+
+static void sched_preempt_drain_locked(struct nvkm_device *device, struct nvkm_runl *runl);
+static void sched_preempt_schedule(int delayed);
 
 static struct {
 	u32 kicks, preempted, switching, deferred, followed;
@@ -140,6 +147,7 @@ static int sched_update(struct nvkm_runl *runl)
 	nvkm_done(mem);
 	list_rotate_left(&runl->cgrps);
 	runl->func->commit(runl, mem, start, (offset - start) / size);
+	sched_preempt_drain_locked(runl->fifo->engine.subdev.device, runl);
 	return 0;
 }
 
@@ -168,6 +176,7 @@ static void sched_chan_preempt(struct nvkm_chan *chan)
 		break;
 	}
 	orig_chan_preempt(chan);
+	sched_preempt_drain_locked(device, chan->cgrp->runl);
 }
 
 /* 1 if `runl` now lists its channel groups with sched_update; its next update writes them so */
@@ -189,6 +198,7 @@ static int interleave(struct nvkm_device *device, struct nvkm_runl *runl)
 	}
 	rl[runl->id].mem->switch_wo = true;
 	rl[runl->id].runl = runl;
+	tgm_preempt_state_init(&rl[runl->id].preempt);
 	rl[runl->id].gr_eng_reg = 0;
 	{
 		struct nvkm_engn *engn = NULL;
@@ -235,11 +245,60 @@ static int sched_runl_ctor(struct nvkm_fifo *fifo)
 	return 0;
 }
 
+static void sched_preempt_work_fn(void *arg)
+{
+	int i = 0;
+
+	(void)arg;
+	if (__atomic_load_n(&sched_suspended, __ATOMIC_ACQUIRE) || !sched_device)
+		return;
+	for (i = 0; i < SCHED_RUNLS; i++) {
+		struct nvkm_runl *runl = rl[i].runl;
+
+		if (!runl || !tgm_preempt_state_pending(&rl[i].preempt))
+			continue;
+		mutex_lock(&runl->mutex);
+		if (!__atomic_load_n(&sched_suspended, __ATOMIC_ACQUIRE))
+			sched_preempt_drain_locked(sched_device, runl);
+		mutex_unlock(&runl->mutex);
+	}
+}
+
+static void sched_preempt_schedule(int delayed)
+{
+	if (!preempt_work || __atomic_load_n(&sched_suspended, __ATOMIC_ACQUIRE))
+		return;
+	if (delayed)
+		nvxnu_work_schedule_after(preempt_work, 250ull * 1000ull);
+	else
+		nvxnu_work_schedule(preempt_work);
+}
+
+void tgm_sched_suspend(void)
+{
+	int i = 0;
+
+	__atomic_store_n(&sched_suspended, 1, __ATOMIC_RELEASE);
+	for (i = 0; i < SCHED_RUNLS; i++)
+		tgm_preempt_state_clear(&rl[i].preempt);
+	if (preempt_work)
+		nvxnu_work_cancel_wait(preempt_work);
+}
+
+void tgm_sched_resume(void)
+{
+	__atomic_store_n(&sched_suspended, 0, __ATOMIC_RELEASE);
+}
+
 void tgm_sched_init(struct nvkm_device *device)
 {
 	struct nvkm_fifo *fifo = device->fifo;
 	struct nvkm_runl *runl = NULL;
 
+	sched_device = device;
+	__atomic_store_n(&sched_suspended, 0, __ATOMIC_RELEASE);
+	if (!preempt_work)
+		preempt_work = nvxnu_work_alloc(sched_preempt_work_fn, NULL);
 	tgm_hold_init();
 	tgm_deadline_init(device);
 	if (fifo->func->chan.func->preempt && fifo->func->chan.func != &chan_func) {
@@ -375,7 +434,10 @@ static int ramfc_own(void *arg)
 
 static void ramfc_release(void *arg)
 {
-	mutex_unlock(&((struct ramfc_chan *)arg)->chan->cgrp->runl->mutex);
+	struct nvkm_runl *runl = ((struct ramfc_chan *)arg)->chan->cgrp->runl;
+
+	sched_preempt_drain_locked(runl->fifo->engine.subdev.device, runl);
+	mutex_unlock(&runl->mutex);
 }
 
 static void ramfc_disable(void *arg)
@@ -464,13 +526,44 @@ static enum tgm_sched_kick queued_behind(enum tgm_sched_kick kick, int victim,
 	return counted(kick);
 }
 
+static void sched_preempt_drain_locked(struct nvkm_device *device, struct nvkm_runl *runl)
+{
+	u32 eng = 0;
+	int victim = 0;
+
+	if (!device || !runl || runl->id < 0 || runl->id >= SCHED_RUNLS ||
+	    !tgm_preempt_state_pending(&rl[runl->id].preempt))
+		return;
+	if (tgm_preempt_state_take(&rl[runl->id].preempt) < 0)
+		return;
+	if (!switch_gpu_busy_low(&tgm_busy))
+		return;
+	victim = sched_victim(device, runl, &eng);
+	if (victim == TGM_VICTIM_SWITCHING)
+		victim = tgm_kick_loading(eng, is_high(PFIFO_ENG_NEXT_ID(eng)));
+	if (victim < 0 || !tgm_kick_may_preempt(victim, tgm_hold_needed(victim)))
+		return;
+	if (nvkm_rd32(device, PFIFO_PREEMPT) & PFIFO_PREEMPT_PENDING) {
+		if (tgm_preempt_state_request(&rl[runl->id].preempt, victim))
+			sched_preempt_schedule(1);
+		return;
+	}
+	nvkm_wr32(device, PFIFO_PREEMPT, victim);
+	tgm_hold_asked(victim, tgm_clock_ptimer_now());
+	if (TGM_STATS)
+		__atomic_fetch_add(&st.preempted, 1, __ATOMIC_RELAXED);
+}
+
 static enum tgm_sched_kick sched_kick_runl(struct nvkm_device *device, struct nvkm_runl *runl,
 					   struct tgm_sched_queued *queued)
 {
 	u32 eng = 0;
 	int victim = 0;
+	const int valid_id = runl->id >= 0 && runl->id < SCHED_RUNLS;
 
 	if (!switch_gpu_busy_low(&tgm_busy)) {
+		if (valid_id)
+			tgm_preempt_state_clear(&rl[runl->id].preempt);
 		queued->unread = 1;
 		return counted(TGM_KICK_CLEAR);
 	}
@@ -479,17 +572,28 @@ static enum tgm_sched_kick sched_kick_runl(struct nvkm_device *device, struct nv
 		victim = tgm_kick_loading(eng, is_high(PFIFO_ENG_NEXT_ID(eng)));
 	if (victim == TGM_VICTIM_SWITCHING)
 		return counted(TGM_KICK_SWITCHING);
-	if (victim == TGM_VICTIM_NONE)
+	if (victim == TGM_VICTIM_NONE) {
+		if (valid_id)
+			tgm_preempt_state_clear(&rl[runl->id].preempt);
 		return counted(TGM_KICK_CLEAR);
+	}
 	if (!tgm_kick_may_preempt(victim, tgm_hold_needed(victim)))
 		return counted(TGM_KICK_FOLLOWED);
-	/* nvkm writes PFIFO_PREEMPT under runl->mutex and waits for it there; one of its own is in flight */
-	if (!mutex_trylock(&runl->mutex))
+	/* nvkm writes PFIFO_PREEMPT under runl->mutex and waits for it there; record the pending
+	 * preempt so runl->mutex release or preempt_work issues it without blocking this kick. */
+	if (!mutex_trylock(&runl->mutex)) {
+		if (valid_id && tgm_preempt_state_request(&rl[runl->id].preempt, victim))
+			sched_preempt_schedule(0);
 		return queued_behind(TGM_KICK_DEFERRED, victim, queued);
+	}
 	if (nvkm_rd32(device, PFIFO_PREEMPT) & PFIFO_PREEMPT_PENDING) {
 		mutex_unlock(&runl->mutex);
+		if (valid_id && tgm_preempt_state_request(&rl[runl->id].preempt, victim))
+			sched_preempt_schedule(1);
 		return queued_behind(TGM_KICK_SWITCHING, victim, queued);
 	}
+	if (valid_id)
+		tgm_preempt_state_clear(&rl[runl->id].preempt);
 	nvkm_wr32(device, PFIFO_PREEMPT, victim);
 	mutex_unlock(&runl->mutex);
 	return queued_behind(TGM_KICK_PREEMPTED, victim, queued);

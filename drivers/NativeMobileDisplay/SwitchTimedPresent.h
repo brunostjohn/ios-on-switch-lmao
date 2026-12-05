@@ -43,14 +43,17 @@ inline bool due(Decision d)
 
 constexpr uint64_t kMaxPhaseAgePeriods = 120;
 constexpr uint64_t kUncalibratedMaxPhaseAgePeriods = 16;
+constexpr unsigned kInitialPeriodSpanFrames = 16;
 constexpr unsigned kPeriodSpanFrames = 64;
 
 // Telescoping multi-frame span estimator: intermediate IRQ latencies cancel out so a 64-frame span estimates the true
-// DC A period within ~2 us (single-frame EMA biases by 10-50 us on a late IRQ and drifts across long idle).
+// DC A period within ~2 us (single-frame EMA biases by 10-50 us on a late IRQ and drifts across long idle). An initial
+// 16-frame bootstrap lets short scroll bursts calibrate before a 1.5 s pause without sacrificing 64-frame refinement.
 struct PeriodEstimator {
     uint64_t spanStart = 0;
     uint32_t spanCount = 0;
     uint64_t measured = 0;
+    bool refined = false;
 
     bool observe(uint64_t now, uint64_t last, uint64_t nominal)
     {
@@ -70,10 +73,16 @@ struct PeriodEstimator {
             spanCount = 1;
             return false;
         }
-        if (++spanCount < kPeriodSpanFrames)
+        ++spanCount;
+        if (!measured && spanCount == kInitialPeriodSpanFrames) {
+            measured = (now - spanStart + spanCount / 2) / spanCount;
+            return true;
+        }
+        if (spanCount < kPeriodSpanFrames)
             return false;
         const uint64_t spanAvg = (now - spanStart + spanCount / 2) / spanCount;
-        measured = measured ? (measured * 3 + spanAvg + 2) / 4 : spanAvg;
+        measured = refined ? (measured * 3 + spanAvg + 2) / 4 : spanAvg;
+        refined = true;
         spanStart = now;
         spanCount = 0;
         return true;
@@ -90,14 +99,17 @@ inline Decision decide(uint64_t requestedContinuous, const Clock &c)
     const uint64_t requested = requestedContinuous - asleep;
     if (requested <= c.nowAbsolute + c.period / 2 || requested - c.nowAbsolute > c.horizon)
         return Decision::Due;
-    // A frame end the filter stamped after nowAbsolute was read is now.
-    const uint64_t lastFrameEnd = c.lastFrameEnd > c.nowAbsolute ? c.nowAbsolute : c.lastFrameEnd;
+    // A phase base within half a period ahead of nowAbsolute (blanking lead to active scanout, or a frame end stamped
+    // after nowAbsolute was read) keeps the current period's grid intact; anything further ahead clamps to nowAbsolute.
+    const uint64_t lastFrameEnd = c.lastFrameEnd > c.nowAbsolute && c.lastFrameEnd - c.nowAbsolute > c.period / 2
+                                      ? c.nowAbsolute
+                                      : c.lastFrameEnd;
     // Unphased (24B119), only a stamp for the next vsync counts as ordinary: a period, and the render thread's wake
     // jitter (250 us, under P/16). A second-ahead stamp waits a frame end for the phase, at no cost to it.
     const uint64_t span = c.period + (c.phasedOrdinary ? c.period / 2 : c.period / 16);
     const bool ordinary = c.accepted && requested <= c.accepted + span;
     const uint64_t maxAge = c.periodCalibrated ? kMaxPhaseAgePeriods : kUncalibratedMaxPhaseAgePeriods;
-    const uint64_t elapsed = lastFrameEnd ? c.nowAbsolute - lastFrameEnd : 0;
+    const uint64_t elapsed = lastFrameEnd && c.nowAbsolute > lastFrameEnd ? c.nowAbsolute - lastFrameEnd : 0;
     const uint64_t agePeriods = elapsed / c.period;
     if (!lastFrameEnd || agePeriods >= maxAge)
         return ordinary ? Decision::OrdinaryUnphased : Decision::NeedsPhase;

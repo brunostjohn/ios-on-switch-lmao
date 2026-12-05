@@ -47,17 +47,23 @@ struct CCWidgetsPacingTest: HWTest {
         let grid = try await runWidgetGridPart(context)
         await context.clearStage()
         return Self.judge(
-            openMs: reveal.openMs, revealMs: reveal.intervalsMs, gridMs: grid.presentMs, linkMs: grid.linkMs
+            openMs: reveal.openMs, openBuildMs: reveal.buildMs, openFlushMs: reveal.flushMs,
+            openPresentMs: reveal.presentMs, revealMs: reveal.intervalsMs, gridMs: grid.presentMs, linkMs: grid.linkMs
         )
     }
 
-    private func runRevealPart(_ context: TestContext) async throws -> (openMs: [Double], intervalsMs: [Double]) {
+    private func runRevealPart(
+        _ context: TestContext
+    ) async throws -> (
+        openMs: [Double], buildMs: [Double], flushMs: [Double], presentMs: [Double], intervalsMs: [Double]
+    ) {
         let stage = await context.onStage(fullScreen: true) { CCRevealStage($0) }
         await MainActor.run { stage.start() }
         try await Task.sleep(nanoseconds: 300_000_000)
-        var openMs: [Double] = [], intervalsMs: [Double] = []
+        var openMs: [Double] = [], buildMs: [Double] = [], flushMs: [Double] = [], presentMs: [Double] = []
+        var intervalsMs: [Double] = []
         for _ in 0 ..< Self.revealRounds {
-            let (triggerAt, commitAt) = await MainActor.run { stage.showOverlay() }
+            let (triggerAt, builtAt, commitAt) = await MainActor.run { stage.showOverlay() }
             try await Task.sleep(nanoseconds: 420_000_000)
             await MainActor.run { stage.hideOverlay() }
             try await Task.sleep(nanoseconds: 300_000_000)
@@ -65,13 +71,18 @@ struct CCWidgetsPacingTest: HWTest {
             let (firstShown, shown) = await MainActor.run {
                 (stage.firstPresented(after: commitAt), stage.presented(from: triggerAt, to: roundEnd))
             }
-            if firstShown > 0 { openMs.append((firstShown - triggerAt) * 1000) }
+            if firstShown > 0 {
+                openMs.append((firstShown - triggerAt) * 1000)
+                buildMs.append((builtAt - triggerAt) * 1000)
+                flushMs.append((commitAt - builtAt) * 1000)
+                presentMs.append((firstShown - commitAt) * 1000)
+            }
             let sorted = shown.filter { $0 > 0 }.sorted()
             intervalsMs += zip(sorted.dropFirst(), sorted).map { ($0 - $1) * 1000 }
             try await Task.sleep(nanoseconds: 160_000_000)
         }
         await stage.stop()
-        return (openMs, intervalsMs)
+        return (openMs, buildMs, flushMs, presentMs, intervalsMs)
     }
 
     private func runWidgetGridPart(_ context: TestContext) async throws -> (presentMs: [Double], linkMs: [Double]) {
@@ -87,7 +98,10 @@ struct CCWidgetsPacingTest: HWTest {
         return await MainActor.run { stage.summary(from: from, to: to) }
     }
 
-    static func judge(openMs: [Double], revealMs: [Double], gridMs: [Double], linkMs: [Double]) -> Outcome {
+    static func judge(
+        openMs: [Double], openBuildMs: [Double] = [], openFlushMs: [Double] = [], openPresentMs: [Double] = [],
+        revealMs: [Double], gridMs: [Double], linkMs: [Double]
+    ) -> Outcome {
         let warm = Array(openMs.dropFirst()), warmMax = warm.max() ?? 0
         let revealMax = revealMs.max() ?? 0, reveal1Pct = Stats.onePercentLowFPS(intervalsMs: revealMs)
         let gridP99 = Stats.percentile(gridMs, 0.99), gridMax = gridMs.max() ?? 0
@@ -98,6 +112,11 @@ struct CCWidgetsPacingTest: HWTest {
         metrics.set("open_cold_ms", openMs.first ?? 0, digits: 1)
         metrics.set("open_warm_p50_ms", Stats.percentile(warm, 0.5), digits: 1)
         metrics.set("open_warm_max_ms", warmMax, digits: 1)
+        if openBuildMs.count > 1 {
+            metrics.set("open_build_p50_ms", Stats.percentile(Array(openBuildMs.dropFirst()), 0.5), digits: 1)
+            metrics.set("open_flush_p50_ms", Stats.percentile(Array(openFlushMs.dropFirst()), 0.5), digits: 1)
+            metrics.set("open_present_p50_ms", Stats.percentile(Array(openPresentMs.dropFirst()), 0.5), digits: 1)
+        }
         metrics.set("reveal_frames", revealMs.count)
         metrics.set("reveal_p99_ms", Stats.percentile(revealMs, 0.99), digits: 2)
         metrics.set("reveal_max_ms", revealMax, digits: 2)
@@ -164,7 +183,7 @@ private final class CCRevealStage: NSObject {
         await probe.stop()
     }
 
-    func showOverlay() -> (trigger: Double, commit: Double) {
+    func showOverlay() -> (trigger: Double, built: Double, commit: Double) {
         overlay?.removeFromSuperview()
         let trigger = CACurrentMediaTime(), screen = CCWidgetsPacingTest.screenBounds(for: stage)
         let container = UIView(frame: screen)
@@ -188,8 +207,9 @@ private final class CCRevealStage: NSObject {
             container.alpha = 1
             container.transform = .identity
         }
+        let built = CACurrentMediaTime()
         CATransaction.flush()
-        return (trigger, CACurrentMediaTime())
+        return (trigger, built, CACurrentMediaTime())
     }
 
     private static func makeTile(_ item: (String, String, UIColor), frame: CGRect) -> UIView {

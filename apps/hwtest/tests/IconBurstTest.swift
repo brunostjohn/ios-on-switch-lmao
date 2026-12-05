@@ -36,6 +36,7 @@ struct IconBurstTest: HWTest {
         let latenciesMs: [Double]
         let rendered: Int
         let placeholders: Int
+        let placeholderBundles: [String]
         let blank: Int
         let failed: Int
         let timedOut: Bool
@@ -87,11 +88,13 @@ struct IconBurstTest: HWTest {
         metrics.set("agent_alive", alive)
         metrics.set("agent_restarted", restarted)
 
+        let placeholderSample = result.placeholderBundles.prefix(6).joined(separator: ",")
+        let placeholderNote = placeholderSample.isEmpty ? "" : " [\(placeholderSample)]"
         return .judged(
             [
                 ("burst finished without hanging \(Self.agentName)", !result.timedOut),
                 ("zero failed or blank icons (failed=\(result.failed) blank=\(result.blank))", result.failed == 0),
-                ("zero placeholder icons (\(result.placeholders))", result.placeholders == 0),
+                ("zero placeholder icons (\(result.placeholders)\(placeholderNote))", result.placeholders == 0),
                 ("every request rendered (\(result.rendered)/\(requests.count))", result.rendered == requests.count),
                 ("\(Self.agentName) stayed alive without restarting", alive && !restarted),
             ],
@@ -112,20 +115,73 @@ struct IconBurstTest: HWTest {
                 guard let info = NSDictionary(contentsOfFile: plistPath),
                       let bundle = info["CFBundleIdentifier"] as? String,
                       Self.hasDeclaredIcon(info),
-                      OverlayAppsTest.registered(bundle)
+                      let proxy = OverlayAppsTest.proxy(bundle),
+                      Self.isUserVisibleApp(info: info, proxy: proxy)
                 else { continue }
                 found.insert(bundle)
             }
         }
-        for bundle in fallbackBundles where OverlayAppsTest.registered(bundle) {
-            found.insert(bundle)
+        for bundle in fallbackBundles {
+            if let proxy = OverlayAppsTest.proxy(bundle), Self.isUserVisibleApp(info: nil, proxy: proxy) {
+                found.insert(bundle)
+            }
         }
         return found.sorted()
     }
 
+    static func isUserVisibleApp(info: NSDictionary?, proxy: NSObject) -> Bool {
+        guard (proxy.value(forKey: "isInstalled") as? Bool) == true else { return false }
+        if proxy.responds(to: NSSelectorFromString("applicationType")),
+           (proxy.value(forKey: "applicationType") as? String) == "Hidden"
+        {
+            return false
+        }
+        if proxy.responds(to: NSSelectorFromString("isLaunchProhibited")),
+           (proxy.value(forKey: "isLaunchProhibited") as? Bool) == true
+        {
+            return false
+        }
+        if proxy.responds(to: NSSelectorFromString("appTags")),
+           let tags = proxy.value(forKey: "appTags") as? [String],
+           tags.contains("hidden")
+        {
+            return false
+        }
+        guard let info else { return true }
+        if let tags = info["SBAppTags"] as? [String], tags.contains("hidden") { return false }
+        if (info["UIApplicationIsHidden"] as? Bool) == true { return false }
+        if (info["LSUIElement"] as? Bool) == true || (info["LSUIElement"] as? String) == "1" { return false }
+        if (info["LSBackgroundOnly"] as? Bool) == true { return false }
+        if info["NSExtension"] != nil || info["XPCService"] != nil { return false }
+        if info["UIViewService"] != nil || info["UIViewServiceClassName"] != nil || info["ISViewService"] != nil {
+            return false
+        }
+        return true
+    }
+
     static func hasDeclaredIcon(_ info: NSDictionary) -> Bool {
-        let keys = ["CFBundleIcons", "CFBundleIcons~ipad", "CFBundleIconFiles", "CFBundleIconName", "CFBundleIconFile"]
-        return keys.contains { info[$0] != nil }
+        func hasNonEmptyString(_ value: Any?) -> Bool {
+            if let text = value as? String { return !text.isEmpty }
+            if let list = value as? [String] { return list.contains { !$0.isEmpty } }
+            return false
+        }
+        if hasNonEmptyString(info["CFBundleIconName"]) || hasNonEmptyString(info["CFBundleIconFile"])
+            || hasNonEmptyString(info["CFBundleIconFiles"])
+        {
+            return true
+        }
+        for key in ["CFBundleIcons", "CFBundleIcons~ipad"] {
+            if let icons = info[key] as? NSDictionary,
+               let primary = icons["CFBundlePrimaryIcon"] as? NSDictionary
+            {
+                if hasNonEmptyString(primary["CFBundleIconName"]) || hasNonEmptyString(primary["CFBundleIconFile"])
+                    || hasNonEmptyString(primary["CFBundleIconFiles"])
+                {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     static func buildRequests(bundles: [String], target: Int) -> [BurstRequest] {
@@ -188,6 +244,7 @@ private final class BurstState: @unchecked Sendable {
     private var latenciesMs: [Double] = []
     private var rendered = 0
     private var placeholderCount = 0
+    private var placeholderBundles: [String] = []
     private var blankCount = 0
     private var failedCount = 0
 
@@ -229,6 +286,7 @@ private final class BurstState: @unchecked Sendable {
                 failedCount += 1
             } else if isPlaceholder {
                 placeholderCount += 1
+                placeholderBundles.append(request.bundle)
             } else {
                 rendered += 1
             }
@@ -241,7 +299,7 @@ private final class BurstState: @unchecked Sendable {
         defer { lock.unlock() }
         return IconBurstTest.BurstResult(
             latenciesMs: latenciesMs, rendered: rendered, placeholders: placeholderCount,
-            blank: blankCount, failed: failedCount, timedOut: timedOut
+            placeholderBundles: placeholderBundles, blank: blankCount, failed: failedCount, timedOut: timedOut
         )
     }
 

@@ -101,7 +101,8 @@ struct AudioPlaybackTest: HWTest {
     var name: String { "AVAudioEngine playback at \(rate / 1000) kHz" }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try Audio.activate(category: .playback, rate: rate)
+        let category: AVAudioSession.Category = rate < 22_050 ? .playAndRecord : .playback
+        try Audio.activate(category: category, rate: rate)
         defer { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
         let session = AVAudioSession.sharedInstance()
         let played = try await Audio.playTone(seconds: 2)

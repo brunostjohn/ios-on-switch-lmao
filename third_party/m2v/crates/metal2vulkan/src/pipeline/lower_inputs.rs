@@ -613,6 +613,13 @@ pub struct LoweringInputs {
     /// projection). Empty for any other function.
     #[cfg_attr(feature = "serde", serde(default))]
     pub instanced_attributes: BTreeSet<u32>,
+    /// The kernel runs non-uniform `dispatchThreads:` grids in whole nominal threadgroups and masks
+    /// out-of-grid threads against `DispatchRegion`'s `threads_per_grid` (`VariantKey::mask_grid`):
+    /// returning early at entry when there are no workgroup barriers or compute derivatives, and
+    /// otherwise keeping out-of-grid threads alive while guarding side effects and non-uniform
+    /// global/constant loads. Only `KernelFacts::edge_maskable` kernels accept this input.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mask_grid: bool,
 }
 
 /// The draws a vertex function's capture form (`LoweringInputs::captured_positions`) runs
@@ -1181,6 +1188,9 @@ pub enum StorageImageClass {
     /// An `ARGB8Unorm` image (alpha in byte 0, then red, green, and blue) viewed as
     /// `R8G8B8A8_UNORM`: the shader rotates the channels.
     RotateArgb,
+    /// An `ARGB8Unorm_sRGB` image viewed as `R8G8B8A8_UNORM`: the shader encodes/decodes sRGB
+    /// through Metal's twelve-bit tables and rotates between RGBA and ARGB channel order.
+    SrgbEncodeRotateArgb,
     /// A half-float image (`R16Float`, `RG16Float`, `RGBA16Float`) written by a device not
     /// measured to round a `float` texel as Metal does: the shader rounds each written `float`
     /// channel toward zero to the `half` Metal stores (a finite value past 65504 to 65504, an

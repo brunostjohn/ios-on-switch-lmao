@@ -42,13 +42,64 @@ TEST(SwitchUiCriticalTg, MatchesExpectedThreadGroupNames)
     EXPECT_FALSE(switch_ui_critical_tg_name("com.apple.WebKit.WebContent"));
 }
 
-TEST(SwitchUiCriticalTg, MatchesExpectedExecBasenames)
+// The shell and the render server by their paths on the sealed system volume.
+TEST(SwitchUiCriticalTg, RecognisesTheShellAndTheRenderServerByTheirSystemPaths)
 {
+    bool byName = true;
+    EXPECT_EQ(switch_ui_exec_kind("/usr/libexec/backboardd", &byName), SWITCH_UI_EXEC_RENDER_SERVER);
+    EXPECT_FALSE(byName);
+    byName = true;
+    EXPECT_EQ(switch_ui_exec_kind("/System/Library/CoreServices/SpringBoard.app/SpringBoard", &byName),
+              SWITCH_UI_EXEC_SHELL);
+    EXPECT_FALSE(byName);
     EXPECT_TRUE(switch_ui_critical_exec_path("/usr/libexec/backboardd"));
     EXPECT_TRUE(switch_ui_critical_exec_path("/System/Library/CoreServices/SpringBoard.app/SpringBoard"));
-    EXPECT_TRUE(switch_ui_critical_exec_path("backboardd"));
-    EXPECT_TRUE(switch_ui_critical_exec_path("SpringBoard"));
+    EXPECT_TRUE(switch_ui_shell_exec_path("/System/Library/CoreServices/SpringBoard.app/SpringBoard"));
+    EXPECT_FALSE(switch_ui_shell_exec_path("/usr/libexec/backboardd"));
+}
 
+// A path that is not the system one and a name that matches: still the shell or the render server, as before the paths
+// were asked, and said to be by name so the kernel logs the path it saw. The mark must not hang on a guessed string.
+TEST(SwitchUiCriticalTg, AMatchingNameOnAnotherPathIsStillRecognisedAndSaidToBeByName)
+{
+    for (const char *path :
+         {"SpringBoard", "/private/preboot/Cryptexes/OS/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+          "/private/var/containers/Bundle/Application/X/SpringBoard.app/SpringBoard"}) {
+        bool byName = false;
+        EXPECT_EQ(switch_ui_exec_kind(path, &byName), SWITCH_UI_EXEC_SHELL) << path;
+        EXPECT_TRUE(byName) << path;
+        EXPECT_TRUE(switch_ui_critical_exec_path(path)) << path;
+        EXPECT_TRUE(switch_ui_shell_exec_path(path)) << path;
+    }
+    for (const char *path : {"backboardd", "/private/preboot/Cryptexes/OS/usr/libexec/backboardd"}) {
+        bool byName = false;
+        EXPECT_EQ(switch_ui_exec_kind(path, &byName), SWITCH_UI_EXEC_RENDER_SERVER) << path;
+        EXPECT_TRUE(byName) << path;
+        EXPECT_TRUE(switch_ui_critical_exec_path(path)) << path;
+        EXPECT_FALSE(switch_ui_shell_exec_path(path)) << path;
+    }
+    bool byName = true;
+    EXPECT_EQ(switch_ui_exec_kind("/sbin/launchd", &byName), SWITCH_UI_EXEC_NONE);
+    EXPECT_FALSE(byName) << "nothing matched, so nothing to log";
+}
+
+// The kernel keeps the kinds it has noted and asks this with what it had before: one line per kind per boot.
+TEST(SwitchUiCriticalTg, AMatchByNameIsLoggedOncePerKindPerBoot)
+{
+    uint32_t noted = 0;
+    unsigned lines = 0;
+    for (const enum switch_ui_exec kind : {SWITCH_UI_EXEC_SHELL, SWITCH_UI_EXEC_RENDER_SERVER, SWITCH_UI_EXEC_SHELL,
+                                           SWITCH_UI_EXEC_SHELL, SWITCH_UI_EXEC_RENDER_SERVER}) {
+        const uint32_t before = noted;
+        noted |= SWITCH_UI_EXEC_BIT(kind);
+        lines += switch_ui_exec_first_by_name(before, kind);
+    }
+    EXPECT_EQ(lines, 2u) << "SpringBoard once and backboardd once, however often they respawn";
+    EXPECT_FALSE(switch_ui_exec_first_by_name(0, SWITCH_UI_EXEC_NONE));
+}
+
+TEST(SwitchUiCriticalTg, OtherExecutablesAreNeither)
+{
     EXPECT_FALSE(switch_ui_critical_exec_path(nullptr));
     EXPECT_FALSE(switch_ui_critical_exec_path(""));
     EXPECT_FALSE(switch_ui_critical_exec_path("/usr/libexec/backboardd/"));
@@ -125,6 +176,32 @@ TEST(SwitchUiCriticalTg, ClutchAgeoutLoadCapsInteractivityDeltaUnderBootStorm)
     EXPECT_LE(switch_sched_clutch_interactivity_delta(75000, 6000, 95, 4), 200000u);
 }
 
+TEST(SwitchUiCriticalTg, FgInteractiveBurstProtectsShortWakeupsAndExpiresOnHogs)
+{
+    constexpr int kFixpri = 0;
+    constexpr int kFg = 1;
+    constexpr int kIn = 2;
+    constexpr int kDf = 3;
+    constexpr int kUt = 4;
+    constexpr int kBg = 5;
+    constexpr uint64_t kFgQuantum = 192000u;  // 10 ms at 19.2 MHz
+
+    EXPECT_TRUE(switch_sched_clutch_fg_interactive_burst(kFg, kFg, 0u, kFgQuantum));
+    EXPECT_TRUE(switch_sched_clutch_fg_interactive_burst(kFg, kFg, 136320u, kFgQuantum));  // 7.1 ms frame
+    EXPECT_TRUE(switch_sched_clutch_fg_interactive_burst(kFg, kFg, kFgQuantum, kFgQuantum));
+    EXPECT_TRUE(switch_sched_clutch_fg_interactive_burst(kFg, kFg, 2u * kFgQuantum - 1u, kFgQuantum));
+
+    EXPECT_FALSE(switch_sched_clutch_fg_interactive_burst(kFg, kFg, 2u * kFgQuantum, kFgQuantum));
+    EXPECT_FALSE(switch_sched_clutch_fg_interactive_burst(kFg, kFg, 10u * kFgQuantum, kFgQuantum));
+
+    for (const int other : {kFixpri, kIn, kDf, kUt, kBg}) {
+        EXPECT_FALSE(switch_sched_clutch_fg_interactive_burst(other, kFg, 0u, kFgQuantum));
+    }
+
+    EXPECT_FALSE(switch_sched_clutch_fg_interactive_burst(kFg, kFg, 0u, 0u));
+    EXPECT_TRUE(switch_sched_clutch_fg_interactive_burst(kFg, kFg, UINT64_MAX - 1u, (UINT64_MAX / 2u) + 1u));
+}
+
 TEST(SwitchUiCriticalTg, BothXnuTreesWireThreadGroupWorkIntervalAndExecHooks)
 {
     for (const char *tree : {"../xnu-10063.141.1", "../xnu-12377.121.6"}) {
@@ -149,11 +226,26 @@ TEST(SwitchUiCriticalTg, BothXnuTreesWireThreadGroupWorkIntervalAndExecHooks)
         const std::string exec = SourceText(std::string(tree) + "/bsd/kern/kern_exec.c");
         EXPECT_TRUE(CodeText(exec).has("switch_ui_critical_exec_path("));
         EXPECT_TRUE(CodeText(exec).has("switch_task_mark_ui_critical("));
+        // The boot's wait window opens on this hint and on nothing else: without it the window never opens, silently.
+        EXPECT_TRUE(CodeText(exec).has("if (switch_ui_shell_exec_path(path)) {"));
+        EXPECT_TRUE(CodeText(exec).has("switch_perf_hint(6);"));
+        // Every exec hands its path to the note, which logs a match by name once per kind and nothing else.
+        EXPECT_TRUE(CodeText(exec).has("switch_ui_exec_note(imgp->ip_strings + strlen(EXECUTABLE_KEY));"));
+        const CodeText note(Block(tg, "switch_ui_exec_note(const char *path)"));
+        EXPECT_TRUE(note.has("switch_ui_exec_kind(path, &by_name)"));
+        EXPECT_TRUE(note.has(
+            "switch_ui_exec_first_by_name(os_atomic_or_orig(&noted, SWITCH_UI_EXEC_BIT(kind), relaxed), kind)"));
+        EXPECT_TRUE(note.has("os_log_error("));
 
         const std::string clutch = SourceText(std::string(tree) + "/osfmk/kern/sched_clutch.c");
         EXPECT_TRUE(CodeText(clutch).has("#include <switch/ui_critical_tg.h>"));
         EXPECT_NE(clutch.find("switch_sched_clutch_interactivity_delta("), std::string::npos);
         EXPECT_NE(clutch.find("switch_ui_critical_interactivity_floor("), std::string::npos);
+        EXPECT_NE(clutch.find("switch_sched_clutch_fg_interactive_burst("), std::string::npos);
+        const CodeText dispatch(Block(clutch, "const struct sched_dispatch_table sched_clutch_dispatch ="));
+        EXPECT_TRUE(dispatch.has("sched_clutch_compute_timeshare_priority"));
+        EXPECT_TRUE(dispatch.has("sched_clutch_can_update_priority"));
+        EXPECT_TRUE(dispatch.has("sched_clutch_update_priority"));
         const size_t first_ageout = clutch.find("switch_sched_clutch_interactivity_delta(");
         EXPECT_NE(clutch.find("switch_sched_clutch_interactivity_delta(", first_ageout + 1), std::string::npos);
     }

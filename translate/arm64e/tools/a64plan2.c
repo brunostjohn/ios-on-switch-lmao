@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * a64plan2: translation plan for an arm64e dyld shared cache, second generation.
  *
@@ -112,11 +113,31 @@ static const char *const hot_images[] = {"/usr/lib/system/",
                                          "/UIFoundation.framework/",
                                          "/libswiftDispatch",
                                          "/libswift_Concurrency",
+                                         "/libswiftSynchronization",
                                          "/SwiftUI.framework/",
+                                         "/SwiftUICore.framework/",
+                                         "/RenderBox.framework/",
                                          "/AttributeGraph.framework/",
                                          "/CoreUI.framework/",
+                                         "/CoreImage.framework/",
+                                         "/FontServices.framework/",
+                                         "/BoardServices.framework/",
+                                         "/BackBoardHIDEventFoundation.framework/",
+                                         "/BackBoardHIDTouchEventProcessor.framework/",
+                                         "/ChronoUIServices.framework/",
+                                         "/ControlCenterUI.framework/",
                                          "/libdyld",
                                          NULL};
+
+static bool is_hot_image(const char *ipath)
+{
+    if (!ipath)
+        return false;
+    for (int h = 0; hot_images[h]; h++)
+        if (strstr(ipath, hot_images[h]))
+            return true;
+    return false;
+}
 
 static bool has_function_start(uint64_t lo, uint64_t size);
 
@@ -126,10 +147,7 @@ static void mark_code(const uint8_t *m)
     for (uint32_t i = 0; i < img_cnt; i++) {
         uint64_t addr = u64(m + img_off + 32 * i, 0);
         const char *ipath = (const char *)(m + u32(m + img_off + 32 * i, 24));
-        bool hot = false;
-        for (int h = 0; hot_images[h]; h++)
-            if (strstr(ipath, hot_images[h]))
-                hot = true;
+        bool hot = is_hot_image(ipath);
         int hf = -1;
         uint64_t hoff = 0;
         for (int q = 0; q < nfm; q++)
@@ -1168,8 +1186,12 @@ static void dsu_take(struct dsu *d, int64_t i)
     holes[d->idx[i]].used = 1;
 }
 
-/* nearest unused hole of this class to `va`, within `range`; returns hole index or -1 */
-static int64_t nearest(struct dsu *d, uint64_t va, uint64_t range, int64_t *dsu_pos)
+static uint64_t abs_diff_u64(uint64_t a, uint64_t b)
+{
+    return a >= b ? a - b : b - a;
+}
+
+static size_t dsu_lower_bound(const struct dsu *d, uint64_t va)
 {
     size_t lo = 0, hi = d->n;
     while (lo < hi) {
@@ -1179,6 +1201,13 @@ static int64_t nearest(struct dsu *d, uint64_t va, uint64_t range, int64_t *dsu_
         else
             hi = mid;
     }
+    return lo;
+}
+
+/* nearest unused hole of this class to `va`, within `range`; returns hole index or -1 */
+static int64_t nearest(struct dsu *d, uint64_t va, uint64_t range, int64_t *dsu_pos)
+{
+    size_t lo = dsu_lower_bound(d, va);
     int64_t r = dfind_r(d, (int64_t)lo), l = dfind_l(d, (int64_t)lo - 1);
     uint64_t dr = r < (int64_t)d->n ? holes[d->idx[r]].va - va : UINT64_MAX;
     uint64_t dl = l >= 0 ? va - holes[d->idx[l]].va : UINT64_MAX;
@@ -1239,46 +1268,180 @@ static bool commit(const uint32_t *st, int n, uint64_t dummy, const uint64_t *ad
 
 static uint64_t stat_single, stat_pieces_sites, stat_pieces_total;
 
-static uint64_t place(const uint32_t *st, int n, uint64_t dummy, uint64_t near, uint64_t range, int *pieces_out)
+static uint64_t nearest_single_hole(int n, uint64_t near, uint64_t range, struct dsu **dd_out, int64_t *pos_out)
 {
-    uint64_t addr[A64X_STUB_MAX];
-    /* 1. one hole that holds it all */
+    if (n <= 0 || n > 5)
+        return UINT64_MAX;
     int64_t pos3 = -1, pos5 = -1;
     int64_t h5 = nearest(&d5, near, range, &pos5);
     int64_t h3 = n <= 3 ? nearest(&d3, near, range, &pos3) : -1;
     int64_t h = -1;
     struct dsu *dd = NULL;
     int64_t pos = -1;
-    if (h3 >= 0 && (h5 < 0 || (holes[h3].va > near ? holes[h3].va - near : near - holes[h3].va) <=
-                                  (holes[h5].va > near ? holes[h5].va - near : near - holes[h5].va))) {
+    if (h3 >= 0 && (h5 < 0 || abs_diff_u64(holes[h3].va, near) <= abs_diff_u64(holes[h5].va, near))) {
         h = h3;
         dd = &d3;
         pos = pos3;
-    } else if (h5 >= 0 && n <= 5) {
+    } else if (h5 >= 0) {
         h = h5;
         dd = &d5;
         pos = pos5;
     }
-    if (h >= 0) {
-        if (holes[h].used) {
-            static int warned;
-            if (warned++ < 5)
-                fprintf(stderr, "place: DSU returned a used hole %llx (size %d, pos %lld)\n",
-                        (unsigned long long)holes[h].va, holes[h].size, (long long)pos);
+    if (h < 0)
+        return UINT64_MAX;
+    *dd_out = dd;
+    *pos_out = pos;
+    return abs_diff_u64(holes[h].va, near);
+}
+
+static uint64_t commit_single_hole(const uint32_t *st, int n, uint64_t dummy, struct dsu *dd, int64_t pos)
+{
+    int64_t h = dd->idx[pos];
+    if (holes[h].used) {
+        static int warned;
+        if (warned++ < 5)
+            fprintf(stderr, "place: DSU returned a used hole %llx (size %d, pos %lld)\n",
+                    (unsigned long long)holes[h].va, holes[h].size, (long long)pos);
+    }
+    uint64_t addr[5];
+    for (int j = 0; j < n; j++)
+        addr[j] = holes[h].va + 4ull * (uint64_t)j;
+    if (!commit(st, n, dummy, addr, NULL, 0))
+        return 0;
+    dsu_take(dd, pos);
+    int64_t bb = (int64_t)((holes[h].va - bin_base) >> BIN_SHIFT);
+    if (bb >= 0 && bb < nbins)
+        bin_room[bb] -= holes[h].size - 1;
+    stat_single++;
+    return addr[0];
+}
+
+static uint64_t place_holes_near(const uint32_t *st, int n, uint64_t dummy, uint64_t near, uint64_t range,
+                                 bool five_only, int max_pieces, int *pieces_out)
+{
+    if (n <= 0 || n > A64X_STUB_MAX || max_pieces < 1)
+        return 0;
+    if (max_pieces > A64X_STUB_MAX)
+        max_pieces = A64X_STUB_MAX;
+
+    int64_t lo5 = (int64_t)dsu_lower_bound(&d5, near);
+    int64_t r5 = dfind_r(&d5, lo5), l5 = dfind_l(&d5, lo5 - 1);
+    int64_t r3 = (int64_t)d3.n, l3 = -1;
+    if (!five_only) {
+        int64_t lo3 = (int64_t)dsu_lower_bound(&d3, near);
+        r3 = dfind_r(&d3, lo3);
+        l3 = dfind_l(&d3, lo3 - 1);
+    }
+
+    int64_t used_idx[A64X_STUB_MAX], used_pos[A64X_STUB_MAX];
+    struct dsu *used_dsu[A64X_STUB_MAX];
+    int nu = 0, cap = 0;
+    uint64_t min_va = UINT64_MAX, max_va = 0;
+
+    while (cap < n && nu < max_pieces) {
+        uint64_t best_d = UINT64_MAX;
+        int pick_kind = -1;
+        int64_t cand_pos[4] = {l5, r5, l3, r3};
+        struct dsu *cand_dsu[4] = {&d5, &d5, &d3, &d3};
+
+        for (int k = 0; k < 4; k++) {
+            int64_t p = cand_pos[k];
+            if (p < 0 || p >= (int64_t)cand_dsu[k]->n)
+                continue;
+            uint64_t hva = holes[cand_dsu[k]->idx[p]].va;
+            uint64_t d = abs_diff_u64(hva, near);
+            if (d > range)
+                continue;
+            uint64_t nmin = hva < min_va ? hva : min_va;
+            uint64_t nmax = hva > max_va ? hva : max_va;
+            /* Keep fragments inside a 1 MiB span so internal CBNZ/B.cond branches stay in range. */
+            if (nu > 0 && nmax - nmin >= (1u << BIN_SHIFT) - 64u)
+                continue;
+            if (d < best_d) {
+                best_d = d;
+                pick_kind = k;
+            }
         }
-        for (int j = 0; j < n; j++)
-            addr[j] = holes[h].va + 4 * (uint64_t)j;
-        if (commit(st, n, dummy, addr, NULL, 0)) {
-            dsu_take(dd, pos);
-            int64_t bb = (int64_t)((holes[h].va - bin_base) >> BIN_SHIFT);
-            bin_room[bb] -= holes[h].size - 1;
+        if (pick_kind < 0)
+            return 0;
+
+        struct dsu *dc = cand_dsu[pick_kind];
+        int64_t pos = cand_pos[pick_kind];
+        int64_t hidx = dc->idx[pos];
+        uint64_t hva = holes[hidx].va;
+
+        used_idx[nu] = hidx;
+        used_pos[nu] = pos;
+        used_dsu[nu] = dc;
+        nu++;
+        if (hva < min_va)
+            min_va = hva;
+        if (hva > max_va)
+            max_va = hva;
+        cap += holes[hidx].size - 1;
+        if (cap + 1 >= n)
+            cap = n;
+
+        if (pick_kind == 0)
+            l5 = dfind_l(&d5, l5 - 1);
+        else if (pick_kind == 1)
+            r5 = dfind_r(&d5, r5 + 1);
+        else if (pick_kind == 2)
+            l3 = dfind_l(&d3, l3 - 1);
+        else
+            r3 = dfind_r(&d3, r3 + 1);
+    }
+
+    if (cap < n)
+        return 0;
+
+    uint64_t addr[A64X_STUB_MAX], links[A64X_STUB_MAX];
+    int nl = 0, ki = 0;
+    for (int i = 0; i < nu && ki < n; i++) {
+        int room = holes[used_idx[i]].size, take = n - ki <= room ? n - ki : room - 1;
+        for (int j = 0; j < take; j++)
+            addr[ki + j] = holes[used_idx[i]].va + 4ull * (uint64_t)j;
+        ki += take;
+        if (ki < n)
+            links[nl++] = holes[used_idx[i]].va + 4ull * (uint64_t)take;
+    }
+    if (!commit(st, n, dummy, addr, links, nl))
+        return 0;
+
+    for (int i = 0; i < nu; i++) {
+        dsu_take(used_dsu[i], used_pos[i]);
+        int64_t bb = (int64_t)((holes[used_idx[i]].va - bin_base) >> BIN_SHIFT);
+        if (bb >= 0 && bb < nbins)
+            bin_room[bb] -= holes[used_idx[i]].size - 1;
+    }
+    *pieces_out = nu;
+    if (nu == 1) {
+        stat_single++;
+    } else {
+        stat_pieces_sites++;
+        stat_pieces_total += (uint64_t)nu;
+    }
+    return addr[0];
+}
+
+static uint64_t place(const uint32_t *st, int n, uint64_t dummy, uint64_t near, uint64_t range, int *pieces_out)
+{
+    uint64_t addr[A64X_STUB_MAX];
+    struct dsu *dd = NULL;
+    int64_t pos = -1;
+    if (nearest_single_hole(n, near, range, &dd, &pos) != UINT64_MAX) {
+        uint64_t va = commit_single_hole(st, n, dummy, dd, pos);
+        if (va) {
             *pieces_out = 1;
-            stat_single++;
-            return addr[0];
+            return va;
         }
     }
+    if (range <= (1u << BIN_SHIFT))
+        return place_holes_near(st, n, dummy, near, range, false, A64X_STUB_MAX, pieces_out);
     /* 2. pieces from the nearest bin with room (bins whose room was overcounted are zeroed and skipped) */
-    int64_t sb = (int64_t)((near - bin_base) >> BIN_SHIFT), chosen = -1;
+    int64_t sb = near >= bin_base ? (int64_t)((near - bin_base) >> BIN_SHIFT)
+                                  : -(int64_t)(((bin_base - near) + (1ull << BIN_SHIFT) - 1) >> BIN_SHIFT);
+    int64_t chosen = -1;
     int64_t maxd = (int64_t)(range >> BIN_SHIFT);
     int64_t used[A64X_STUB_MAX];
     int nu = 0, cap = 0;
@@ -1382,25 +1545,33 @@ static uint64_t place_island(const uint32_t *st, int n, uint64_t dummy, uint64_t
     }
     int64_t r = (int64_t)lo, l = (int64_t)lo - 1;
     while (l >= 0 || r < (int64_t)nislands) {
-        uint64_t dl = l >= 0 ? (near >= islands[l].va ? near - islands[l].va : islands[l].va - near) : UINT64_MAX;
-        uint64_t dr =
-            r < (int64_t)nislands ? (islands[r].va >= near ? islands[r].va - near : near - islands[r].va) : UINT64_MAX;
-        int64_t idx;
-        uint64_t dist;
-        if (dl <= dr) {
-            idx = l--;
-            dist = dl;
-        } else {
-            idx = r++;
-            dist = dr;
+        if (l >= 0) {
+            uint64_t lend = islands[l].va + 4ull * islands[l].size;
+            uint64_t lb_l = near > lend ? near - lend : 0;
+            if (lb_l > range) {
+                l = -1;
+            } else if (islands[l].size - islands[l].used < (uint32_t)n) {
+                l--;
+                continue;
+            }
         }
-        if (dist > range)
+        if (r < (int64_t)nislands) {
+            uint64_t lb_r = islands[r].va > near ? islands[r].va - near : 0;
+            if (lb_r > range) {
+                r = (int64_t)nislands;
+            } else if (islands[r].size - islands[r].used < (uint32_t)n) {
+                r++;
+                continue;
+            }
+        }
+        if (l < 0 && r >= (int64_t)nislands)
             break;
+        uint64_t dl = l >= 0 ? abs_diff_u64(islands[l].va + 4ull * islands[l].used, near) : UINT64_MAX;
+        uint64_t dr = r < (int64_t)nislands ? abs_diff_u64(islands[r].va + 4ull * islands[r].used, near) : UINT64_MAX;
+        int64_t idx = dl <= dr ? l-- : r++;
         struct island *isl = &islands[idx];
-        if (isl->size - isl->used < (uint32_t)n)
-            continue;
         uint64_t base = isl->va + 4ull * isl->used;
-        if ((base > near ? base - near : near - base) > range)
+        if (abs_diff_u64(base, near) > range)
             continue;
         uint64_t addr[A64X_STUB_MAX];
         for (int j = 0; j < n; j++)
@@ -1415,9 +1586,58 @@ static uint64_t place_island(const uint32_t *st, int n, uint64_t dummy, uint64_t
     return 0;
 }
 
+static uint64_t place_local_stub(const uint32_t *st, int n, uint64_t dummy, uint64_t near, uint64_t range,
+                                 bool allow_split, int max_pieces, int *pieces_out)
+{
+    if (range == 0)
+        return 0;
+    struct dsu *dd = NULL;
+    int64_t pos = -1;
+    uint64_t hdist = nearest_single_hole(n, near, range, &dd, &pos);
+    if (hdist <= (16u << 10)) {
+        uint64_t va = commit_single_hole(st, n, dummy, dd, pos);
+        if (va) {
+            *pieces_out = 1;
+            return va;
+        }
+        hdist = UINT64_MAX;
+    }
+    if (hdist != 0) {
+        uint64_t island_range = (hdist != UINT64_MAX && hdist - 1 < range) ? (hdist - 1) : range;
+        uint64_t va = place_island(st, n, dummy, near, island_range);
+        if (va) {
+            *pieces_out = 1;
+            return va;
+        }
+    }
+    if (hdist != UINT64_MAX) {
+        uint64_t va = commit_single_hole(st, n, dummy, dd, pos);
+        if (va) {
+            *pieces_out = 1;
+            return va;
+        }
+    }
+    if (!allow_split)
+        return 0;
+    uint64_t tight = range < (16u << 10) ? range : (16u << 10);
+    uint64_t va = place_holes_near(st, n, dummy, near, tight, true, max_pieces, pieces_out);
+    if (va)
+        return va;
+    return place_holes_near(st, n, dummy, near, range, false, max_pieces, pieces_out);
+}
+
+#define SH_MAX_RANGE    (120u << 20)
+#define SH_PLACE_RANGE  (100u << 20)
+#define SH_HOT_REUSE    (64u << 10)
+#define SH_HOT_LOCAL    (256u << 10)
+#define SH_COLD_REUSE   (4u << 20)
+#define SH_COLD_LOCAL   (1u << 20)
+#define SH_LOCAL_PIECES 4
+
 struct shared {
     uint32_t word;
     uint8_t variant;
+    uint8_t pieces;
     bool spills;
     uint64_t va;
     struct shared *next;
@@ -1427,39 +1647,64 @@ struct shared {
 static struct shared *sh_tab[SH_BUCKETS];
 static uint64_t sh_copies, sh_words;
 
-static uint64_t shared_stub(uint32_t w, uint8_t variant, uint64_t site, int *pieces, bool *spills)
+static uint64_t shared_stub(uint32_t w, uint8_t variant, uint64_t site, bool hot, int *pieces, bool *spills)
 {
     uint32_t key = (w * 2654435761u ^ variant) & (SH_BUCKETS - 1);
+    struct shared *best = NULL;
+    uint64_t best_dist = UINT64_MAX;
     for (struct shared *s = sh_tab[key]; s; s = s->next) {
         if (s->word == w && s->variant == variant) {
-            int64_t d = (int64_t)(s->va - site);
-            if (d > -(120LL << 20) && d < (120LL << 20)) {
-                *pieces = 0;
-                *spills = s->spills;
-                return s->va;
+            uint64_t dist = abs_diff_u64(s->va, site);
+            if (dist < SH_MAX_RANGE && (dist < best_dist || (dist == best_dist && best && s->pieces < best->pieces))) {
+                best = s;
+                best_dist = dist;
             }
         }
     }
+
+    uint64_t reuse_radius = hot ? SH_HOT_REUSE : SH_COLD_REUSE;
+    if (best && best_dist <= reuse_radius) {
+        *pieces = best->pieces;
+        *spills = best->spills;
+        return best->va;
+    }
+
     uint32_t st[A64X_STUB_MAX];
     uint64_t dummy = site + 8;
     int n = a64x_stub_v(w, site, dummy, (variant & 1) ? ((1u << 16) | (1u << 17)) : 0, (variant & 2) ? 0xFFFF0000u : 0,
                         true, st, A64X_STUB_MAX);
     if (n <= 0 || n > A64X_STUB_MAX)
         return 0;
-    uint64_t va = place_island(st, n, dummy, site, 100u << 20);
-    if (va) {
-        *pieces = 1;
-    } else {
-        va = place(st, n, dummy, site, 100u << 20, pieces);
+
+    uint64_t local_range = hot ? SH_HOT_LOCAL : SH_COLD_LOCAL;
+    if (best && best_dist / 2 < local_range)
+        local_range = best_dist / 2;
+
+    int placed_pieces = 0;
+    uint64_t va = place_local_stub(st, n, dummy, site, local_range, hot || !best, SH_LOCAL_PIECES, &placed_pieces);
+    if (!va && best) {
+        *pieces = best->pieces;
+        *spills = best->spills;
+        return best->va;
+    }
+    if (!va) {
+        va = place_island(st, n, dummy, site, SH_PLACE_RANGE);
+        if (va) {
+            placed_pieces = 1;
+        } else {
+            va = place(st, n, dummy, site, SH_PLACE_RANGE, &placed_pieces);
+        }
     }
     if (!va)
         return 0;
+
     bool sp = a64x_stub_spills(st, n);
     struct shared *s = malloc(sizeof(*s));
-    *s = (struct shared){w, variant, sp, va, sh_tab[key]};
+    *s = (struct shared){w, variant, (uint8_t)placed_pieces, sp, va, sh_tab[key]};
     sh_tab[key] = s;
     sh_copies++;
     sh_words += (uint64_t)n;
+    *pieces = placed_pieces;
     *spills = sp;
     return va;
 }
@@ -1983,6 +2228,24 @@ static bool place_inline_site(const struct site *s, bool allow_checks)
     return true;
 }
 
+static uint64_t try_hot_spillfree_lse(const struct site *s, bool two_free, int *pieces_out)
+{
+    if (!s->hot || !a64x_class_is_lse((enum a64x_class)s->cls))
+        return 0;
+    uint32_t sh_dead = two_free ? ((1u << 16) | (1u << 17)) : 0;
+    if ((s->dead & ~sh_dead) == 0)
+        return 0;
+    uint32_t st_sh[A64X_STUB_MAX], st_loc[A64X_STUB_MAX];
+    uint64_t dummy = s->va + 8;
+    int n_sh = a64x_stub_v(s->w, s->va, dummy, sh_dead, 0, true, st_sh, A64X_STUB_MAX);
+    if (n_sh <= 0 || n_sh > A64X_STUB_MAX || !a64x_stub_spills(st_sh, n_sh))
+        return 0;
+    int n_loc = a64x_stub_v(s->w, s->va, dummy, s->dead, 0, false, st_loc, A64X_STUB_MAX);
+    if (n_loc <= 0 || n_loc > A64X_STUB_MAX || a64x_stub_spills(st_loc, n_loc))
+        return 0;
+    return place_local_stub(st_loc, n_loc, dummy, s->va, SH_HOT_LOCAL, true, SH_LOCAL_PIECES, pieces_out);
+}
+
 static bool is_stub_class(enum a64x_class c, uint32_t w)
 {
     uint32_t one;
@@ -2440,123 +2703,131 @@ int a64x_cmd_plan2(int argc, char **argv)
         }
         free(cnt);
     }
-    for (int phase = 0; phase < 2; phase++) {
-        size_t no = 0;
-        for (int hot = 1; hot >= 0; hot--) {
-            size_t start = no;
+    for (int hot = 1; hot >= 0; hot--) {
+        for (int phase = 0; phase < 2; phase++) {
+            size_t no = 0;
             for (size_t i = 0; i < nsites; i++)
                 if (!done[i] && sites[i].hot == hot && (phase || sites[i].lr_dead))
                     ord[no++] = i;
-            if (phase == 1 && !hot) {
-                /* densest first: simple insertion into buckets by density */
-                size_t m2 = no - start;
-                size_t *tmp = malloc(m2 * sizeof(size_t));
-                memcpy(tmp, ord + start, m2 * sizeof(size_t));
-                int cmpd(const void *a, const void *b2);
-                extern double *g_dens;
+            if (phase == 1 && !hot && no > 1) {
                 g_dens = dens;
-                qsort(tmp, m2, sizeof(size_t), cmpd);
-                memcpy(ord + start, tmp, m2 * sizeof(size_t));
-                free(tmp);
+                qsort(ord, no, sizeof(size_t), cmpd);
             }
-        }
-        for (size_t oi = 0; oi < no; oi++) {
-            size_t i = ord[oi];
-            struct site *s = &sites[i];
-            if (phase == 0) {
-                if (s->hot)
+            for (size_t oi = 0; oi < no; oi++) {
+                size_t i = ord[oi];
+                struct site *s = &sites[i];
+                if (phase == 0) {
+                    if (s->hot)
+                        hot_sites++;
+                    lr_dead += s->lr_dead;
+                }
+                if (phase == 1 && s->hot && !s->lr_dead)
                     hot_sites++;
-                lr_dead += s->lr_dead;
-            }
-            if (phase == 1 && s->hot && !s->lr_dead)
-                hot_sites++;
-            int pieces = 0;
-            bool ok = false;
-            ctx_site = s->va;
-            ctx_tag = phase ? "per-site" : "shared";
-            bool two_free = (s->dead & ((1u << 16) | (1u << 17))) == ((1u << 16) | (1u << 17));
-            /* 1. shared BL stub */
-            if (phase == 0 && !no_shared && s->lr_dead && s->cls != A64X_PAC_LDRA) {
-                uint32_t vt = a64x_class_uses_vtemps(s->cls) ? vtemps_of(s->w) : 0;
-                bool vfree = vt && (s->vdead & vt) == vt;
-                bool sh_spills = false;
-                uint64_t va = shared_stub(s->w, (two_free ? 1 : 0) | (vfree ? 2 : 0), s->va, &pieces, &sh_spills);
-                if (va && a64x_class_uses_vtemps(s->cls)) {
-                    uint32_t st0[A64X_STUB_MAX], st1[A64X_STUB_MAX];
-                    int n0 = a64x_stub_v(s->w, s->va, s->va + 8, two_free ? (1u << 16) | (1u << 17) : 0, 0, true, st0,
-                                         A64X_STUB_MAX);
-                    int n1 = a64x_stub_v(s->w, s->va, s->va + 8, two_free ? (1u << 16) | (1u << 17) : 0,
-                                         vfree ? 0xFFFF0000u : 0, true, st1, A64X_STUB_MAX);
-                    fp_sites++;
-                    fp_words_before += (uint64_t)n0;
-                    fp_words_after += (uint64_t)n1;
-                    fp_vspill_before += has_vspill(st0, n0);
-                    fp_vspill_after += has_vspill(st1, n1);
-                }
-                if (va) {
-                    add_patch(s->va, enc_bl(s->va, va));
-                    ok = true;
-                    by_shared++;
-                    if (sh_spills)
-                        spill_sites++;
-                    extra_branches += 2 + (pieces > 1 ? (uint64_t)(pieces - 1) : 0);
-                }
-            }
-            if (phase == 0 && !ok) {
-                continue; /* left for phase 1 */
-            }
-            /* 2./3. per-site stub */
-            if (!ok) {
-                uint32_t st[A64X_STUB_MAX];
-                uint64_t dummy = s->va + 8;
-                int n = a64x_stub_v(s->w, s->va, dummy, s->dead, s->vdead, false, st, A64X_STUB_MAX);
-                if (n > 0 && n <= A64X_STUB_MAX)
-                    size_hist[n]++;
-                if (n > 0 && a64x_class_uses_vtemps(s->cls)) {
-                    uint32_t st0[A64X_STUB_MAX];
-                    int n0 = a64x_stub_v(s->w, s->va, dummy, s->dead, 0, false, st0, A64X_STUB_MAX);
-                    fp_sites++;
-                    fp_words_before += (uint64_t)n0;
-                    fp_words_after += (uint64_t)n;
-                    fp_vspill_before += has_vspill(st0, n0);
-                    fp_vspill_after += has_vspill(st, n);
-                }
-                if (n > 0 && n <= A64X_STUB_MAX) {
-                    uint64_t va = place(st, n, dummy, s->va, 120u << 20, &pieces);
-                    if (!va) {
-                        va = place_island(st, n, dummy, s->va, 120u << 20);
-                        pieces = 1;
-                    }
-                    if (va) {
-                        add_patch(s->va, a64x_branch(s->va, va));
+                int pieces = 0;
+                bool ok = false;
+                ctx_site = s->va;
+                ctx_tag = phase ? "per-site" : "shared";
+                bool two_free = (s->dead & ((1u << 16) | (1u << 17))) == ((1u << 16) | (1u << 17));
+                if (phase == 0 && !no_shared && s->lr_dead && s->cls != A64X_PAC_LDRA) {
+                    uint64_t loc_va = try_hot_spillfree_lse(s, two_free, &pieces);
+                    if (loc_va) {
+                        add_patch(s->va, a64x_branch(s->va, loc_va));
                         ok = true;
                         if (pieces == 1)
                             by_single++;
                         else
                             by_pieces++;
-                        if (a64x_stub_spills(st, n))
-                            spill_sites++;
                         extra_branches += 2 + (uint64_t)(pieces - 1);
                     }
                 }
-            }
-            ctx_tag = "chain";
-            if (!ok && !no_hops && place_chain(s->w, s->dead, s->va)) {
-                ok = true;
-                by_hop++;
-                extra_branches += 2 + 2 * (chain_hops ? 1 : 0);
-            }
-            done[i] = 1;
-            if (ok && s->hot)
-                hot_ok++;
-            if (!ok) {
-                failed++;
-                failed_cls[s->cls]++;
-                if (unplaced_path) {
-                    static FILE *uf;
-                    if (!uf)
-                        uf = fopen(unplaced_path, "w");
-                    fprintf(uf, "%llx %08x %u\n", (unsigned long long)s->va, s->w, s->lr_dead);
+                /* 1. shared BL stub */
+                if (!ok && phase == 0 && !no_shared && s->lr_dead && s->cls != A64X_PAC_LDRA) {
+                    uint32_t vt = a64x_class_uses_vtemps(s->cls) ? vtemps_of(s->w) : 0;
+                    bool vfree = vt && (s->vdead & vt) == vt;
+                    bool sh_spills = false;
+                    uint64_t va = shared_stub(s->w, (two_free ? 1 : 0) | (vfree ? 2 : 0), s->va, s->hot != 0, &pieces,
+                                              &sh_spills);
+                    if (va && a64x_class_uses_vtemps(s->cls)) {
+                        uint32_t st0[A64X_STUB_MAX], st1[A64X_STUB_MAX];
+                        int n0 = a64x_stub_v(s->w, s->va, s->va + 8, two_free ? (1u << 16) | (1u << 17) : 0, 0, true,
+                                             st0, A64X_STUB_MAX);
+                        int n1 = a64x_stub_v(s->w, s->va, s->va + 8, two_free ? (1u << 16) | (1u << 17) : 0,
+                                             vfree ? 0xFFFF0000u : 0, true, st1, A64X_STUB_MAX);
+                        fp_sites++;
+                        fp_words_before += (uint64_t)n0;
+                        fp_words_after += (uint64_t)n1;
+                        fp_vspill_before += has_vspill(st0, n0);
+                        fp_vspill_after += has_vspill(st1, n1);
+                    }
+                    if (va) {
+                        add_patch(s->va, enc_bl(s->va, va));
+                        ok = true;
+                        by_shared++;
+                        if (sh_spills)
+                            spill_sites++;
+                        extra_branches += 2 + (pieces > 1 ? (uint64_t)(pieces - 1) : 0);
+                    }
+                }
+                if (phase == 0 && !ok) {
+                    continue; /* left for phase 1 */
+                }
+                /* 2./3. per-site stub */
+                if (!ok) {
+                    uint32_t st[A64X_STUB_MAX];
+                    uint64_t dummy = s->va + 8;
+                    int n = a64x_stub_v(s->w, s->va, dummy, s->dead, s->vdead, false, st, A64X_STUB_MAX);
+                    if (n > 0 && n <= A64X_STUB_MAX)
+                        size_hist[n]++;
+                    if (n > 0 && a64x_class_uses_vtemps(s->cls)) {
+                        uint32_t st0[A64X_STUB_MAX];
+                        int n0 = a64x_stub_v(s->w, s->va, dummy, s->dead, 0, false, st0, A64X_STUB_MAX);
+                        fp_sites++;
+                        fp_words_before += (uint64_t)n0;
+                        fp_words_after += (uint64_t)n;
+                        fp_vspill_before += has_vspill(st0, n0);
+                        fp_vspill_after += has_vspill(st, n);
+                    }
+                    if (n > 0 && n <= A64X_STUB_MAX) {
+                        uint64_t va = 0;
+                        if (s->hot)
+                            va = place_local_stub(st, n, dummy, s->va, SH_HOT_LOCAL, true, SH_LOCAL_PIECES, &pieces);
+                        if (!va)
+                            va = place(st, n, dummy, s->va, SH_MAX_RANGE, &pieces);
+                        if (!va) {
+                            va = place_island(st, n, dummy, s->va, SH_MAX_RANGE);
+                            pieces = 1;
+                        }
+                        if (va) {
+                            add_patch(s->va, a64x_branch(s->va, va));
+                            ok = true;
+                            if (pieces == 1)
+                                by_single++;
+                            else
+                                by_pieces++;
+                            if (a64x_stub_spills(st, n))
+                                spill_sites++;
+                            extra_branches += 2 + (uint64_t)(pieces - 1);
+                        }
+                    }
+                }
+                ctx_tag = "chain";
+                if (!ok && !no_hops && place_chain(s->w, s->dead, s->va)) {
+                    ok = true;
+                    by_hop++;
+                    extra_branches += 2 + 2 * (chain_hops ? 1 : 0);
+                }
+                done[i] = 1;
+                if (ok && s->hot)
+                    hot_ok++;
+                if (!ok) {
+                    failed++;
+                    failed_cls[s->cls]++;
+                    if (unplaced_path) {
+                        static FILE *uf;
+                        if (!uf)
+                            uf = fopen(unplaced_path, "w");
+                        fprintf(uf, "%llx %08x %u\n", (unsigned long long)s->va, s->w, s->lr_dead);
+                    }
                 }
             }
         }

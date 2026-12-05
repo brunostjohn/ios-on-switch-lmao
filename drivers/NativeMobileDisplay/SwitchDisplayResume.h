@@ -26,6 +26,7 @@ void reattachDirect()
             savedWindow[i] = kBlockHOffset;
     }
     ring.reset(ring.buffers);
+    publishDirectSlotPins();
 }
 
 bool finishResume()
@@ -75,8 +76,10 @@ bool finishResume()
         gpuPresentDeferred = false;
         presentGpuCopy();
     }  // likewise a GPU frame copy
-    if (const int held = ring.flipHeld(); held != kNoBuffer)
+    if (const int held = ring.flipHeld(); held != kNoBuffer) {
+        publishDirectSlotPins();
         writeFlip(held);  // a frame held for the flip slot
+    }
     if (kickDeferred) {
         kickDeferred = false;
         kickSwapQueue();

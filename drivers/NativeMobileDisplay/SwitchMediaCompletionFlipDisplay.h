@@ -45,11 +45,13 @@ const PlaneSet &newestRequestedSet() const
 // planeStage would write p at once, whatever latches before the completion: assigned is p as it would place it.
 bool mediaFlipMay(const PlaneSet &p, PlaneSet &assigned)
 {
+    const bool armedMerged = planeLatch.requested() && planeSetOf(planeLatch.armed).pendingSeq &&
+                             planeSetOf(planeLatch.armed).seq > planeSetOf(planeLatch.armed).pendingSeq;
     if (!planesOn || !planesAttached || planeRecovering || planeHeldSet || planeProbe.active() || copyPlaneJoined ||
-        hwSuspended || gPanicRestore.panicking || ring.held != kNoBuffer || !planeLatch.mayWrite() ||
-        !planeLatch.armedRequested || p.on() != planeBlending || !completionFlipIdle() || !mediaFlipIdle() ||
-        p.landscape || landscapeOn() || landscapeHoldsKicks() || windowProbeBusy() || host1xFlipBusy() ||
-        dcChannelProbed())
+        hwSuspended || gPanicRestore.panicking || ring.held != kNoBuffer || !planeLatch.mayWrite() || armedMerged ||
+        !planeMayReplace() || !planeLatch.armedRequested || p.on() != planeBlending || !completionFlipIdle() ||
+        !mediaFlipIdle() || p.landscape || landscapeOn() || landscapeHoldsKicks() || windowProbeBusy() ||
+        host1xFlipBusy() || dcChannelProbed())
         return false;
     const switch_display::WindowState windows[2] = {planeWindowState(switch_landscape::kB),
                                                     planeWindowState(switch_landscape::kC)};

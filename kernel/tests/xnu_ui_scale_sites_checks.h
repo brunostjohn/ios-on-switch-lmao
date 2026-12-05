@@ -142,13 +142,25 @@ inline void ExpectEveryEditInItsSitesChunk(const switch_us_cache &cache, const s
         EXPECT_LE(site.page_vmaddr + SWITCH_US_PAGE_SIZE, mapping->address + mapping->size);
         EXPECT_EQ(site.chunk_offset % kChunk, 0u);
         EXPECT_LT(site.chunk_offset, SWITCH_US_PAGE_SIZE);
+        const uint64_t chunk_end = switch_us_site_chunk_end(&site);
+        EXPECT_EQ(chunk_end % kChunk, 0u);
+        EXPECT_GT(chunk_end, site.chunk_offset);
+        EXPECT_LE(chunk_end, SWITCH_US_PAGE_SIZE);
         ASSERT_GE(site.edits, 1u);
         ASSERT_LE(site.edits, sizeof(site.edit) / sizeof(site.edit[0]));
         const uint64_t chunk = site.page_fileoff + site.chunk_offset;
+        const uint64_t range_end = site.page_fileoff + chunk_end;
+        bool has_first_chunk_edit = false;
         for (unsigned i = 0; i < site.edits; i++) {
             const switch_us_edit &edit = site.edit[i];
             EXPECT_GE(edit.fileoff, chunk) << i;
-            EXPECT_LE(edit.fileoff + edit.length, chunk + kChunk) << i;
+            EXPECT_LE(edit.fileoff + edit.length, range_end) << i;
+            ASSERT_GT(edit.length, 0u) << i;
+            const uint64_t edit_chunk = (edit.fileoff - site.page_fileoff) / kChunk;
+            EXPECT_EQ((edit.fileoff + edit.length - 1 - site.page_fileoff) / kChunk, edit_chunk) << i;
+            if (edit_chunk == site.chunk_offset / kChunk) {
+                has_first_chunk_edit = true;
+            }
             EXPECT_LE(edit.length, sizeof(edit.stock)) << i;
             EXPECT_LE(edit.at + edit.size, edit.length) << i;
             if (edit.kind == SWITCH_US_FIXED) {
@@ -158,6 +170,7 @@ inline void ExpectEveryEditInItsSitesChunk(const switch_us_cache &cache, const s
             // probe's /chosen/display-scale of 1
             EXPECT_TRUE(!site.every_scale || edit.kind == SWITCH_US_FIXED || edit.kind == SWITCH_US_MG_SCALE) << i;
         }
+        EXPECT_TRUE(has_first_chunk_edit);
     }
 }
 

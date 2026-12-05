@@ -238,6 +238,9 @@ struct Display {
         callback();
     }
 
+    void publishDirectSlotPins()
+    {}
+
 #include "../SwitchDisplayResume.h"
 };
 

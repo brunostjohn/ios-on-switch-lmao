@@ -69,6 +69,10 @@
 //   [IOS-SB]   SpringBoard -[SBUIController updateBatteryState:] logs "AC status changed (isOnAC ..., isScreenOn ...)"
 //              and calls -[SBLockScreenManager unlockUIFromSource:withOptions:]: an attach with the screen off lights it
 //              with the charging UI, from the power-source change powerd re-reads on updateStatus(). [V]
+//   [IOS-TIER] 24B119 only. PowerLog -[PLBatteryAgent init]'s battery callback reads AdapterDetails AdapterPowerTier
+//              (-[PLEventBackwardBatteryEntry populateAdapterPowerTierWithRawData:]) on every battery sample: 1 opens a
+//              slow-charging interval, 0 and 2 close it, and a missing key reads as 3 and logs "Invalid value for
+//              PLkIOPMPSAdapterDetailsPowerTierKey". [V] Which of 0 and 2 means no adapter is [I].
 //   Not implemented: the user charge limit (powerd ChargeCtrlPolicy socLimit) goes only to an AppleSMC key (CHLS,
 //   powerd FUN_100014a80); this port has no AppleSMC, so powerd logs "Failed to activate SOC limit" and charges on.
 #pragma once
@@ -329,6 +333,18 @@ constexpr uint32_t kNotChargingTemperature = 1u << 1;      // charging off by ba
 constexpr uint32_t kChargingOverridePredictive = 1u << 1;  // [IOS-PS]: "Optimized Battery Charging Engaged"
 // [IOS-CLTM] J120 DT charger charge-limits {7533, 5273, 3766, 2260} as percentages of the first.
 constexpr unsigned kThermalRatePercent[4] = {100, 70, 50, 30};
+
+// [IOS-TIER] An adapter that cannot feed the pack's full charge rate (2048 mA at 4208 mV, 8.6 W) is a slow charger.
+constexpr unsigned kAdapterTierNone = 0, kAdapterTierSlow = 1, kAdapterTierFull = 2;
+constexpr unsigned kFullChargeMilliwatts = kChargeCurrentMaxMA * kChargeVoltageMaxMV / 1000;
+
+constexpr unsigned adapterPowerTier(unsigned millivolts, unsigned milliamps)
+{
+    const unsigned milliwatts = millivolts * milliamps / 1000;
+    if (milliwatts == 0)
+        return kAdapterTierNone;
+    return milliwatts < kFullChargeMilliwatts ? kAdapterTierSlow : kAdapterTierFull;
+}
 
 struct Decision {
     Zone zone;

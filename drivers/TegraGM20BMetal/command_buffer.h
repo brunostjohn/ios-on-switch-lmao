@@ -63,8 +63,9 @@ struct CommandBufferScratch {
     SplitReuse splitReuse;
     BufferWrites bufferWrites;
     BufferWrites textureWrites;
-    uint64_t zcullChannelGen = 0;
-    uint8_t zcullRegionCommitted = 0;
+    uint32_t zcullSlotZFormat[4] = {~0u, ~0u, ~0u, ~0u};
+    HeldSegment heldSegmentAtBegin;
+    uint32_t scrubBlits = 0;
 };
 
 class CommandBuffer {
@@ -185,6 +186,11 @@ public:
     void requirePitch(const Import *source, bool writes);
     // An import required pitch after a texture over it was read through its native image
     bool pitchAfterNativeRead() const;
+
+    bool hasNativeReads() const
+    {
+        return !pitchImports_.empty() && (!nativeReads_.empty() || !nativeWrites_.empty());
+    }
     bool nativeReadsCurrent() const;
     void invalidateNativeReads();
     void releaseNativeReads();
@@ -261,6 +267,16 @@ public:
     // a multisampled attachment's resolve by the 2D engine (probe_ops.h); false: none for its format or grid
     bool probeResolve(const Texture &multisampled, const Texture &into);
 #endif
+    HeldSegment heldSegment() const
+    {
+        return heldSegment_;
+    }
+
+    void restoreHeldSegment(const HeldSegment &held)
+    {
+        heldSegment_ = held;
+    }
+
     // Nothing of it is on the GPU any more: the rings get back what it took, the root table's shadow what it was. A carry
     // it resumed is lost (counted in zcull_carries_lost) and ends.
     void abandon();
@@ -294,8 +310,42 @@ public:
     void useStorage(uint64_t va, uint64_t bytes, bool write, bool hostWritten, const ArenaStorage *arena);
     // `noted`: a write the command buffer's later reads must see (bufferWrites_); false where the GPU may write the
     // memory but no program of the draw does
-    void use(const Buffer &buffer, bool write, bool noted = true);
-    void use(const Texture &texture, bool write);
+    void use(const Buffer &buffer, bool write, bool noted = true)
+    {
+        if (__builtin_expect(!write && named_.alreadyRead(&buffer, buffer.va, buffer.length, buffer.import) &&
+                                 (!buffer.span.storage || !buffer.span.storage->multiKindGen),
+                             1)) {
+            SWITCH_METAL_ENCODE_COUNT(Uses);
+            return;
+        }
+        useBufferSlow(buffer, write, noted);
+    }
+
+    void use(const Texture &texture, bool write)
+    {
+        const auto range = texture.storageRange();
+        if (__builtin_expect(!write, 1)) {
+            if (__builtin_expect(named_.alreadyRead(&texture, texture.va, range.bytes, texture.import) &&
+                                     (!range.arena || !range.arena->multiKindGen),
+                                 1)) {
+                SWITCH_METAL_ENCODE_COUNT(Uses);
+                return;
+            }
+        } else if (__builtin_expect(named_.alreadyWritten(&texture, texture.va, range.bytes, texture.import) &&
+                                        !texture.import && !texture.callerPages && !range.hostVisible &&
+                                        (!range.arena || !range.arena->multiKindGen),
+                                    1)) {
+            if (!namingResources_) {
+                if (__builtin_expect(!scratch_->zcullPlanes.regions().empty(), 0))
+                    scratch_->zcullPlanes.wrote(range.va ? range.va : texture.va, range.bytes ? range.bytes : 1);
+                if (range.va || texture.va)
+                    scratch_->textureWrites.note(range.va ? range.va : texture.va, range.bytes ? range.bytes : 1);
+            }
+            SWITCH_METAL_ENCODE_COUNT(Uses);
+            return;
+        }
+        useTextureSlow(texture, write);
+    }
 
     // The range encode naming a range's resources ahead of its commands (the whole range at once, or an encoder as an
     // encode ahead enters it): no write in command order, so no depth's stored zcull region goes stale by it. The
@@ -344,7 +394,10 @@ private:
     PushBatches segments_;
     BatchWork batchWork_;
     uint64_t batchLimit() const;
-    std::unique_ptr<CommandBufferScratch> scratch_ = std::make_unique<CommandBufferScratch>();
+    std::unique_ptr<CommandBufferScratch> scratch_;
+    uint64_t zcullChannelGen_ = 0;
+    uint8_t zcullRegionCommitted_ = 0;
+    uint32_t zcullSlotZFormatCommitted_[4] = {~0u, ~0u, ~0u, ~0u};
     std::vector<Texture *> backings_;  // memoryless backings it uses
 
     struct HeapUse {
@@ -453,6 +506,24 @@ private:
             epoch_ = next.fetch_add(1, std::memory_order_relaxed);
         }
 
+        bool alreadyRead(const Buffer *buffer, uint64_t va, uint64_t bytes, const void *import) const
+        {
+            return buffer->useEpoch == epoch_ && (buffer->useAccess & 1u) != 0 && buffer->useVa == va &&
+                   buffer->useBytes == bytes && buffer->useImport == import;
+        }
+
+        bool alreadyRead(const Texture *texture, uint64_t va, uint64_t bytes, const void *import) const
+        {
+            const UseStamp &s = texture->useStamp;
+            return s.epoch == epoch_ && (s.access & 1u) != 0 && s.va == va && s.bytes == bytes && s.import == import;
+        }
+
+        bool alreadyWritten(const Texture *texture, uint64_t va, uint64_t bytes, const void *import) const
+        {
+            const UseStamp &s = texture->useStamp;
+            return s.epoch == epoch_ && (s.access & 2u) != 0 && s.va == va && s.bytes == bytes && s.import == import;
+        }
+
         bool named(const Buffer *buffer, uint64_t va, uint64_t bytes, const void *import, bool write) const
         {
             const uint8_t bit = write ? 2u : 1u;
@@ -493,6 +564,8 @@ private:
         uint64_t epoch_ = 0;
     };
 
+    void useBufferSlow(const Buffer &buffer, bool write, bool noted);
+    void useTextureSlow(const Texture &texture, bool write);
     void noteArenaKindSlow(const ArenaStorage *arena);
     UseStampTracker named_;
     JobVisibility visibility_ = JobVisibility::Legacy;
@@ -566,6 +639,7 @@ private:
     uint32_t alphaHeld_ = ~0u;       // and SET_ANTI_ALIAS_ALPHA_CONTROL (~0: not known)
     uint32_t sampleMaskHeld_ = ~0u;  // and SET_SAMPLE_MASK_X0_Y0..X1_Y1 (~0: not known)
     bool clampRangeHeld_ = false;
+    bool dsDefaultOff_ = false;
     uint32_t clampRange_[2] = {};
     DepthStencilRegs ds_;  // and its depth/stencil registers
     RasterHeld rasterHeld_;

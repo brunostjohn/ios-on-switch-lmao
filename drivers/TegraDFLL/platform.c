@@ -150,10 +150,11 @@ static const u32 v_pmic_undershoot_gb[] = {0};
 /*
  * The LUT (clk-dfll.c dfll_build_i2c_lut) spreads its 33 outputs evenly from Vmin to the highest OPP's voltage, so its
  * step is set by the top of the OPP table: L4T's speedo-0 table runs to switchroot's 2295 MHz overclock (1177 mV at
- * speedo 1659), about 17 mV a step, while nothing here asks the DVCO for more than the ~1938 MHz high-tune floor that
- * 1785 MHz is skipped down from. NVIDIA's own speedo-0 maximum, 1963.5 MHz (1042 mV), covers that target in every
- * thermal range and makes each step about 13 mV. With the loop's integral term off (ci 0), a landing rests within one
- * step of its target, so the step is the landing error: cpu.dfll_landing saw 1581 MHz land 2.3 % under at output 13.
+ * speedo 1659), about 17 mV a step, while nothing here asks the DVCO for more than NVIDIA's own speedo-0 maximum,
+ * 1963.5 MHz (1045 mV): the governor's interaction rung, and above the ~1938 MHz high-tune floor that 1785 MHz is
+ * skipped down from. That maximum as the top makes each step about 13 mV, and is also the most the rail can be sent.
+ * With the loop's integral term off (ci 0), a landing rests within one step of its target, so the step is the landing
+ * error: cpu.dfll_landing saw 1581 MHz land 2.3 % under at output 13.
  */
 static const u32 v_dfll_max_freq_khz[] = {1963500};
 #define PROP_U32(n, v) {.name = (n), .cells = (v), .ncells = ARRAY_SIZE(v)}

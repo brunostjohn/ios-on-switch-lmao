@@ -184,10 +184,10 @@ static uint32_t switch_prefetch_name_groups(struct switch_log_group *groups, uin
 void switch_prefetch_save_next(struct switch_record_entry **log_p, size_t log_bytes, uint32_t appended,
                                struct switch_named_file *files, uint32_t file_count,
                                const struct switch_prefetch_header *expected_key, mount_t *mounts, const fsid_t *fsids,
-                               uint32_t mount_count)
+                               uint32_t mount_count, const struct switch_prefetch_save_target *target)
 {
     struct switch_record_entry *log = *log_p;
-    const uint32_t entries = appended < SWITCH_PREFETCH_LOG_ENTRIES ? appended : SWITCH_PREFETCH_LOG_ENTRIES;
+    const uint32_t entries = appended < target->log_capacity ? appended : target->log_capacity;
     if (entries == 0u) {
         return;
     }
@@ -274,13 +274,12 @@ void switch_prefetch_save_next(struct switch_record_entry **log_p, size_t log_by
     }
 
     const uint32_t count =
-        runs != NULL ? switch_prefetch_cap_runs(runs, built, SWITCH_PREFETCH_CAP_PAGES, SWITCH_PREFETCH_MAX_RUNS) : 0u;
+        runs != NULL ? switch_prefetch_cap_runs(runs, built, target->cap_pages, SWITCH_PREFETCH_MAX_RUNS) : 0u;
     /* Shutdown waits for this thread (switch_prefetch_shutdown). Once reboot_kernel sets system_inshutdown, the naming
      * above stops at its next vnode or volume, so what it built is incomplete: nothing is written and the last list
      * stays. Tested first, so a save a reboot cut short says so even when it named nothing. */
     int error = get_system_inshutdown() ? ECANCELED : count == 0u ? ENOENT : 0;
-    char path[192];
-    switch_prefetch_list_path(path, sizeof(path));
+    const char *path = target->path;
 #if DEVELOPMENT || DEBUG
     const uint64_t write_abs = mach_absolute_time();
 #endif
@@ -322,14 +321,13 @@ void switch_prefetch_save_next(struct switch_record_entry **log_p, size_t log_by
                                 20;
         const uint64_t root_mib = (vol_pages[SWITCH_PREFETCH_VOL_ROOT] * SWITCH_PREFETCH_LIST_PAGE) >> 20;
         const uint64_t data_mib = (vol_pages[SWITCH_PREFETCH_VOL_DATA] * SWITCH_PREFETCH_LIST_PAGE) >> 20;
-        os_log(
-            OS_LOG_DEFAULT,
-            "SwitchBootPrefetch: list saved: %u runs, %llu MiB (%llu/%llu/%llu MiB cx/root/Data; %u files named from "
-            "the replay, %llu MiB unnamed) in %llu ms (sort and naming %llu, runs %llu, write %llu)",
-            count, (saved_pages * SWITCH_PREFETCH_LIST_PAGE) >> 20, cx_mib, root_mib, data_mib, from_replay,
-            unnamed_bytes >> 20, switch_prefetch_save_ms(start_abs, end_abs),
-            switch_prefetch_save_ms(start_abs, named_abs), switch_prefetch_save_ms(named_abs, write_abs),
-            switch_prefetch_save_ms(write_abs, end_abs));
+        os_log(OS_LOG_DEFAULT,
+               "SwitchBootPrefetch: %s list saved: %u runs, %llu MiB (%llu/%llu/%llu MiB cx/root/Data; %u files named "
+               "from the replay, %llu MiB unnamed) in %llu ms (sort and naming %llu, runs %llu, write %llu)",
+               target->what, count, (saved_pages * SWITCH_PREFETCH_LIST_PAGE) >> 20, cx_mib, root_mib, data_mib,
+               from_replay, unnamed_bytes >> 20, switch_prefetch_save_ms(start_abs, end_abs),
+               switch_prefetch_save_ms(start_abs, named_abs), switch_prefetch_save_ms(named_abs, write_abs),
+               switch_prefetch_save_ms(write_abs, end_abs));
     }
 #endif
 }

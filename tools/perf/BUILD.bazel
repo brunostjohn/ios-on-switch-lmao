@@ -8,6 +8,7 @@ lint_files()
 py_library(
     name = "lib",
     srcs = [
+        "compositor.py",
         "cpu.py",
         "dumps.py",
         "gpu.py",
@@ -19,11 +20,19 @@ py_library(
         "pacing.py",
         "perf.py",
         "recfile.py",
+        "relbuf.py",
         "report.py",
+        "ringclocks.py",
+        "ringcpi.py",
+        "ringframes.py",
         "session.py",
+        "shutdown.py",
+        "signposts.py",
         "source.py",
+        "swapstage.py",
         "symbols.py",
         "vm.py",
+        "wakes.py",
         "windows.py",
         "work.py",
     ],
@@ -59,6 +68,41 @@ py_test(
 )
 
 py_test(
+    name = "compositor_test",
+    size = "small",
+    srcs = [
+        "compositor_test.py",
+        "dumps_test.py",
+    ],
+    main = "compositor_test.py",
+    deps = [":lib"],
+)
+
+py_test(
+    name = "relbuf_test",
+    size = "small",
+    srcs = [
+        "compositor_test.py",
+        "dumps_test.py",
+        "relbuf_test.py",
+    ],
+    main = "relbuf_test.py",
+    deps = [":lib"],
+)
+
+py_test(
+    name = "swapstage_test",
+    size = "small",
+    srcs = [
+        "compositor_test.py",
+        "dumps_test.py",
+        "swapstage_test.py",
+    ],
+    main = "swapstage_test.py",
+    deps = [":lib"],
+)
+
+py_test(
     name = "cpu_test",
     size = "small",
     srcs = ["cpu_test.py"],
@@ -69,6 +113,44 @@ py_test(
     name = "pacing_test",
     size = "small",
     srcs = ["pacing_test.py"],
+    deps = [":lib"],
+)
+
+py_test(
+    name = "wakes_test",
+    size = "small",
+    srcs = [
+        "dumps_test.py",
+        "wakes_test.py",
+    ],
+    main = "wakes_test.py",
+    deps = [":lib"],
+)
+
+py_test(
+    name = "ringcpi_test",
+    size = "small",
+    srcs = [
+        "compositor_test.py",
+        "dumps_test.py",
+        "ringcpi_test.py",
+    ],
+    main = "ringcpi_test.py",
+    deps = [":lib"],
+)
+
+py_test(
+    name = "ringframes_test",
+    size = "small",
+    srcs = ["ringframes_test.py"],
+    deps = [":lib"],
+)
+
+py_test(
+    name = "signposts_test",
+    size = "small",
+    srcs = ["signposts_test.py"],
+    data = ["testdata/stall-signposts.ndjson"],
     deps = [":lib"],
 )
 

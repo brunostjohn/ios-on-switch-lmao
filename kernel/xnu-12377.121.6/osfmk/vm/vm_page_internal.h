@@ -1178,6 +1178,73 @@ extern void switch_vm_prefetch_first_use(void *object, uint64_t offset) __attrib
 	(void)__switch_unused_wake;                             \
 	MACRO_END
 
+/*
+ * Switch: the resident set (switch/resident.h). vmp_switch_hot is set under the page queues lock, as vmp_realtime
+ * is, and cleared wherever a page leaves its object: the scan's reclaim, vm_page_free_prepare_queues, a page's
+ * relocation, the secluded grab's steal, and once more where a page reaches the free queue. Declared here as the
+ * prefetch hooks above are: not every unit that includes this has kernel/switch's headers.
+ */
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern bool switch_vm_resident_thread(void);
+extern void switch_vm_resident_marked(void);
+extern void switch_vm_resident_unmarked(void);
+extern bool switch_vm_resident_keep(void);
+extern void switch_vm_resident_stole(void);
+extern bool switch_vm_resident_replay_marks(void);
+#ifndef SWITCH_RESIDENT_COUNTS
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_KPROF) && SWITCH_KPROF
+#define SWITCH_RESIDENT_COUNTS 1
+extern void switch_vm_resident_count_reclaim(bool shared_cache, bool hot, bool with_file);
+extern void switch_vm_resident_count_read_back(bool shared_cache);
+extern void switch_vm_resident_count_pagein(bool evicted_before);
+#else
+#define SWITCH_RESIDENT_COUNTS 0
+#endif
+#endif
+#ifdef __cplusplus
+}
+#endif
+
+#define SWITCH_VM_PAGE_HOT_SET_LOCKED(mem)                      \
+	MACRO_BEGIN                                             \
+	if (!(mem)->vmp_switch_hot) {                           \
+	        (mem)->vmp_switch_hot = TRUE;                   \
+	        switch_vm_resident_marked();                    \
+	}                                                       \
+	MACRO_END
+
+/*
+ * vm_fault_enqueue_page's mark. Inside its own page queues hold when it made one (a new, a speculative or a cleaned
+ * page). A page already on the active or inactive queue has no hold: the lock is tried once and the mark skipped when
+ * it is taken, so the faulting thread never waits behind the page-out scan; a later fault on the page tries again.
+ * Without it such a page (a font, a framework outside the shared cache, an asset catalogue another process or the
+ * boot's replay read) would join the set only after being evicted and read back once.
+ */
+#define SWITCH_VM_PAGE_HOT_FAULT(mem, queues_locked)            \
+	MACRO_BEGIN                                             \
+	if (__improbable(!(mem)->vmp_switch_hot &&              \
+	    !VM_PAGE_OBJECT(mem)->internal &&                   \
+	    !VM_PAGE_OBJECT(mem)->private &&                    \
+	    switch_vm_resident_thread())) {                     \
+	        if (queues_locked) {                            \
+	                SWITCH_VM_PAGE_HOT_SET_LOCKED(mem);     \
+	        } else if (vm_page_trylockspin_queues()) {      \
+	                SWITCH_VM_PAGE_HOT_SET_LOCKED(mem);     \
+	                vm_page_unlock_queues();                \
+	        }                                               \
+	}                                                       \
+	MACRO_END
+
+#define SWITCH_VM_PAGE_HOT_CLEAR(mem)                           \
+	MACRO_BEGIN                                             \
+	if (__improbable((mem)->vmp_switch_hot)) {              \
+	        (mem)->vmp_switch_hot = FALSE;                  \
+	        switch_vm_resident_unmarked();                  \
+	}                                                       \
+	MACRO_END
+
 
 #define VM_PAGE_COUNT_AS_PAGEIN(mem)                            \
 	MACRO_BEGIN                                             \

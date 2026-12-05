@@ -164,7 +164,7 @@ int switch_native_scanout_pitch(OSObject *, SwitchNativeScanout *scanout)
     if (!pitchAnswers.empty())
         pitchAnswers.erase(pitchAnswers.begin());
     if (!answer)
-        scanout->lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
+        scanout->lease.lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
     return answer;
 }
 
@@ -270,7 +270,7 @@ TEST_F(SourceReady, ABusyWriterIsWatchedNotSleptOn)
     display.sourceReadySource->run();
     ASSERT_EQ(display.finished.size(), 1u);
     EXPECT_EQ(display.finished[0], 0);
-    EXPECT_NE(display.sourceWait->read.lease, nullptr);
+    EXPECT_TRUE(display.sourceWait->read.lease);
     EXPECT_EQ(display.sourceReady, nullptr);
     EXPECT_EQ(watches[0]->references, 0u);
 }

@@ -647,3 +647,35 @@ TEST_F(ResourceSet, TheJobsLineSplitsLockPhasesAndSeparatesCompositorJobs)
 		  std::string::npos)
 		<< line;
 }
+
+TEST_F(ResourceSet, RetireDetachesMirrorWaitsForSubmitterAndKeepsSetAliveUntilPut)
+{
+	auto *member = backing();
+	uint32_t mirror = 0;
+	switch_gpu_resource_set *set = nullptr;
+	ASSERT_EQ(switch_gpu_set_create(&mirror, &set), 0);
+	ASSERT_NE(set, nullptr);
+	uint32_t generation = 0;
+	switch_gpu_set_member list = {member, kWrite, 0};
+	ASSERT_EQ(switch_gpu_set_attach(set, &list, 1, &generation, nullptr), 0);
+	ASSERT_EQ(switch_gpu_set_enter_slot(set, 0, generation), 1);
+
+	switch_gpu_set_retain(set);
+	switch_gpu_set_detach_mirror(set);
+	EXPECT_EQ(switch_gpu_set_enter_slot(set, 1, generation), 0);
+	const uint32_t mirrorAfterDetach = mirror;
+
+	auto retiring = std::async(std::launch::async, [&] {
+		switch_gpu_set_retire(set);
+	});
+	EXPECT_EQ(retiring.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+	switch_gpu_set_leave_slot(set, 0);
+	ASSERT_EQ(retiring.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+	retiring.get();
+
+	EXPECT_EQ(switch_gpu_backing_set(member), nullptr);
+	EXPECT_EQ(mirror, mirrorAfterDetach);
+	switch_gpu_set_put(set);
+	switch_gpu_set_put(set);
+	switch_gpu_backing_release(member);
+}

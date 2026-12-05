@@ -191,6 +191,7 @@ int main(int argc, char **argv)
                 rec.pipeline.keyHash = keyHash;
                 rec.pipeline.flags |= gm20b::PipelineVariantRecord;
             }
+            rec.pipeline.flags |= recordcompare::linkerMarks(key);
             ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
             if (outcome == gm20b::CompileOutcome::Made && !direct.storageRefusal().empty())
                 printf("BARRIER FORM (%s): %s\n", direct.storageRefusal().c_str(), key.substr(0, 160).c_str());

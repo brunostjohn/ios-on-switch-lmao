@@ -251,5 +251,12 @@ TEST(SdPipeline, FlushPendingWaitDoesNotSpinOnBlockedLowerTierWork)
     EXPECT_TRUE(switchSdHasFlushWork(false, true, 0, 0, 4));
     EXPECT_FALSE(switchSdHasFlushWork(false, true, 2, 1, 4));
     EXPECT_TRUE(switchSdHasFlushWork(false, true, 2, 4, 4));
+
+    // Interleaved Tier-0 reads yield the card once an async CMD49 flush passes kSwitchSdFlushReadLimitNs.
+    const uint64_t began = 100000000ULL;
+    EXPECT_TRUE(switchSdAllowFlushReads(began, began));
+    EXPECT_TRUE(switchSdAllowFlushReads(began + kSwitchSdFlushReadLimitNs - 1, began));
+    EXPECT_FALSE(switchSdAllowFlushReads(began + kSwitchSdFlushReadLimitNs, began));
+    EXPECT_FALSE(switchSdAllowFlushReads(began + 2 * kSwitchSdFlushReadLimitNs, began));
 }
 }  // namespace

@@ -225,6 +225,7 @@ struct proc {
     bool platform = true;
     int64_t p_textoff = 0;
     bool persona = true;
+    char p_comm[17] = "";
 };
 
 using proc_t = proc *;
@@ -286,6 +287,13 @@ bool IOTaskHasEntitlement(proc_t p, const char *name)
 #include "bootstrap_persona_caller.h"
 #include "bootstrap_service_caller.h"
 
+bool gpu_addon_allowed;
+
+bool switch_gpu_addon_access(vnode_t, int mode)
+{
+    return gpu_addon_allowed && !(mode & (FWRITE | O_TRUNC | O_APPEND));
+}
+
 bool switch_bootstrap_access(vnode_t, int)
 {
     return false;
@@ -332,6 +340,7 @@ protected:
         alias.target = SWITCH_BOOTSTRAP_ROOT;
         launcher.blob = &native;
         current = {&launcher};
+        gpu_addon_allowed = false;
         switch_bootstrap_root = &root;
         switch_bootstrap_data = &mount;
         switch_bootstrap_root_id = root.id;
@@ -654,6 +663,72 @@ TEST_F(BootstrapApps, InactiveOrOffVolumeFastPathsSkipPathAllocation)
     EXPECT_FALSE(switch_bootstrap_app_preflight(&data, "/var/jb/Applications/Example.app/Info.plist", 43));
     EXPECT_EQ(preflight(&current, &executable), 0u);
     EXPECT_EQ(zalloc_calls, 0);
+}
+
+TEST_F(BootstrapApps, LogdHelperGetsReadOnlyBootstrapAccessWithoutWeakeningOtherServices)
+{
+    vnode usr{&mount, 13, root.id, SWITCH_BOOTSTRAP_ROOT "/usr"};
+    vnode lib{&mount, 14, usr.id, SWITCH_BOOTSTRAP_ROOT "/usr/lib"};
+    vnode ellekit{&mount, 15, lib.id, SWITCH_BOOTSTRAP_ROOT "/usr/lib/ellekit"};
+    vnode injector{&mount, 16, ellekit.id, SWITCH_BOOTSTRAP_ROOT "/usr/lib/ellekit/libinjector.dylib"};
+    injector.directory = false;
+    mount.nodes.insert(mount.nodes.end(), {&usr, &lib, &ellekit, &injector});
+
+    EXPECT_FALSE(switch_bootstrap_app_access(&injector, FREAD));
+    EXPECT_FALSE(switch_bootstrap_app_lookup(&ellekit, "libinjector.dylib", 17));
+    EXPECT_FALSE(
+        switch_bootstrap_app_preflight(&data, SWITCH_BOOTSTRAP_ROOT "/usr/lib/ellekit/libinjector.dylib",
+                                       std::strlen(SWITCH_BOOTSTRAP_ROOT "/usr/lib/ellekit/libinjector.dylib")));
+
+    std::strcpy(current.p_comm, "logd_helper");
+    EXPECT_FALSE(switch_bootstrap_app_access(&injector, FREAD));
+
+    launcher.path = "/usr/libexec/logd_helper";
+    EXPECT_TRUE(switch_bootstrap_app_access(&injector, FREAD));
+    EXPECT_TRUE(switch_bootstrap_read_access(&injector, FREAD));
+    for (int mode : {FWRITE, FREAD | FWRITE, O_TRUNC, O_APPEND, FEXEC})
+        EXPECT_FALSE(switch_bootstrap_app_access(&injector, mode));
+
+    for (const char *path : {
+             SWITCH_BOOTSTRAP_ROOT "/usr/lib/ellekit/libinjector.dylib",
+             "/var/Switch/bootstrap/TEST/root/usr/lib/ellekit/libinjector.dylib",
+             "/var/jb/usr/lib/ellekit/libinjector.dylib",
+             "/private/var/jb/usr/lib/ellekit/libinjector.dylib",
+         }) {
+        EXPECT_TRUE(switch_bootstrap_app_preflight(&data, path, std::strlen(path))) << path;
+    }
+    EXPECT_TRUE(switch_bootstrap_app_lookup(&root, "usr", 3));
+    EXPECT_TRUE(switch_bootstrap_app_lookup(&ellekit, "libinjector.dylib", 17));
+    EXPECT_TRUE(switch_bootstrap_app_preflight(&ellekit, "libinjector.dylib", 17));
+
+    for (const char *bad : {
+             SWITCH_BOOTSTRAP_ROOT "/../outside",
+             "/var/jb/usr/../etc/passwd",
+             "/var/jb//usr/lib/ellekit/libinjector.dylib",
+             "/private/var/mobile/Library/Preferences/com.apple.foo.plist",
+         }) {
+        EXPECT_FALSE(switch_bootstrap_app_preflight(&data, bad, std::strlen(bad))) << bad;
+    }
+
+    vnode outside{&mount, 17, data.id, "/private/var/mobile/secret"};
+    outside.directory = false;
+    mount.nodes.push_back(&outside);
+    EXPECT_FALSE(switch_bootstrap_app_access(&outside, FREAD));
+
+    native.csb_reconstituted = 2;
+    EXPECT_FALSE(switch_bootstrap_app_access(&injector, FREAD));
+    native.csb_reconstituted = 0;
+
+    current.platform = false;
+    EXPECT_FALSE(switch_bootstrap_app_access(&injector, FREAD));
+    current.platform = true;
+
+    vnode bind_addon{&system, 18, 1, "/System/Library/Extensions/TegraGM20BMetal.pack/pack.bin"};
+    bind_addon.directory = false;
+    gpu_addon_allowed = true;
+    EXPECT_TRUE(switch_bootstrap_read_access(&bind_addon, FREAD));
+    EXPECT_FALSE(switch_bootstrap_read_access(&bind_addon, FWRITE));
+    EXPECT_FALSE(switch_bootstrap_read_access(&bind_addon, FREAD | O_TRUNC));
 }
 }
 

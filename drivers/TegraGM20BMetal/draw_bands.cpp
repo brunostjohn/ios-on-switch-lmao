@@ -19,6 +19,8 @@ static uint64_t hostNowNs()
 
 uint64_t RenderEncoder::drawUnits(uint32_t instances) const
 {
+    if (__builtin_expect(instances == 1 && emitted_->samplePasses == 1, 1))
+        return drawPixels_;
     return laneWork(laneWork(drawPixels_, instances), emitted_->samplePasses);
 }
 
@@ -58,6 +60,7 @@ void RenderEncoder::noteCandidate(uint64_t units, uint32_t bands)
 {
     if (passDraws_ != 1 || dev_->compositorClass())
         return;
+    coldDirty_ |= kColdCandidate;
     candidate_ = {&emitted_->bandRate,
                   units,
                   0,
@@ -76,13 +79,11 @@ void RenderEncoder::notePrice(uint64_t units, BandGrid, uint32_t) const
     const bool learned = pl.bandRate.psPerUnit.load(std::memory_order_relaxed) != 0;
     (learned ? cb_->counts_.pricedLearned : cb_->counts_.pricedStatic)++;
 }
-#endif
 
 // At the pass's end, `drained` where its draws' writes are out of the tiled cache: whether its one draw is measured, its
 // stamps' slot taken. Release builds emit no PTIMER stamps and instead rely on static heuristics + lazy host timing.
 bool RenderEncoder::measurePass(bool drained)
 {
-#if SWITCH_METAL_DIAGNOSTICS
     if (!drained || passDraws_ != 1 || !candidate_.rate || cb_->timings.size() >= kMeasuredPerCommandBuffer ||
         !measure(*candidate_.rate, candidate_.units))
         return false;
@@ -92,11 +93,8 @@ bool RenderEncoder::measurePass(bool drained)
     candidate_.payload = n + 1 ? n + 1 : 1;
     cb_->timings.push_back(candidate_);
     return true;
-#else
-    (void)drained;
-    return false;
-#endif
 }
+#endif
 
 #if !SWITCH_METAL_DIAGNOSTICS
 void RenderEncoder::noteReleaseDraw(uint64_t units, uint32_t bands)

@@ -40,6 +40,9 @@ void copyLine(switchperf::LineTaken *to, const switchperf::LineTaken *from)
     to->efficiencySum = get(&from->efficiencySum);
     to->topOneCore = get(&from->topOneCore);
     to->topEfficiency = get(&from->topEfficiency);
+    to->sfiWindows = get(&from->sfiWindows);
+    to->sfiTransitions = get(&from->sfiTransitions);
+    to->rungWindows = get(&from->rungWindows);
     to->ups = get(&from->ups);
     to->downs = get(&from->downs);
     to->jumps = get(&from->jumps);
@@ -63,7 +66,7 @@ uint32_t boostsSince(unsigned source, uint32_t now)
 #endif
 }  // namespace
 
-void switchperf::lineWindow(LineStats *stats, const WindowBusy &busy, uint32_t upPermille)
+void switchperf::lineWindow(LineStats *stats, const WindowBusy &busy, uint32_t upPermille, bool sfiActive, bool rung)
 {
 #if SWITCH_STATS_POWER
     ++stats->windows;
@@ -79,10 +82,20 @@ void switchperf::lineWindow(LineStats *stats, const WindowBusy &busy, uint32_t u
         if (busy.all - busy.efficiency < upPermille)
             ++stats->topEfficiency;
     }
+    if (sfiActive)
+        ++stats->sfiWindows;
+    if (rung)
+        ++stats->rungWindows;
+    if (sfiActive != stats->sfiActive) {
+        ++stats->sfiTransitions;
+        stats->sfiActive = sfiActive;
+    }
 #else
     (void)stats;
     (void)busy;
     (void)upPermille;
+    (void)sfiActive;
+    (void)rung;
 #endif
 }
 
@@ -113,6 +126,9 @@ void switchperf::linePublish(LineStats *stats, switch_gov *gov, uint64_t now)
     put(&gLine.efficiencySum, stats->efficiencySum);
     put(&gLine.topOneCore, stats->topOneCore);
     put(&gLine.topEfficiency, stats->topEfficiency);
+    put(&gLine.sfiWindows, stats->sfiWindows);
+    put(&gLine.sfiTransitions, stats->sfiTransitions);
+    put(&gLine.rungWindows, stats->rungWindows);
     put(&gLine.ups, gov->ups);
     put(&gLine.downs, gov->downs);
     put(&gLine.jumps, gov->jumps);
@@ -125,7 +141,9 @@ void switchperf::linePublish(LineStats *stats, switch_gov *gov, uint64_t now)
     put(&gLine.hi, gov->hi);
     put(&gLine.boot, now < __atomic_load_n(&gBootUntil, __ATOMIC_RELAXED));
     gov->ups = gov->downs = gov->jumps = gov->boosted = gov->clamped = 0;
+    const bool sfiActive = stats->sfiActive;
     *stats = {};
+    stats->sfiActive = sfiActive;
 #else
     (void)gov;
 #endif
@@ -215,6 +233,14 @@ void switchperf::lineFormat(const LineTaken &taken, unsigned index, char *line, 
     if (n < len) {
         n += static_cast<size_t>(snprintf(line + n, len - n, "; owner wakes: tick %u, touch %u, frame %u, launch %u",
                                           taken.wakes, touchWakes, frameWakes, launchWakes));
+    }
+    if (n < len) {
+        n += static_cast<size_t>(snprintf(line + n, len - n, "; sfi %u/%u windows (%u transitions)", taken.sfiWindows,
+                                          taken.windows, taken.sfiTransitions));
+    }
+    if (n < len && in.rung != in.top) {
+        n += static_cast<size_t>(snprintf(line + n, len - n, "; %u MHz rung %u/%u windows", in.khz[in.rung] / 1000,
+                                          taken.rungWindows, taken.windows));
     }
     bool external = false;
     const int ma = switch_battery_avg_ma(&external);

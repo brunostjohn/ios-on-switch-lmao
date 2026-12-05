@@ -137,7 +137,7 @@ void planeHoldScanoutBacking(unsigned k, switch_gpu_backing *backing)
 int planeSlotFor(IOMemoryDescriptor *memory, uint64_t low, uint64_t high, bool clean, OSObject *surface = nullptr,
                  bool tiled = false)
 {
-    if (!memory || !memory->metaCast("IOMemoryDescriptor") || high <= low || high - low > kPlaneSlotSpan)
+    if (!memory || !switch_is_memory_descriptor(memory) || high <= low || high - low > kPlaneSlotSpan)
         return -1;
     const uint64_t pages = (memory->getLength() + 4095) & ~4095ULL;
     const uint64_t end = high < pages ? high : pages;
@@ -165,7 +165,7 @@ int planeSlotFor(IOMemoryDescriptor *memory, uint64_t low, uint64_t high, bool c
                     return -1;
                 }
             }
-            if (first && tegra_gm20b_surface_compressed(first & ~0xfffULL) != 0) {
+            if (first && planeSlotCompressed(planeSlots[k].layout, first)) {
                 if (!planeSlotBusy(int(k)))
                     planeDropSlot(k);
                 return -1;
@@ -209,7 +209,9 @@ int planeSlotFor(IOMemoryDescriptor *memory, uint64_t low, uint64_t high, bool c
             segRem -= 4096;
             at += 4096;
         }
+        lockDomain();
         ok = ok && probeDomain.map(slot.iova + (from - low), batch, n, false);
+        unlockDomain();
         if (ok && clean && n)
             switch_dcache_hw_pages(SWITCH_DCACHE_CLEAN, batch, n);
     }
@@ -233,7 +235,9 @@ int planeSlotFor(IOMemoryDescriptor *memory, uint64_t low, uint64_t high, bool c
     slot.used = ++planeSlotUses;
     slot.idleFrames = 0;
     slot.tiled = tiled;
+    lockDomain();
     cleanDomainFresh();
+    unlockDomain();
     int held = 0;
     if (first) {
         if (auto *backing = switch_gpu_backing_find_pa(first & ~0xfffULL)) {
@@ -242,7 +246,7 @@ int planeSlotFor(IOMemoryDescriptor *memory, uint64_t low, uint64_t high, bool c
         }
     }
     slot.layout = first ? tegra_gm20b_surface_hold(first & ~0xfffULL, &held) : nullptr;
-    const bool compressed = first && tegra_gm20b_surface_compressed(first & ~0xfffULL) != 0;
+    const bool compressed = first && planeSlotCompressed(slot.layout, first);
     if ((slot.layout && (held != 0) != tiled) || compressed) {
         planeDropSlot(static_cast<unsigned>(k));
         return -1;
@@ -250,6 +254,16 @@ int planeSlotFor(IOMemoryDescriptor *memory, uint64_t low, uint64_t high, bool c
     if (stats)
         ++stPlaneMaps;
     return k;
+}
+
+static bool planeSlotCompressed(const void *hold, addr64_t first)
+{
+    if (hold) {
+        int compressed = 0;
+        if (tegra_gm20b_surface_held_info(hold, nullptr, &compressed) >= 0)
+            return compressed != 0;
+    }
+    return tegra_gm20b_surface_compressed(first & ~0xfffULL) != 0;
 }
 
 void planeDropSlot(unsigned k)
@@ -260,8 +274,10 @@ void planeDropSlot(unsigned k)
     if (slot.mappedAllocation)
         planeForgets.publish(k, 0);
     if (slot.iova) {
+        lockDomain();
         probeDomain.unmap(slot.iova, static_cast<uint32_t>((slot.high - slot.low) / 4096));
         cleanDomainGranules();
+        unlockDomain();
         planeSpace.release(slot.iova, slot.high - slot.low);
         if (slot.layout)
             tegra_gm20b_surface_unhold(slot.layout);

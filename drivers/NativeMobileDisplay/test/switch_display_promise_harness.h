@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "../SwitchSwapStage.h"
+
 #include "../../TegraDisplayFlip/TegraScanoutCopy.h"
 #include "../../TegraDisplayFlip/TegraScanoutRing.h"
 #include "../../TegraGM20B/SwitchGpuBacking.h"
@@ -283,7 +285,7 @@ struct Display : OSObject {
     TegraScanoutRing ring;
     DirectSlot slots[kSlots]{};
     SwitchNativeScanout reads[kSlots]{};
-    std::array<uint64_t, TegraScanoutRing::kMaxEntries> entrySeq{}, entryPendingSeq{};
+    std::array<uint64_t, TegraScanoutRing::kMaxEntries> entrySeq{}, entryPendingSeq{}, entryShownAt{};
     std::array<bool, TegraScanoutRing::kMaxEntries> entryPlaneSet{};
     std::array<Plane, TegraScanoutRing::kMaxEntries> entryPlane{};
     std::array<Mark, TegraScanoutRing::kMaxEntries> marks{};
@@ -384,7 +386,7 @@ struct Display : OSObject {
         return nullptr;
     }
 
-    bool retireSwap(const OriginalLegacySwapRequest *request, bool)
+    bool retireSwap(const OriginalLegacySwapRequest *request, bool, uint64_t = 0)
     {
         if (request != pendingSwapRequest())
             throw std::runtime_error("out-of-order retirement");
@@ -765,6 +767,18 @@ struct Display : OSObject {
 #define KDBG(...)
 #include "../SwitchDirectVisibleDisplay.h"
 #include "../SwitchUnshownSource.h"
+
+    void publishDirectSlotPins()
+    {}
+
+    void observeLatchedSeq(uint64_t, uint64_t)
+    {}
+
+    bool planeBlocksUiReplace() const
+    {
+        return false;
+    }
+
 #include "../SwitchScanoutStart.h"
 #include "../SwitchCompletionFlipDisplay.h"
 #include "../SwitchCompletionFlipFilter.h"

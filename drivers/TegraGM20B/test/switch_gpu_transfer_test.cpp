@@ -407,3 +407,29 @@ TEST_F(Transfer, ASecondDescriptorExtentIsRefusedWithoutDroppingTheFirstReservat
 	switch_gpu_backing_release(one);
 	switch_gpu_backing_release(two);
 }
+
+// The display enters and leaves a surface's CPU section around every swap's snapshot, so the association adopt makes
+// and idle removes comes and goes every swap: idle keeps the removed one for the next adopt.
+TEST_F(Transfer, ACpuSectionEveryFrameReusesItsAssociation)
+{
+	struct Allocations {
+		~Allocations()
+		{
+			failAllocation() = false;
+		}
+	} allocations;
+
+	auto *backing = make();
+	++descriptorUsers;
+	ASSERT_EQ(switch_gpu_surface_adopt(&descriptorUsers, backing), 0);
+	switch_gpu_surface_finish(&descriptorUsers);
+	failAllocation() = true;
+	for (int frame = 0; frame < 3; ++frame) {
+		++descriptorUsers;
+		ASSERT_EQ(switch_gpu_surface_adopt(&descriptorUsers, backing), 0)
+			<< "frame " << frame << " allocated its association";
+		switch_gpu_surface_finish(&descriptorUsers);
+	}
+	failAllocation() = false;
+	switch_gpu_backing_release(backing);
+}

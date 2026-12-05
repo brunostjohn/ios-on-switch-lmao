@@ -14,6 +14,31 @@ const PassUses &RenderEncoder::passUses()
     uses.vertexSamples = vertexSamples_;
     uses.areaWidth = areaW_;
     uses.areaHeight = areaH_;
+    if (__builtin_expect(pass_.count == 1 && !pass_.depthStencil.texture && !shadowMask_ && !memorylessMask_ &&
+                             !separate_.depth && !separate_.stencil && !cb_->passBufferWrites_ && !passShaderWrites_ &&
+                             !uses.shaderWrites && uses.known,
+                         1)) {
+        uses.depthStencil = false;
+        if (const Texture *t = pass_.color[0].texture) {
+            HazardImage image = hazardImage(*t);
+            const Texture *owner = pass_.color[0].image ? pass_.color[0].image : t;
+            if (__builtin_expect(owner->chain && owner->layers == 1 && owner->depth == 1, 0)) {
+                const uint32_t level = pass_.color[0].level;
+                if (const uint64_t span = mipLevelRangeBytes(owner->chain->layout, level, 1)) {
+                    image.va = owner->chain->va + owner->chain->layout.level[level].offset;
+                    image.bytes = span;
+                }
+            } else if (__builtin_expect(t->view && t->blockLinear && !t->span.bytes && uses.hasColorWriteBytes &&
+                                            uses.colorWriteBytes[0] && uses.colorWriteBytes[0] < image.bytes,
+                                        0)) {
+                image.bytes = uses.colorWriteBytes[0];
+            }
+            if (__builtin_expect(pass_.storageMask & 1u, 0))
+                image.plain = false;
+            uses.write(image);
+        }
+        return uses;
+    }
     uses.depthStencil = pass_.depthStencil.texture != nullptr;
     if (pass_.depthStencil.texture)
         uses.depth = hazardImage(*pass_.depthStencil.texture);
@@ -52,9 +77,15 @@ PassForm RenderEncoder::passRule(BarrierEngine before, const PassUses &uses) con
 {
     if (before != BarrierEngine::ThreeD)
         return PassForm::Today;
-    if (passesIndependent(cb_->scratch_->chain, uses))
+    switch (passBarrierResult(cb_->scratch_->chain, uses)) {
+    case PassBarrier::Independent:
         return PassForm::None;
-    return pixelBarrierHolds(cb_->scratch_->chain, uses) ? PassForm::PixelOrdered : PassForm::Today;
+    case PassBarrier::PixelOrdered:
+        return PassForm::PixelOrdered;
+    case PassBarrier::Drain:
+        return PassForm::Today;
+    }
+    return PassForm::Today;
 }
 
 }  // namespace gm20b

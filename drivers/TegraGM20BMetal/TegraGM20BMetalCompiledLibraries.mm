@@ -295,6 +295,39 @@ std::string specializationCacheKey(const gm20b::AirHash &air, const std::string 
     }
     return key;
 }
+
+struct CompiledFlight {
+    bool done = false;
+    std::shared_ptr<gm20b::LibrarySource> source;
+    gm20b::MetallibFunctions functions;
+    std::map<std::string, gm20b::AirHash> airHashes;
+    MTLLibraryError errorCode = MTLLibraryErrorInternal;
+    std::string failure;
+};
+
+struct CompiledInFlight {
+    gm20b::PiMutex lock;
+    gm20b::PiCondVar ready;
+    std::map<CompiledLibraryKey, std::shared_ptr<CompiledFlight>> active;
+};
+
+CompiledInFlight &compiledInFlight()
+{
+    static CompiledInFlight *flights = new CompiledInFlight;
+    return *flights;
+}
+
+SwitchMetalLibrary *wrapCompiledEntry(id device, const std::shared_ptr<gm20b::LibrarySource> &source,
+                                      const gm20b::MetallibFunctions &functions,
+                                      const std::map<std::string, gm20b::AirHash> &airHashes)
+{
+    SwitchMetalLibrary *library = [SwitchMetalLibrary new];
+    library->_device = device;
+    library->_source = source;
+    library->_functions = functions;
+    library->_airHashes = airHashes;
+    return library;
+}
 }  // namespace
 
 static id<MTLLibrary> compiled(id device, uint32_t type, const std::string &request, const char *what, NSError **error)
@@ -305,6 +338,71 @@ static id<MTLLibrary> compiled(id device, uint32_t type, const std::string &requ
             *error = nil;
         return (id<MTLLibrary>)cached;
     }
+
+    CompiledInFlight &inFlight = compiledInFlight();
+    std::shared_ptr<CompiledFlight> flight;
+    bool leader = false;
+    {
+        std::unique_lock<gm20b::PiMutex> l(inFlight.lock);
+        if (SwitchMetalLibrary *cached = compiledLibraryCache().find(device, cacheKey)) {
+            if (error)
+                *error = nil;
+            return (id<MTLLibrary>)cached;
+        }
+        auto [it, inserted] = inFlight.active.try_emplace(cacheKey);
+        if (inserted) {
+            it->second = std::make_shared<CompiledFlight>();
+            leader = true;
+        }
+        flight = it->second;
+        if (!leader) {
+            inFlight.ready.wait(l, [&] {
+                return flight->done;
+            });
+            if (flight->source) {
+                if (error)
+                    *error = nil;
+                return (id<MTLLibrary>)wrapCompiledEntry(device, flight->source, flight->functions, flight->airHashes);
+            }
+            return failed(flight->errorCode, flight->failure, error);
+        }
+    }
+
+    struct FlightGuard {
+        CompiledInFlight &table;
+        CompiledLibraryKey key;
+        std::shared_ptr<CompiledFlight> flight;
+        bool published = false;
+
+        ~FlightGuard()
+        {
+            if (published)
+                return;
+            std::lock_guard<gm20b::PiMutex> l(table.lock);
+            flight->done = true;
+            if (flight->failure.empty())
+                flight->failure = "library compilation interrupted";
+            table.active.erase(key);
+            table.ready.notify_all();
+        }
+    } guard{inFlight, cacheKey, flight};
+
+    auto finishFlight = [&](SwitchMetalLibrary *library, MTLLibraryError code, const std::string &msg) {
+        std::lock_guard<gm20b::PiMutex> l(inFlight.lock);
+        if (library && library->_source) {
+            flight->source = library->_source;
+            flight->functions = library->_functions;
+            flight->airHashes = library->_airHashes;
+        } else {
+            flight->errorCode = code;
+            flight->failure = msg;
+        }
+        flight->done = true;
+        inFlight.active.erase(cacheKey);
+        guard.published = true;
+        inFlight.ready.notify_all();
+    };
+
 #if SWITCH_METAL_STATS
     const uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #endif
@@ -314,7 +412,9 @@ static id<MTLLibrary> compiled(id device, uint32_t type, const std::string &requ
     if (!gRM->completion || !gRM->completion->library(type, request, made, failure, refused)) {
         os_log_error(gm20bLog(), "SwitchMetal: %{public}s: %{public}s not made: %{public}.600s", getprogname(), what,
                      failure.c_str());
-        return failed(refused ? MTLLibraryErrorCompileFailure : MTLLibraryErrorInternal, failure, error);
+        const MTLLibraryError code = refused ? MTLLibraryErrorCompileFailure : MTLLibraryErrorInternal;
+        finishFlight(nil, code, failure);
+        return failed(code, failure, error);
     }
     auto *metallib = new std::string(std::move(made.metallib));
     NSData *bytes = [[NSData alloc] initWithBytesNoCopy:metallib->data()
@@ -323,10 +423,13 @@ static id<MTLLibrary> compiled(id device, uint32_t type, const std::string &requ
                                                 delete metallib;
                                             }];
     SwitchMetalLibrary *library = readLibrary(device, nil, bytes);
-    if (!library)
-        return failed(MTLLibraryErrorInternal,
-                      std::string("the shader compiler's ") + what + " is no metallib Metal loads", error);
+    if (!library) {
+        const std::string msg = std::string("the shader compiler's ") + what + " is no metallib Metal loads";
+        finishFlight(nil, MTLLibraryErrorInternal, msg);
+        return failed(MTLLibraryErrorInternal, msg, error);
+    }
     compiledLibraryCache().put(cacheKey, library);
+    finishFlight(library, MTLLibraryErrorInternal, {});
 #if SWITCH_METAL_STATS
     os_log(gm20bLog(), "SwitchMetal: %{public}s: %{public}s made by the shader compiler in %llu ms", getprogname(),
            what, (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began) / 1000000));

@@ -95,6 +95,14 @@ class RenderBox27(unittest.TestCase):
         planar_normal = with_word(planar_mpy, 1, 0x00020000)  # normal: RGBA8Unorm stand-in clamps source alpha
         self.assertEqual(self.classify(IMAGE, planar_normal, PLANAR), (2, ''))
 
+    def test_luma_modes_take_dso_and_lso_on_unorm8_only(self):
+        eight_bit_mpy = '470411000000190050f8000021000000'
+        planar_mpy = with_word(with_word(MULTIPLY, 2, 0x0000FA1E), 3, 0x21)
+        for mode_word, prog in ((45 << 16, 'dso'), (46 << 16, 'lso')):
+            self.assertEqual(self.classify(IMAGE, with_word(eight_bit_mpy, 1, mode_word), EIGHT_BIT), (3, prog))
+            self.assertEqual(self.classify(IMAGE, with_word(planar_mpy, 1, mode_word), PLANAR), (3, prog))
+            self.assertEqual(self.classify(IMAGE, with_word(MULTIPLY, 1, mode_word), FLOAT)[0], 0)
+
     def test_xr_targets_render_through_float_stand_in(self):
         self.assertEqual(self.classify(IMAGE, '4704110000001a0026fa000025000000', XR), (3, 'ovl'))
         xr_normal = with_word(MULTIPLY, 1, 0x00020000)

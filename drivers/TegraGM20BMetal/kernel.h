@@ -130,7 +130,8 @@ public:
 
     bool allocControl(uint64_t bytes, Bo &bo, ControlUse use)
     {
-        return alloc(bytes, true, bo, 0, 0x10000, controlMapping(use) == ControlMapping::Volatile, true);
+        return alloc(bytes, true, bo, 0, 0x10000, controlMapping(use) == ControlMapping::Volatile, true,
+                     controlCpuMapped(use));
     }
 
     // Wires [addr, addr + bytes) of this task (whole pages) and binds them; bo.va/bo.cpu name addr itself.

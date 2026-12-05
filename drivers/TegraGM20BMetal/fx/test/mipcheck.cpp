@@ -226,6 +226,31 @@ static void testTic()
     CHECK(t.maxLevel == 0 && t.maxView == 0, "single-level view %u %u", t.maxLevel, t.maxView);
 }
 
+// A level's view made from the chain's own header is the view laid out from the chain
+static void testLevelView()
+{
+    struct Shape {
+        uint32_t w, h, levels, bpp;
+    };
+
+    for (const Shape &shape :
+         {Shape{776, 24, 10, 4}, Shape{96, 64, 4, 4}, Shape{1920, 1080, 7, 8}, Shape{1, 1, 1, 4}}) {
+        fx::MipChain c;
+        CHECK(fx::mipChainLayout(shape.w, shape.h, shape.levels, shape.bpp, c), "layout %ux%u", shape.w, shape.h);
+        for (const bool srgb : {false, true}) {
+            uint32_t whole[8];
+            fx::mipChainTic(c, 0x12345678000ull, 0x54e24908, srgb, 0, shape.levels, whole);
+            for (uint32_t level = 0; level < shape.levels; level++) {
+                uint32_t laid[8], made[8];
+                fx::mipChainTic(c, 0x12345678000ull, 0x2491d08b, false, level, 1, laid);
+                fx::mipChainLevelView(c, whole, 0x2491d08b, level, made);
+                CHECK(!memcmp(laid, made, sizeof laid), "level %u of %ux%u (%u levels, srgb %d)", level, shape.w,
+                      shape.h, shape.levels, srgb);
+            }
+        }
+    }
+}
+
 // ---- 3. generation through the 2D engine model ----
 struct Run {
     std::vector<uint8_t> pitch, chain;
@@ -556,6 +581,7 @@ int main(int argc, char **argv)
     testLayout(argv[1], 4, 80);
     testLayout(argv[2], 8, 115);
     testTic();
+    testLevelView();
     testGenerate();
     testTeeth();
     testCopy();

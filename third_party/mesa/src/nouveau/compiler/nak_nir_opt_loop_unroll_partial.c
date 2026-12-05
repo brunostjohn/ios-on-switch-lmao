@@ -451,6 +451,12 @@ try_partial_unroll_loop(nir_function_impl *impl, nir_loop *loop)
       bottom_tested ? nir_iadd_imm(&b, iv_init, step) : iv_init;
    nir_def *cont_init =
       build_cont_cond(&b, cont_op, cont_flipped, trip_base, limit);
+   if (bottom_tested && cont_op != nir_op_ine) {
+      bool is_signed = cont_op == nir_op_ilt || cont_op == nir_op_ige;
+      uint32_t extreme = step == 1 ? (is_signed ? 0x7fffffffu : 0xffffffffu)
+                                   : (is_signed ? 0x80000000u : 0x00000000u);
+      cont_init = nir_iand(&b, nir_ine_imm(&b, iv_init, extreme), cont_init);
+   }
    nir_def *dist = step == 1 ? nir_isub(&b, limit, trip_base)
                              : nir_isub(&b, trip_base, limit);
    nir_def *main_trips = nir_iand_imm(&b, dist, ~(unroll_factor - 1u));

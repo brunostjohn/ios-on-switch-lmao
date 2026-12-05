@@ -66,7 +66,7 @@ extern "C" void switch_gpu_backing_describe(switch_gpu_backing *backing, switch_
 }
 
 extern "C" int switch_gpu_backing_export_read(switch_gpu_backing *backing, switch_gpu_backing_token *token,
-                                              switch_gpu_cpu_lease **lease)
+                                              switch_gpu_snapshot_lease *lease)
 {
     EXPECT_EQ(backing, &targetBacking);
     EXPECT_EQ(submissions, 1u);
@@ -74,7 +74,7 @@ extern "C" int switch_gpu_backing_export_read(switch_gpu_backing *backing, switc
     if (exportError)
         return exportError;
     *token = {kFence, 2, SWITCH_GPU_ENGINE_VIC, 11};
-    *lease = &targetLease;
+    *lease = {&targetLease, backing, 0};
     return 0;
 }
 
@@ -144,7 +144,7 @@ protected:
         callbackContext = nullptr;
         uses.clear();
         guards.clear();
-        source.lease = &sourceLease;
+        source.lease.lease = &sourceLease;
         source.view.native = &sourceBacking;
         source.view.logical = &logicalBacking;
         source.view.guard = {&logicalBacking, &sourceGeneration, 1};
@@ -209,7 +209,7 @@ TEST_F(SwitchVICScanoutConvert, PublishesExactNativeDependenciesAndKeepsMapsUnti
     EXPECT_EQ(mappings, 2u);
     EXPECT_EQ(output.view.producer.value, kFence);
     EXPECT_EQ(output.view.producer.engine, uint32_t(SWITCH_GPU_ENGINE_VIC));
-    EXPECT_EQ(output.lease, &targetLease);
+    EXPECT_EQ(output.lease.lease, &targetLease);
     EXPECT_EQ(output.view.layout.planes[0].pitch, 512u);
     EXPECT_EQ(output.view.layout.planes[0].bytes, 32768u);
     EXPECT_EQ(output.allocation.allocation_generation, 4u);
@@ -233,7 +233,7 @@ TEST_F(SwitchVICScanoutConvert, RejectedSubmissionReleasesMapsAndNeverExports)
     EXPECT_EQ(submit(), -16);
     EXPECT_EQ(mappings, 0u);
     EXPECT_EQ(exports, 0u);
-    EXPECT_EQ(output.lease, nullptr);
+    EXPECT_FALSE(output.lease);
 }
 
 TEST_F(SwitchVICScanoutConvert, FailedSnapshotDoesNotReleaseMappingsOfAlreadyAcceptedConversion)
@@ -242,7 +242,7 @@ TEST_F(SwitchVICScanoutConvert, FailedSnapshotDoesNotReleaseMappingsOfAlreadyAcc
     EXPECT_EQ(submit(), -5);
     EXPECT_EQ(mappings, 2u);
     EXPECT_EQ(output.view.native, nullptr);
-    EXPECT_EQ(output.lease, nullptr);
+    EXPECT_FALSE(output.lease);
     finish();
     EXPECT_EQ(mappings, 0u);
 }
@@ -266,9 +266,9 @@ TEST_F(SwitchVICScanoutConvert, RejectsBoundsAndAliasingBeforeMapping)
 
 TEST_F(SwitchVICScanoutConvert, RequiresImmutableInputAndReadyTraits)
 {
-    source.lease = nullptr;
+    source.lease = {};
     EXPECT_EQ(submit(), -22);
-    source.lease = &sourceLease;
+    source.lease.lease = &sourceLease;
     ready = false;
     EXPECT_EQ(submit(), -19);
     ready = true;

@@ -1622,6 +1622,9 @@ fn finish(
         .into());
     }
 
+    if cx.inputs.mask_grid && stage == Stage::Kernel {
+        cx.push.insert(PushField::DispatchRegion);
+    }
     let placement = push::place(stage, &cx.push);
     access::accept_placement(&cx, &placement)?;
 
@@ -1665,9 +1668,6 @@ fn finish(
             m,
         )?;
     }
-    if let Some(u) = &uniformity {
-        m.release(u.ledger_bytes());
-    }
     // A fragment function's group operations run full quads, as Metal runs its helpers.
     simd::full_quads(&mut cx)?;
     let base_req = subgroup::requirement(tier, stage, &p.fields().subgroup);
@@ -1687,10 +1687,22 @@ fn finish(
         },
         ..base_req
     };
+    texture::slice_coop::plan_cooperative(
+        &mut cx,
+        &mut sel.strategy,
+        &mut sel.cross,
+        uniformity.as_ref(),
+        m,
+    )?;
     let dispatch = match stage {
-        Stage::Kernel | Stage::Object | Stage::Mesh => Some(dispatch::plan_kernel(&mut cx, tier)?),
+        Stage::Kernel | Stage::Object | Stage::Mesh => {
+            Some(dispatch::plan_kernel(&mut cx, tier, uniformity.as_ref(), m)?)
+        }
         Stage::Vertex | Stage::Fragment => None,
     };
+    if let Some(u) = &uniformity {
+        m.release(u.ledger_bytes());
+    }
 
     // The instructions the default presence specialization never runs, for the census alone.
     cx.families.texture.absent_arm =
@@ -1742,6 +1754,10 @@ fn finish(
     }
     if dispatch.as_ref().is_some_and(|d| d.folded_groups) {
         estimate.add(dispatch::FOLDED_GROUPS_WORDS);
+    }
+    if let Some(d) = dispatch.as_ref().filter(|d| d.mask_grid) {
+        estimate.add(dispatch::MASK_GRID_WORDS);
+        estimate.add(dispatch::MASK_GUARD_WORDS.saturating_mul(d.masked_guards.len() as u64));
     }
     estimate.add(tessellation::estimate_words(&cx.families.tessellation));
     estimate.add(

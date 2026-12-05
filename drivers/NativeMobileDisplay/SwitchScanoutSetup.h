@@ -32,6 +32,7 @@ void initializeScanout()
 
 void attachScanoutDomain()
 {
+    lockDomain();
     bool ready = probeDomain.init(probeTables.va, probeTables.pa, kProbeTables);
     for (unsigned i = 0; ready && i < ring.buffers; ++i)
         ready = probeDomain.identity(surfaceAddress(static_cast<int>(i)), kNativeBlockBytes, false);
@@ -40,10 +41,12 @@ void attachScanoutDomain()
     ready =
         ready && probeDomain.reserve(kProbeSlot, kSlots * kSlotSpan) && probeDomain.reserve(kPlaneSlot0, kPlaneSpace);
     if (!ready) {
+        unlockDomain();
         IOLog("SwitchDisplay: scanout domain refused: insufficient page tables\n");
         return;
     }
     cleanDomain();
+    unlockDomain();
     char why[160];
     if (tegra_smmu_attach(TEGRA_SMMU_ASID_DISPLAY, probeDomain.ptb(), TEGRA_SMMU_DC_ASID,
                           TEGRA_SMMU_TRANSLATION_ENABLE_0,

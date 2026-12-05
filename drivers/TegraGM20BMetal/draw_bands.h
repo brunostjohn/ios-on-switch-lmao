@@ -53,7 +53,8 @@ constexpr uint64_t kWorkMax = UINT64_MAX / 1000;
 // a x b lane instructions, at most kWorkMax (BatchWork's own product stops at a batch's limit)
 inline uint64_t laneWork(uint64_t a, uint64_t b)
 {
-    return b && a > kWorkMax / b ? kWorkMax : a * b;
+    const __uint128_t p = __uint128_t(a) * __uint128_t(b);
+    return p >= kWorkMax ? kWorkMax : uint64_t(p);
 }
 
 inline uint64_t workNs(uint64_t laneInstructions)

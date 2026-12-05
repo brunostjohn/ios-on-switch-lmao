@@ -42,7 +42,8 @@ uint64_t Device::chunkSize(const std::vector<Chunk> &chunks, uint64_t cap, uint6
         for (const Chunk &ch : chunks)
             if (ch.park == ChunkPark::Live && ch.memory && !ch.dedicated)
                 held += ch.bytes;
-        size = std::clamp(held, cap / kClientFirstShare, cap);
+        const uint64_t first = cap / kClientFirstShare;
+        size = std::clamp(held, first, cap);
     }
     size = std::max(size, need);
     return (size + align - 1) & ~(align - 1);
@@ -101,6 +102,18 @@ uint64_t Device::growChunk(const std::vector<Chunk> &chunks, uint64_t cap, uint6
     return role_ == Role::Client ? chunkSize(chunks, cap, 0, align) : cap;
 }
 
+uint64_t Device::growWatermark(const std::vector<Chunk> &chunks, uint64_t cap, uint64_t align) const
+{
+    if (role_ != Role::Client)
+        return cap;
+    uint64_t largest = 0;
+    for (const Chunk &ch : chunks)
+        if (ch.park == ChunkPark::Live && ch.memory && !ch.dedicated)
+            largest = std::max(largest, ch.bytes);
+    const uint64_t first = (cap / kClientFirstShare + align - 1) & ~(align - 1);
+    return std::clamp(largest, first, cap);
+}
+
 bool Device::growAheadRoom(uint64_t chunk)
 {
     if (role_ != Role::Client)
@@ -152,14 +165,16 @@ void Device::growLoop()
         }
         uint32_t c;
         if (growing_) {
-            bool resident = false;
+            bool resident = false, made = false;
             const uint64_t size = growChunk(chunks_, sizes_.chunk, pageSize());
-            while (!stopping_ && !closing_ &&
+            while (!chunkReleases_.outlived(growAsked_) && !stopping_ && !closing_ &&
                    tryUnparkChunk(l, ChunkVec::Pool, 0, size, false, 0, TegraGM20BSurfaceRead, c, resident, size) &&
                    !resident) {
             }
-            if (!resident && !stopping_ && !closing_)
-                newChunk(size, false, l, c);  // failing, the render thread's next allocation tries itself
+            if (!resident && !chunkReleases_.outlived(growAsked_) && !stopping_ && !closing_)
+                made = newChunk(size, false, l, c);  // failing, the render thread's next allocation tries itself
+            if ((resident || made) && chunkReleases_.outlived(growAsked_))
+                giveBackGrown(chunks_, c, true, l);
             growing_ = false;
         } else {
             // the want stays listed while it is made, so an allocation that finds no room waits for it
@@ -167,18 +182,36 @@ void Device::growLoop()
             const ChunkVec vec = w.chunks == &blChunks_ ? ChunkVec::Bl : ChunkVec::Zeta;
             const uint32_t zetaIndex = vec == ChunkVec::Zeta ? uint32_t(w.chunks - zChunks_) : 0;
             const uint64_t want = chunkSize(*w.chunks, sizes_.blChunk, 0, kBlAlign);
-            bool resident = false;
+            bool resident = false, made = false;
             while (
-                !stopping_ && !closing_ &&
+                !chunkReleases_.outlived(w.asked) && !stopping_ && !closing_ &&
                 tryUnparkChunk(l, vec, zetaIndex, want, false, kBlAlign, TegraGM20BSurfaceWrite, c, resident, want) &&
                 !resident) {
             }
-            if (!resident && !stopping_ && !closing_)
-                newTiledChunk(*w.chunks, w.kind, want, false, l, c);
+            if (!resident && !chunkReleases_.outlived(w.asked) && !stopping_ && !closing_)
+                made = newTiledChunk(*w.chunks, w.kind, want, false, l, c);
+            if ((resident || made) && chunkReleases_.outlived(w.asked))
+                giveBackGrown(*w.chunks, c, false, l);
             tiledWanted_.erase(tiledWanted_.begin());
         }
         grown_.notify_all();
     }
+}
+
+// lock_ held through `l`: the chunk the grower just made or unparked, given back as the release that ran while it was
+// being made gave back the idle ones (it is idle: nothing allocates from it before the grower lets go of lock_)
+void Device::giveBackGrown(std::vector<Chunk> &chunks, uint32_t index, bool shared, std::unique_lock<gm20b::Mutex> &l)
+{
+    Chunk &ch = chunks[index];
+    if (ch.park != ChunkPark::Live || !ch.memory || ch.used)
+        return;
+    if (shared)
+        poolFree_ -= ch.bytes;
+    DeferredFrees deferred(*this);
+    freeChunk(ch, deferred);
+    l.unlock();
+    deferred.flush();
+    l.lock();
 }
 
 bool Device::poolAlloc(std::unique_lock<gm20b::Mutex> &l, uint64_t bytes, Span &s, bool *dirty)
@@ -246,9 +279,11 @@ bool Device::poolAlloc(std::unique_lock<gm20b::Mutex> &l, uint64_t bytes, Span &
                 poolFree_ -= bytes;
                 s = {c, offset, bytes, ch.bo.va + offset, static_cast<uint8_t *>(ch.memory) + offset};
                 const uint64_t next = growChunk(chunks_, sizes_.chunk, pageSize());
-                if (poolFree_ < next && !growing_ && grower_.joinable() &&
+                const uint64_t watermark = growWatermark(chunks_, sizes_.chunk, pageSize());
+                if (poolFree_ < watermark && !growing_ && grower_.joinable() &&
                     growAheadRoom(next)) {  // the next chunk, off this thread
                     growing_ = true;
+                    growAsked_ = chunkReleases_.asked();
                     grow_.notify_one();
                 }
                 return true;
@@ -359,15 +394,24 @@ void Device::freeChunk(Chunk &ch, DeferredFrees &deferred)
     ch = Chunk();
 }
 
-Device::Trimmed Device::trim()
+Device::Trimmed Device::trim(bool dropKept)
 {
     std::vector<ParkCandidate> toPark;
     Trimmed trimmed = {};
+    bool trimTransfers = false;
     {
         DeferredFrees deferred(*this);
         std::lock_guard<gm20b::Mutex> l(lock_);
+        chunkReleases_.releasing();
         retireScrubs(&deferred);
-        trimmed = dropKeptImports(deferred);
+        if (dropKept)
+            trimmed = dropKeptImports(deferred);
+        // before the chunks are looked at, so the chunks the backings and spares held go back with them. The render
+        // server gives back only compressed memory made ahead that no backing holds: its backings are the screen's
+        if (dropKept && role_ == Role::Client)
+            trimBackings(deferred, true);
+        else if (dropKept)
+            compTrim(UINT64_MAX, deferred);
         std::vector<Bo> nativeBos;
         reapNativeSurfaces(nativeBos);
         for (const Bo &bo : nativeBos)
@@ -402,8 +446,18 @@ Device::Trimmed Device::trim()
             freeUnusedWc(wcChunks_);
             freeUnusedWc(volatileWcChunks_);
         }
+        if (!closing_) {
+            ++offLockChunkOps_;
+            trimTransfers = true;
+        }
     }
     finishParkChunks(toPark);
+    if (trimTransfers) {
+        transfers_.trim(k_);
+        std::lock_guard<gm20b::Mutex> l(lock_);
+        if (--offLockChunkOps_ == 0)
+            chunkReady_.notify_all();
+    }
     return trimmed;
 }
 
@@ -505,21 +559,63 @@ Import *Device::makeImport(uint64_t id, void *base, uint64_t bytes, const void *
     return i;
 }
 
-void Device::release(Import *i, DeferredFrees &deferred)
+bool Device::surfaceVolatile(const Import *i)
+{
+    if (!i || !i->id || !i->owner || CFGetTypeID(i->owner) != IOSurfaceGetTypeID())
+        return false;
+    uint32_t state = kIOSurfacePurgeableNonVolatile;
+    return IOSurfaceSetPurgeable(static_cast<IOSurfaceRef>(const_cast<void *>(i->owner)),
+                                 kIOSurfacePurgeableKeepCurrent, &state) == KERN_SUCCESS &&
+           state != kIOSurfacePurgeableNonVolatile;
+}
+
+// Whether anything but the import holds its surface: only then can a texture over it be made again
+static bool heldElsewhere(const Import *i)
+{
+    return CFGetRetainCount(i->owner) > 1;
+}
+
+void Device::release(Import *i, DeferredFrees &deferred, bool dropVolatile)
 {
     if (!i || --i->refs)
         return;
-    if (i->id && i->owner)
+    if (i->id && i->owner && !dropVolatile && !i->noKeep.load(std::memory_order_relaxed) &&
+        (role_ != Role::Client || heldElsewhere(i)))
         keepImport(i, deferred);
     else
         dropImport(i, deferred);
 }
 
+// lock_ held: up to `most` kept imports looked at, from where the last look stopped; each whose surface only it holds
+// goes back. The number given back.
+size_t Device::dropOrphanedKept(DeferredFrees &deferred, size_t most)
+{
+    size_t dropped = 0;
+    for (size_t looked = 0; looked < most && !keptImports_.empty(); looked++) {
+        if (keptSweep_ >= keptImports_.size())
+            keptSweep_ = 0;
+        Import *i = keptImports_[keptSweep_];
+        if (heldElsewhere(i)) {
+            keptSweep_++;
+            continue;
+        }
+        keptImports_.erase(keptImports_.begin() + std::ptrdiff_t(keptSweep_));
+        keptImportBytes_ -= i->bo.bytes;
+        dropImport(i, deferred, true);
+        dropped++;
+    }
+    return dropped;
+}
+
 void Device::keepImport(Import *i, DeferredFrees &deferred)
 {
+    if (role_ == Role::Client)
+        dropOrphanedKept(deferred, kKeptSweep);
+    const size_t maxCount = role_ == Role::RenderServer ? kKeptImports : kClientKeptImports;
+    const uint64_t maxBytes = role_ == Role::RenderServer ? kKeptImportBytes : kClientKeptImportBytes;
     keptImports_.push_back(i);
     keptImportBytes_ += i->bo.bytes;
-    while (keptImports_.size() > kKeptImports || keptImportBytes_ > kKeptImportBytes) {
+    while (keptImports_.size() > maxCount || keptImportBytes_ > maxBytes) {
         Import *oldest = keptImports_.front();
         keptImports_.erase(keptImports_.begin());
         keptImportBytes_ -= oldest->bo.bytes;
@@ -682,9 +778,10 @@ bool Device::tiledAlloc(std::unique_lock<gm20b::Mutex> &l, std::vector<Chunk> &c
                 ch.used += bytes;
                 s = {c, at, bytes, ch.bo.va + at, static_cast<uint8_t *>(ch.memory) + at};
                 const uint64_t next = growChunk(chunks, sizes_.blChunk, kBlAlign);
-                if (grower_.joinable() && !tiledWanted(chunks) && tiledFreeBytes(chunks) < next &&
+                const uint64_t watermark = growWatermark(chunks, sizes_.blChunk, kBlAlign);
+                if (grower_.joinable() && !tiledWanted(chunks) && tiledFreeBytes(chunks) < watermark &&
                     growAheadRoom(next)) {
-                    tiledWanted_.push_back({&chunks, kind});  // the next chunk, off this thread
+                    tiledWanted_.push_back({&chunks, kind, chunkReleases_.asked()});  // the next chunk, off this thread
                     grow_.notify_one();
                 }
                 return true;
@@ -762,22 +859,51 @@ uint64_t Device::blPitchVa(const Span &s)
 {
     if (!s.valid() || s.chunk >= blChunks_.size())
         return 0;
-    Chunk &ch = blChunks_[s.chunk];
-    if (!ch.pitchVa) {
-        const uint64_t va = k_.reserveVa(ch.bytes);
-        if (!va)
-            return 0;
-        if (!k_.bindAlias(ch.bo, va, kPteKindPitch)) {
-            k_.releaseVa(va, ch.bytes);
-            return 0;
+    if (blChunks_[s.chunk].pitchVa)
+        return blChunks_[s.chunk].pitchVa + s.offset;
+    waitUnderLock(lock_, heapReady_, heapWaiters_, [&] {
+        return !pitchVaCreating_.count(s.chunk);
+    });
+    if (s.chunk >= blChunks_.size() || closing_)
+        return 0;
+    if (blChunks_[s.chunk].pitchVa)
+        return blChunks_[s.chunk].pitchVa + s.offset;
+    const Bo bo = blChunks_[s.chunk].bo;
+    const uint64_t bytes = blChunks_[s.chunk].bytes;
+    if (!bo.handle || !bytes)
+        return 0;
+    pitchVaCreating_.insert(s.chunk);
+    ++offLockChunkOps_;
+    uint64_t va = 0;
+    bool ok = false;
+    {
+        ScopedUnlock ul(lock_);
+        va = k_.reserveVa(bytes);
+        if (va) {
+            if (k_.bindAlias(bo, va, kPteKindPitch)) {
+                Bo view = bo;
+                view.va = view.vaBase = va;
+                set_.add(k_, view, TegraGM20BSurfaceWrite);
+                ok = true;
+            } else {
+                k_.releaseVa(va, bytes);
+                va = 0;
+            }
         }
-        ch.pitchVa = va;
-        Bo view = ch.bo;
-        view.va = view.vaBase = va;
-        // the chunk is a set member: the kernel takes no use of its backing, so a job names this binding by the set too
-        set_.add(k_, view, TegraGM20BSurfaceWrite);
     }
-    return ch.pitchVa + s.offset;
+    const bool keep = ok && !closing_ && s.chunk < blChunks_.size() && blChunks_[s.chunk].bo.handle == bo.handle;
+    if (keep)
+        blChunks_[s.chunk].pitchVa = va;
+    else if (ok) {
+        ScopedUnlock ul(lock_);
+        k_.releaseVa(va, bytes);
+    }
+    pitchVaCreating_.erase(s.chunk);
+    if (heapWaiters_)
+        heapReady_.notify_all();
+    if (--offLockChunkOps_ == 0)
+        chunkReady_.notify_all();
+    return keep ? blChunks_[s.chunk].pitchVa + s.offset : 0;
 }
 
 bool Device::createBuffer(uint64_t length, Buffer &b, bool wc, bool hostVisible, bool gpuVolatile, bool zero)
@@ -849,11 +975,31 @@ bool Device::createControlBuffer(uint64_t length, Buffer &buffer)
     buffer = {};
     if (!length)
         length = 16;
-    std::lock_guard<gm20b::Mutex> lock(lock_);
-    Chunk chunk;
-    if (!k_.allocControl(length, chunk.bo, ControlUse::Bytes))
+    std::unique_lock<gm20b::Mutex> lock(lock_);
+    if (closing_)
         return false;
-    set_.add(k_, chunk.bo, TegraGM20BSurfaceRead);
+    Chunk chunk;
+    ++offLockChunkOps_;
+    lock.unlock();
+    const bool made = k_.allocControl(length, chunk.bo, ControlUse::Bytes);
+    if (made)
+        set_.add(k_, chunk.bo, TegraGM20BSurfaceRead);
+    lock.lock();
+    if (!made) {
+        if (--offLockChunkOps_ == 0)
+            chunkReady_.notify_all();
+        return false;
+    }
+    if (closing_) {
+        lock.unlock();
+        k_.free(chunk.bo);
+        lock.lock();
+        if (--offLockChunkOps_ == 0)
+            chunkReady_.notify_all();
+        return false;
+    }
+    if (--offLockChunkOps_ == 0)
+        chunkReady_.notify_all();
     chunk.memory = chunk.bo.cpu;
     chunk.bytes = chunk.used = chunk.bo.bytes;
     chunk.dedicated = true;
@@ -912,12 +1058,8 @@ bool Device::wcPoolAlloc(std::unique_lock<gm20b::Mutex> &l, std::vector<Chunk> &
                     return true;
                 }
             }
-            if (gpuVolatile && !scrubbing_.empty()) {
-                const size_t before = scrubbing_.size();
-                retireScrubs(nullptr);
-                if (scrubbing_.size() != before)
-                    continue;
-            }
+            if (gpuVolatile && retireScrubs(nullptr))
+                continue;
             uint32_t unparked = ~0u;
             bool resident = false;
             if (tryUnparkChunk(l, gpuVolatile ? ChunkVec::VolatileWc : ChunkVec::Wc, 0, bytes, false, 0, memberAccess,
@@ -980,8 +1122,11 @@ void Device::wcPoolFree(std::vector<Chunk> &pool, Span &s, DeferredFrees &deferr
     // A Shared span is zeroed before it is free again (scrubs.cpp), unless its free empties the chunk and the chunk goes
     // back to the kernel below, whose next BoAlloc of the pages comes zeroed
     if (&pool == &volatileWcChunks_ && !ch.dedicated && (ch.used > s.bytes || !otherEmptyChunk(pool, ch))) {
-        scrubWanted_.push_back({s.chunk, s.offset, s.bytes, s.va});
-        scrubDue_.store(true, std::memory_order_relaxed);
+        {
+            std::lock_guard<gm20b::UnfairMutex> sl(scrubLock_);
+            scrubWanted_.push_back({s.chunk, s.offset, s.bytes, s.va});
+            scrubDue_.store(true, std::memory_order_relaxed);
+        }
         s = {};
         return;
     }
@@ -1270,10 +1415,12 @@ bool Device::createSurfaceBuffer(uint64_t id, void *base, uint64_t length, const
 
 void Device::destroyBuffer(Buffer &b)
 {
+    const bool dropVolatile = role_ == Role::Client && b.import && !b.import->noKeep.load(std::memory_order_relaxed) &&
+                              surfaceVolatile(b.import);
     DeferredFrees deferred(*this);
     std::unique_lock<gm20b::Mutex> l(lock_);
     if (b.import)
-        release(b.import, deferred);
+        release(b.import, deferred, dropVolatile);
     if (!b.arena && !b.import && !b.lease && b.span.valid()) {
         const ChunkVec vec = b.wc ? (b.gpuVolatile ? ChunkVec::VolatileWc : ChunkVec::Wc) : ChunkVec::Pool;
         releaseVolatileSpanLocked(l, vec, 0, b.span, b.volatileState, deferred);

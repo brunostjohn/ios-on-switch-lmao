@@ -2,7 +2,7 @@
 # files was made from the IPSW or the device's data (ipsw_free.bzl).
 #
 #   bazel build --config=release //release:assets
-load("@rules_pkg//pkg:mappings.bzl", "REMOVE_BASE_DIRECTORY", "pkg_attributes", "pkg_files")
+load("@rules_pkg//pkg:mappings.bzl", "REMOVE_BASE_DIRECTORY", "pkg_attributes", "pkg_files", "strip_prefix")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_pkg//pkg:zip.bzl", "pkg_zip")
 load("//bazel/lint:defs.bzl", "lint_files")
@@ -10,6 +10,12 @@ load(":ipsw_free.bzl", "ipsw_free")
 load(":ipsw_free_test.bzl", "ipsw_free_tests")
 
 lint_files()
+
+exports_files([
+    "package_linux_appimage.sh",
+    "package_macos_app.sh",
+    "write_release_manifest.py",
+])
 
 pkg_files(
     name = "sd_ini",
@@ -106,12 +112,90 @@ filegroup(
     ],
 )
 
+ipsw_free(
+    name = "installer_kind_assets",
+    src = "//install/catalog:selected_catalog",
+    tags = ["manual"],
+)
+
+ipsw_free(
+    name = "installer_binaries",
+    src = "//install/installer:desktop",
+    tags = ["manual"],
+)
+
+ipsw_free(
+    name = "seed_smoke_binaries",
+    src = "//install/seed:desktop",
+    tags = ["manual"],
+)
+
+pkg_files(
+    name = "appimage_apprun",
+    srcs = ["linux_appimage/AppRun"],
+    attributes = pkg_attributes(mode = "0755"),
+    strip_prefix = strip_prefix.files_only(),
+)
+
+pkg_files(
+    name = "appimage_desktop",
+    srcs = ["linux_appimage/com.brunostjohn.switch.installer.desktop"],
+    strip_prefix = strip_prefix.files_only(),
+)
+
+pkg_files(
+    name = "appimage_icon",
+    srcs = ["//:.github/logo.svg"],
+    renames = {"//:.github/logo.svg": "com.brunostjohn.switch.installer.svg"},
+)
+
+pkg_files(
+    name = "appimage_diricon",
+    srcs = ["//:.github/logo.svg"],
+    renames = {"//:.github/logo.svg": ".DirIcon"},
+)
+
+[
+    (
+        pkg_files(
+            name = "appimage_libs_" + name_arch,
+            srcs = ["@desktop_linux_gnu//:" + repo_arch + "_appimage_libs"],
+            prefix = "usr/lib",
+            strip_prefix = strip_prefix.files_only(),
+        ),
+        pkg_tar(
+            name = "linux_appimage_support_" + name_arch + "_tar",
+            srcs = [
+                ":appimage_apprun",
+                ":appimage_desktop",
+                ":appimage_diricon",
+                ":appimage_icon",
+                ":appimage_libs_" + name_arch,
+            ],
+            out = "linux-appimage-support-" + name_arch + ".tar",
+            tags = ["manual"],
+        ),
+        ipsw_free(
+            name = "linux_appimage_support_" + name_arch,
+            src = ":linux_appimage_support_" + name_arch + "_tar",
+            tags = ["manual"],
+        ),
+    )
+    for name_arch, repo_arch in [
+        ("x86_64", "x86_64"),
+        ("arm64", "aarch64"),
+    ]
+]
+
 ipsw_free_tests(
     name = "ipsw_free_test",
+    bindings = "//kernel:prelink_bindings_12377",
     declassified = [
         "//boot:loader",
         "//boot:loader_constants",
     ],
+    fileset_pins = "//install/prelink:fileset_pins",
     member = "@ipsw//:app_cryptex_trust_cache",
+    prelinked = "//kernel:kernel_12377",
     window = "//boot:kernel_window",
 )

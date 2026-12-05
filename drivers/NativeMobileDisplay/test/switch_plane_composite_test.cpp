@@ -146,11 +146,11 @@ extern "C" void switch_gpu_backing_describe(switch_gpu_backing *backing, switch_
 }
 
 extern "C" int switch_gpu_backing_export_read(switch_gpu_backing *backing, switch_gpu_backing_token *producer,
-                                              switch_gpu_cpu_lease **out)
+                                              switch_gpu_snapshot_lease *out)
 {
     ++exports;
     ++activeLeases;
-    *out = &lease;
+    *out = {&lease, backing, 0};
     *producer = {backing->content + (uint64_t(2) << 32), 1, SWITCH_GPU_ENGINE_VIC, 11};
     return 0;
 }
@@ -370,6 +370,11 @@ struct NativeLegacyDisplay : OSObject {
     void landscapeAbandonWant()
     {}
 
+    bool planeMayReplace() const
+    {
+        return true;
+    }
+
 #include "../SwitchDisplayBandwidthDisplay.h"
 #include "../SwitchOverlayRegisters.h"
 #include "../SwitchPlaneAdmissionDrop.h"
@@ -419,7 +424,7 @@ void capture(Display &display, unsigned slot, uint64_t id, const native_planes::
 {
     auto &s = display.snapshots[slot];
     s.view.native = new switch_gpu_backing{id, 3, layer.surface.descriptorBytes, 1};
-    s.lease = &lease;
+    s.lease.lease = &lease;
     ++activeLeases;
     switch_gpu_backing_describe(s.view.native, &s.allocation);
 }

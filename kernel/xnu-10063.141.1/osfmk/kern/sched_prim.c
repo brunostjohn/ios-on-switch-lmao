@@ -107,6 +107,7 @@
 #include <kern/waitq.h>
 #include <kern/policy_internal.h>
 #include <switch/sched.h>
+#include <switch/sched_affinity.h>
 
 #include <vm/pmap.h>
 #include <vm/vm_kern.h>
@@ -565,6 +566,20 @@ sched_set_max_unsafe_fixed_quanta(int max)
 #endif
 }
 
+uint64_t switch_sched_steal_grace_ticks;
+static uint64_t switch_sched_ui_warm_ticks;
+
+static inline bool
+switch_thread_is_ui_critical(thread_t thread)
+{
+#if CONFIG_THREAD_GROUPS
+	return thread != THREAD_NULL && thread_group_is_switch_ui(thread->thread_group);
+#else
+	(void)thread;
+	return false;
+#endif
+}
+
 void
 sched_timeshare_timebase_init(void)
 {
@@ -628,6 +643,8 @@ sched_timeshare_timebase_init(void)
 		clock_interval_to_absolutetime_interval(nonurgent_preemption_timer_us, NSEC_PER_USEC, &abstime);
 		nonurgent_preemption_timer_abs = abstime;
 	}
+	clock_interval_to_absolutetime_interval(SWITCH_SCHED_UI_WARM_US, NSEC_PER_USEC, &switch_sched_ui_warm_ticks);
+	clock_interval_to_absolutetime_interval(SWITCH_SCHED_STEAL_GRACE_US, NSEC_PER_USEC, &switch_sched_steal_grace_ticks);
 }
 
 #endif /* CONFIG_SCHED_TIMESHARE_CORE */
@@ -3092,6 +3109,9 @@ thread_invoke(
 			}
 			thread->last_processor = processor;
 			thread->c_switch++;
+			if (switch_thread_is_ui_critical(thread) && thread->sched_pri >= BASEPRI_FOREGROUND) {
+				os_atomic_store(&processor->switch_ui_warm_stamp, ctime, relaxed);
+			}
 			ast_context(thread);
 			switch_sched_on_core(thread, ctime);
 
@@ -3239,6 +3259,9 @@ need_stack:
 	}
 	thread->last_processor = processor;
 	thread->c_switch++;
+	if (switch_thread_is_ui_critical(thread) && thread->sched_pri >= BASEPRI_FOREGROUND) {
+		os_atomic_store(&processor->switch_ui_warm_stamp, ctime, relaxed);
+	}
 	ast_context(thread);
 	switch_sched_on_core(thread, ctime);
 
@@ -3633,6 +3656,9 @@ thread_dispatch(
 
 			thread->computation_metered += (processor->last_dispatch - thread->computation_epoch);
 			switch_sched_off_core(thread, processor->last_dispatch);
+			if (switch_thread_is_ui_critical(thread) && thread->sched_pri >= BASEPRI_FOREGROUND) {
+				os_atomic_store(&processor->switch_ui_warm_stamp, processor->last_dispatch, relaxed);
+			}
 
 			if (!(thread->state & TH_WAIT)) {
 				/*
@@ -4844,6 +4870,15 @@ sched_ipi_action(processor_t dst, thread_t thread, sched_ipi_event_t event)
 	}
 
 	bool dst_idle = (dst->state == PROCESSOR_IDLE);
+	if (!dst_idle && event == SCHED_IPI_EVENT_PREEMPT &&
+	    (thread == THREAD_NULL || thread->sched_pri < BASEPRI_RTQUEUES)) {
+		const bool pending_urgent = bit_test(pset->pending_AST_URGENT_cpu_mask, dst->cpu_id);
+		const bool pending_preempt = bit_test(pset->pending_AST_PREEMPT_cpu_mask, dst->cpu_id);
+		const bool thread_urgent = thread != THREAD_NULL && SCHED(priority_is_urgent)(thread->sched_pri);
+		if (switch_sched_ipi_redundant(false, true, pending_urgent, pending_preempt, thread_urgent)) {
+			return SCHED_IPI_NONE;
+		}
+	}
 	if (dst_idle) {
 		pset_update_processor_state(pset, dst, PROCESSOR_DISPATCHING);
 	}
@@ -5015,7 +5050,12 @@ processor_setrun(
 			}
 		} else if ((processor->state == PROCESSOR_RUNNING ||
 		    processor->state == PROCESSOR_SHUTDOWN) &&
-		    (thread->sched_pri >= processor->current_pri)) {
+		    (processor->state == PROCESSOR_SHUTDOWN ? (thread->sched_pri >= processor->current_pri) :
+		    switch_sched_should_ipi_running(thread->sched_pri, processor->current_pri,
+		    processor->first_timeslice, processor->current_is_eagerpreempt,
+		    (options & SCHED_REBALANCE) != 0,
+		    thread->bound_processor != PROCESSOR_NULL,
+		    switch_thread_is_ui_critical(thread), processor->current_is_switch_ui))) {
 			ipi_action = eInterruptRunning;
 		}
 	} else {
@@ -5343,6 +5383,8 @@ no_available_cpus:
 	/* No realtime threads from this point on */
 	assert(thread->sched_pri < BASEPRI_RTQUEUES);
 
+	const bool thread_ui_critical = switch_thread_is_ui_critical(thread);
+
 	do {
 		/*
 		 * Choose an idle processor, in pset traversal order
@@ -5352,6 +5394,15 @@ no_available_cpus:
 
 		/* there shouldn't be a pending AST if the processor is idle */
 		assert((idle_primary_map & pset->pending_AST_URGENT_cpu_mask) == 0);
+
+		if (processor != PROCESSOR_NULL && processor->processor_set == pset &&
+		    switch_sched_prefer_last_cpu(processor->state == PROCESSOR_RUNNING,
+		    bit_test(pset->pending_AST_URGENT_cpu_mask, processor->cpu_id),
+		    thread->sched_pri, processor->current_pri, thread_ui_critical,
+		    processor->current_is_switch_ui, idle_primary_map != 0, BASEPRI_FOREGROUND)) {
+			pset->last_chosen = processor->cpu_id;
+			return processor;
+		}
 
 		/*
 		 * Look at the preferred cores first.
@@ -5385,7 +5436,20 @@ no_available_cpus:
 		/*
 		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
 		 */
-		cpuid = lsb_first(idle_primary_map);
+		uint64_t filtered_idle_map = idle_primary_map;
+		if ((idle_primary_map & (idle_primary_map - 1)) != 0 && !thread_ui_critical && thread->sched_pri < BASEPRI_FOREGROUND) {
+			uint64_t now = mach_absolute_time();
+			uint64_t ui_warm_mask = 0;
+			for (int c = lsb_first(idle_primary_map); c >= 0; c = lsb_next(idle_primary_map, c)) {
+				if (switch_sched_cpu_ui_warm(os_atomic_load(&processor_array[c]->switch_ui_warm_stamp, relaxed),
+				    now, switch_sched_ui_warm_ticks)) {
+					bit_set(ui_warm_mask, c);
+				}
+			}
+			filtered_idle_map = switch_sched_filter_idle_map(idle_primary_map, ui_warm_mask, false,
+			    thread->sched_pri, BASEPRI_FOREGROUND);
+		}
+		cpuid = lsb_first(filtered_idle_map);
 		if (cpuid >= 0) {
 			processor = processor_array[cpuid];
 			return processor;
@@ -5903,7 +5967,22 @@ csw_check(
 		bit_clear(pset->pending_AST_PREEMPT_cpu_mask, processor->cpu_id);
 	}
 
+	processor_t idle_kick = PROCESSOR_NULL;
+	sched_ipi_type_t idle_ipi = SCHED_IPI_NONE;
+	if (preempt == AST_NONE && !SCHED(processor_queue_empty)(processor)) {
+		uint64_t idle_map = pset->cpu_state_map[PROCESSOR_IDLE] & pset->primary_map & pset->recommended_bitmask;
+		int idle_cpu = lsb_first(idle_map);
+		if (idle_cpu >= 0) {
+			idle_kick = processor_array[idle_cpu];
+			idle_ipi = sched_ipi_action(idle_kick, THREAD_NULL, SCHED_IPI_EVENT_REBALANCE);
+		}
+	}
+
 	pset_unlock(pset);
+
+	if (idle_kick != PROCESSOR_NULL) {
+		sched_ipi_perform(idle_kick, idle_ipi);
+	}
 
 	return update_pending_nonurgent_preemption(processor, preempt);
 }

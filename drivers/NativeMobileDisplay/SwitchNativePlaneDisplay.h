@@ -128,7 +128,12 @@ int planeMapSnapshot(SwitchNativeScanout &scanout, const native_planes::Image &i
     if (!slot.native)
         slot.native = IONewZero(SwitchNativeScanout, 1);
     const uint32_t first = uint32_t(image.readLow >> 12), count = uint32_t((image.readHigh - image.readLow) >> 12);
-    if (!slot.native || !probeDomain.map(slot.iova, allocation.pages + first, count, false)) {
+    lockDomain();
+    const bool mappedOk = slot.native && probeDomain.map(slot.iova, allocation.pages + first, count, false);
+    if (mappedOk)
+        cleanDomainFresh();
+    unlockDomain();
+    if (!mappedOk) {
         releaseLocalBacking();
         planeDropSlot(unsigned(placed));
         switch_native_scanout_release(&scanout);
@@ -143,7 +148,6 @@ int planeMapSnapshot(SwitchNativeScanout &scanout, const native_planes::Image &i
     scanout = {};
     slot.tiled = image.surfaceKind != 0;
     slot.used = ++planeSlotUses;
-    cleanDomainFresh();
     planeNoteMapped(slot.mappedAllocation, slot.mappedGeneration);
     if (stats)
         ++stPlaneMaps;

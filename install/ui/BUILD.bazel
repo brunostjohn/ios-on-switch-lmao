@@ -1,0 +1,69 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel/lint:defs.bzl", "lint_files")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+alias(
+    name = "mock",
+    actual = "//install/session:mock",
+)
+
+_MOCK_FEATURES = select({
+    "//install/session:mock_on": ["mock"],
+    "//conditions:default": [],
+})
+
+rust_library(
+    name = "switch_ui",
+    srcs = [
+        "src/disk_watch.rs",
+        "src/driver.rs",
+        "src/lib.rs",
+        "src/theme.rs",
+        "src/views/card.rs",
+        "src/views/chrome.rs",
+        "src/views/confirm.rs",
+        "src/views/console.rs",
+        "src/views/log_console.rs",
+        "src/views/mod.rs",
+        "src/views/progress.rs",
+        "src/views/setup.rs",
+        "src/views/size.rs",
+    ],
+    aliases = {
+        "@installer_crates//:gpui-pre": "gpui",
+    },
+    compile_data = ["//:.github/logo.svg"],
+    crate_features = _MOCK_FEATURES,
+    crate_root = "src/lib.rs",
+    deps = [
+        "//install/disk:switch_disk",
+        "//install/ipc:switch_ipc",
+        "//install/session:switch_session",
+        "@installer_crates//:gpui-kit",
+        "@installer_crates//:gpui-pre",
+    ],
+)
+
+rust_test(
+    name = "switch_ui_test",
+    size = "small",
+    srcs = ["tests/mock_test.rs"],
+    crate_features = _MOCK_FEATURES,
+    crate_root = "tests/mock_test.rs",
+    deps = [
+        ":switch_ui",
+        "//install/session:switch_session",
+    ],
+)
+
+rust_binary(
+    name = "switch_ui_demo",
+    srcs = ["demo/main.rs"],
+    crate_root = "demo/main.rs",
+    deps = [
+        ":switch_ui",
+    ],
+)

@@ -124,6 +124,7 @@ void RenderEncoder::amplificationScratch(Push &p, const Pipeline &pl)
     if (!words.same(heldAmplification_)) {
         mme::amplificationWords(p, words);
         heldAmplification_ = words;
+        coldDirty_ |= kColdAmp;
     }
 }
 

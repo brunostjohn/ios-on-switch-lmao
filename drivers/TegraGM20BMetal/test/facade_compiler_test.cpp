@@ -30,7 +30,7 @@ NSURL *fileURL(const std::string &path)
 }
 
 constexpr uint32_t kServing = TegraGM20BCompilerCapable | TegraGM20BCompilerExpected | TegraGM20BCompilerRegistered;
-constexpr uint32_t kFacts[3] = {640, 32, 2048};
+constexpr uint32_t kFacts[4] = {640, 32, 2048, 0};
 
 // The shader compiler as the kernel model runs it: each facts request answered with kFacts in the store, under the name
 // the request's own state key and libraries give
@@ -64,7 +64,7 @@ struct FactsCompiler {
                                             : gm20b::kernelCacheKey(r.stack, r.key.substr(sizeof kKernelPrefix - 1));
             const gm20b::StoreKey key = harness::requestStoreKey(k, r);
             const std::string entry =
-                facts ? gm20b::encodeFactsEntry(key.content, kFacts, "")
+                facts ? gm20b::encodeFactsEntry(key.content, &kFacts, "")
                       : gm20b::encodeKernelEntry(key.content, nullptr, "a kernel this compiler refuses");
             store.put(key.name.data(), reinterpret_cast<const uint8_t *>(entry.data()), uint32_t(entry.size()));
             return int32_t(facts ? TegraGM20BCompileMade : TegraGM20BCompileRefused);

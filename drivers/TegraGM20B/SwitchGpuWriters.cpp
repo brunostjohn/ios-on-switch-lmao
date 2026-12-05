@@ -225,6 +225,8 @@ extern "C" int switch_gpu_backing_write_ranges(switch_gpu_backing_transaction *t
 	if (!transaction || !switch_gpu_ownership::holds(transaction) ||
 	    transaction->prepared != transaction->count || (count && !ranges))
 		return -22;
+	if (!count && !transaction->count)
+		return 0;
 	for (uint32_t i = 0; i < count; ++i) {
 		const auto &range = ranges[i];
 		if (!range.backing || (!range.bytes && range.offset))
@@ -245,7 +247,8 @@ extern "C" int switch_gpu_backing_write_ranges(switch_gpu_backing_transaction *t
 		if (range.offset > size || range.bytes > size - range.offset)
 			return -22;
 	}
-	sort_ranges(ranges, count);
+	if (count > 1)
+		sort_ranges(ranges, count);
 	uint32_t at = 0, total = 0;
 	for (uint32_t i = 0; i < transaction->count; ++i) {
 		const auto &use = transaction->uses[i];

@@ -101,7 +101,6 @@ def main() -> None:
     parser.add_argument('--out', required=True)
     parser.add_argument('--part', action='store_true')
     parser.add_argument('--from-part')
-    parser.add_argument('--kext-digest', help="a file holding the GPU kext's build identity")
     parser.add_argument('--tree')
     parser.add_argument('--root', action='append', default=[])
     args = parser.parse_args()
@@ -113,9 +112,7 @@ def main() -> None:
         return
     files = records_of(tree(Path(args.base) / 'ngpu', args.base_rlocation + '/ngpu', 'ngpu/'))
     files += Path(args.from_part).read_text().splitlines() if args.from_part else records_of(seed_files(args))
-    header = [stage_format.runfiles_header(args.self)]
-    if args.kext_digest:
-        header.append(stage_format.kext_header(Path(args.kext_digest).read_text().strip()))
+    header = [stage_format.runfiles_header(args.self), stage_format.icon_pixels_header()]
     lines = [*header, *sorted(files), *stage_format.pref_records()]
     Path(args.out).write_text(''.join(line + '\n' for line in lines))
 

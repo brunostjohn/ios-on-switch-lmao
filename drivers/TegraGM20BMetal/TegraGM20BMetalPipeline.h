@@ -35,9 +35,10 @@ bool gm20bPipelineHasOpenAhead(SwitchMetalCommandBuffer *cb);
 // given back first, as gm20bPipelineYield gives it back before a range. That finish may complete `cb`, and its completion
 // returns the recording the encode reads to the pool for another command buffer to take.
 void gm20bPipelineFailed(SwitchMetalCommandBuffer *cb);
-// The worker's, in encodeRaw: the encode ahead of `cb`'s range from `from` taken over by the commit's encode (resumed);
-// false: none, or it is no longer good (abandoned)
-bool gm20bPipelineTake(SwitchMetalCommandBuffer *cb, size_t from);
+// The worker's, in encodeRaw: the encode ahead of `cb`'s range [from, to) taken over by the commit's encode (resumed);
+// false: none, or it is no longer good (abandoned). One that reached past `to` is given back: it went on across an
+// event the commit's turn kept as a range of its own, and what it encoded past it is that range's and the next one's.
+bool gm20bPipelineTake(SwitchMetalCommandBuffer *cb, size_t from, size_t to);
 // The worker's, in encodeRaw: a taken encode ahead that did not seal (clears its pipelined count; non-zero `veto` counts
 // the abandon before whole-range fallback)
 void gm20bPipelineAbandoned(SwitchMetalCommandBuffer *cb, uint32_t veto);

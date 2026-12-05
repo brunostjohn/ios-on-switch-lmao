@@ -36,7 +36,8 @@ long long counter(NSString *key)
     return [harness::counters(device())[key] longLongValue];
 }
 
-// One pass of scale_frames' draws into `into`, its colour 1 `beside` stored DontCare, committed and completed
+// One pass of scale_frames' draws into `into`, its colour 1 `beside` cleared and stored DontCare, committed and
+// completed
 id<MTLCommandBuffer> drawn(id<MTLTexture> into, id<MTLTexture> beside = nil, NSString *forms = nil)
 {
     id<MTLCommandBuffer> cb = [[device() newCommandQueue] commandBuffer];
@@ -79,7 +80,7 @@ TEST(GM20BFacadeNvnProbes, TheDiscardProbeDiscardsAColourNothingStores)
 {
     ASSERT_NE(device(), nil);
     id<MTLTexture> into = target();
-    id<MTLTexture> beside = scale_frames::scratch(device(), scale_frames::Shape{});
+    id<MTLTexture> beside = target();
     const long long before = counter(@"nvn_discards");
     drawn(into, beside);
     EXPECT_EQ(counter(@"nvn_discards") - before, 1) << "colour 1 alone is discarded by default: colour 0 is stored";
@@ -87,6 +88,18 @@ TEST(GM20BFacadeNvnProbes, TheDiscardProbeDiscardsAColourNothingStores)
     drawn(into, beside);
     probe("switchMetalProbeNvn:", @0);
     EXPECT_EQ(counter(@"nvn_discards") - before, 2);
+}
+
+// A memoryless colour 1 no draw writes or reads is not bound (attachment_lifetime.h canElideMemorylessColor), so the
+// pass's end has nothing of it to discard
+TEST(GM20BFacadeNvnProbes, AnUntouchedMemorylessColourIsNotDiscarded)
+{
+    ASSERT_NE(device(), nil);
+    id<MTLTexture> into = target();
+    id<MTLTexture> beside = scale_frames::scratch(device(), scale_frames::Shape{});
+    const long long before = counter(@"nvn_discards");
+    drawn(into, beside);
+    EXPECT_EQ(counter(@"nvn_discards") - before, 0);
 }
 
 TEST(GM20BFacadeNvnProbes, APrivateTexturesHeaderTakesThePromotionItWasMadeUnder)

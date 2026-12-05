@@ -230,13 +230,26 @@ OSDictionary *chargerData(const charge::Decision &d, uint8_t reg00, bool chargin
     return dict;
 }
 
+void setAdapterPowerTier(OSDictionary *dict, int millivolts, int milliamps)
+{
+#if SWITCH_IPSW_KIND_24B119
+    setNumber(dict, "AdapterPowerTier",
+              charge::adapterPowerTier(static_cast<unsigned>(millivolts), static_cast<unsigned>(milliamps)));
+#else
+    (void)dict;
+    (void)millivolts;
+    (void)milliamps;
+#endif
+}
+
 OSDictionary *adapterDetails(bool external, uint8_t reg00, uint8_t reg08, const PdSnapshot &pd)
 {
-    OSDictionary *dict = OSDictionary::withCapacity(5);
+    OSDictionary *dict = OSDictionary::withCapacity(8);
     if (!dict)
         return nullptr;
     if (!external && !pd.millivolts) {
         setNumber(dict, kIOPMPSAdapterDetailsFamilyKey, kIOPSFamilyCodeDisconnected);
+        setAdapterPowerTier(dict, 0, 0);
         return dict;
     }
     int millivolts = 5000;
@@ -256,6 +269,8 @@ OSDictionary *adapterDetails(bool external, uint8_t reg00, uint8_t reg08, const 
     setNumber(dict, kIOPMPSAdapterDetailsVoltage, millivolts);
     setNumber(dict, kIOPMPSAdapterDetailsAmperageKey, milliamps);
     setNumber(dict, "PMUConfiguration", milliamps);
+    // A USB-PD source's input limit before its contract is the 500 mA of an unknown source, not what the adapter gives.
+    setAdapterPowerTier(dict, pd.pdSource && !pd.millivolts ? 0 : millivolts, milliamps);
     dict->setObject("IsWireless", kOSBooleanFalse);
     if (const OSString *text = OSString::withCString(description)) {
         dict->setObject(kIOPMPSAdapterDetailsDescriptionKey, text);

@@ -19,7 +19,7 @@ from bootstrap import packages, signing
 
 SUFFIX = '+switch1'
 UPSTREAM = '9.7p1-1'
-SWITCH_SSH_VERSION = '1+switch2'
+SWITCH_SSH_VERSION = '1+switch3'
 LABEL = 'com.brunostjohn.switch.sshd'
 DIRECTORY = 'var/jb/etc/ssh/switch'
 CONFIG = '/' + DIRECTORY + '/sshd_config'
@@ -27,6 +27,10 @@ HOST_KEY = '/' + DIRECTORY + '/ssh_host_ed25519_key'
 AUTHORIZED = '/' + DIRECTORY + '/authorized_keys'
 AUTHORIZED_STAGED = '/private/var/Switch/ssh/authorized_keys'
 WRAPPER = '/var/jb/libexec/switch-sshd'
+SSHD = 'var/jb/usr/sbin/sshd'
+# OpenSSH always chroots its privilege-separated child. Without this, xnu-12377's DEVELOPMENT and DEBUG kernels write a
+# simulated EXC_GUARD crash report for every connection (chroot() in vfs_syscalls.c); xnu-10063 never checks it.
+SSHD_ENTITLEMENTS = {'com.apple.private.vfs.chroot': True}
 THREADS = '/var/jb/usr/bin/switch-threads'
 UPSTREAM_FILES = {
     'openssh-client': 'openssh-client.deb',
@@ -44,6 +48,7 @@ PubkeyAuthentication yes
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 UsePAM no
+UsePrivilegeSeparation no
 PermitRootLogin prohibit-password
 AllowUsers root
 AllowTcpForwarding no
@@ -214,7 +219,7 @@ def build(args: argparse.Namespace) -> dict:
         for name, filename in UPSTREAM_FILES.items():
             control, files = read_package(getattr(args, name.replace('-', '_')), args.zstd_lib)
             adapt(name, control, files)
-            signing.sign(files, work)
+            signing.sign(files, work, {SSHD: SSHD_ENTITLEMENTS} if name == 'openssh-server' else None)
             packages.write_deb(args.out / filename, control, files)
             record['packages'][name] = {'file': filename, 'version': field(control, 'Version')}
         control, files, version = switch_ssh(args.wrapper.read_bytes(), args.switch_threads.read_bytes())

@@ -28,18 +28,71 @@ static inline bool switch_ui_critical_tg_name(const char *name)
            switch_ui_critical_streq(name, "SpringBoard") || switch_ui_critical_streq(name, "com.apple.SpringBoard");
 }
 
-static inline bool switch_ui_critical_exec_path(const char *path)
+/*
+ * The shell and the render server, by where they live on the sealed system volume first. That these are the strings
+ * exec is handed is read from one build's crash reports and inferred for the other, so an executable with their name
+ * anywhere else is still taken for them, as before the paths were asked: the mark is what keeps both off the wait
+ * windows' holds and gives their thread groups strict timers, and a wrong guess at a path must not cost it. A match
+ * by name alone is logged once per boot with the path seen (switch_ui_exec_note, thread_group.c).
+ */
+#define SWITCH_UI_SHELL_PATH         "/System/Library/CoreServices/SpringBoard.app/SpringBoard"
+#define SWITCH_UI_RENDER_SERVER_PATH "/usr/libexec/backboardd"
+
+enum switch_ui_exec {
+    SWITCH_UI_EXEC_NONE = 0,
+    SWITCH_UI_EXEC_RENDER_SERVER = 1,
+    SWITCH_UI_EXEC_SHELL = 2,
+};
+
+/* What the executable at `path` is; *by_name when its path is not the system one and only its name says so. */
+static inline enum switch_ui_exec switch_ui_exec_kind(const char *path, bool *by_name)
 {
-    if (path == NULL) {
-        return false;
-    }
     const char *base = path;
-    for (const char *p = path; *p != '\0'; p++) {
+
+    *by_name = false;
+    if (switch_ui_critical_streq(path, SWITCH_UI_SHELL_PATH)) {
+        return SWITCH_UI_EXEC_SHELL;
+    }
+    if (switch_ui_critical_streq(path, SWITCH_UI_RENDER_SERVER_PATH)) {
+        return SWITCH_UI_EXEC_RENDER_SERVER;
+    }
+    for (const char *p = path; p != NULL && *p != '\0'; p++) {
         if (*p == '/') {
             base = p + 1;
         }
     }
-    return switch_ui_critical_streq(base, "backboardd") || switch_ui_critical_streq(base, "SpringBoard");
+    *by_name = true;
+    if (switch_ui_critical_streq(base, "SpringBoard")) {
+        return SWITCH_UI_EXEC_SHELL;
+    }
+    if (switch_ui_critical_streq(base, "backboardd")) {
+        return SWITCH_UI_EXEC_RENDER_SERVER;
+    }
+    *by_name = false;
+    return SWITCH_UI_EXEC_NONE;
+}
+
+/* The first match by name of each kind in a boot is the one logged: `noted_before` is the kinds noted so far. */
+#define SWITCH_UI_EXEC_BIT(kind) (1u << (kind))
+
+static inline bool switch_ui_exec_first_by_name(uint32_t noted_before, enum switch_ui_exec kind)
+{
+    return kind != SWITCH_UI_EXEC_NONE && (noted_before & SWITCH_UI_EXEC_BIT(kind)) == 0;
+}
+
+/* The shell: its exec opens the boot's wait window (<switch/wait_windows.h>). */
+static inline bool switch_ui_shell_exec_path(const char *path)
+{
+    bool by_name;
+
+    return switch_ui_exec_kind(path, &by_name) == SWITCH_UI_EXEC_SHELL;
+}
+
+static inline bool switch_ui_critical_exec_path(const char *path)
+{
+    bool by_name;
+
+    return switch_ui_exec_kind(path, &by_name) != SWITCH_UI_EXEC_NONE;
 }
 
 static inline bool switch_ui_critical_wi_type(uint32_t create_flags, uint32_t type_mask, uint32_t ca_render_server,
@@ -105,6 +158,22 @@ static inline uint64_t switch_sched_clutch_interactivity_delta(uint64_t pending_
 {
     const int effective_load = switch_sched_clutch_ageout_load(bucket_load, cpu_count);
     return pending_delta + ((uint64_t)effective_load * thread_quantum);
+}
+
+/*
+ * Keep freshly woken foreground bursts at base_pri until continuous on-core work
+ * reaches two quanta, so periodic UI threads outrank same-bucket CPU hogs.
+ */
+static inline bool switch_sched_clutch_fg_interactive_burst(int bucket, int fg_bucket, uint64_t continuous_computation,
+                                                            uint64_t fg_quantum)
+{
+    if (bucket != fg_bucket || fg_quantum == 0u) {
+        return false;
+    }
+    if (fg_quantum > UINT64_MAX / 2u) {
+        return true;
+    }
+    return continuous_computation < (fg_quantum * 2u);
 }
 
 #ifdef __cplusplus

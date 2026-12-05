@@ -279,6 +279,17 @@ void mipChainTic(const MipChain &c, uint64_t va, uint32_t tic0, bool srgb, uint3
     setField(out, 247, 236, 0);  // MIN_LOD_CLAMP: min_lod_clamp 0 - base level, clamped at 0 (ufixed 4.8)
 }
 
+void mipChainLevelView(const MipChain &c, const uint32_t whole[8], uint32_t tic0, uint32_t level, uint32_t out[8])
+{
+    memcpy(out, whole, 32);
+    out[0] = tic0;
+    if (!level && c.layers == 1)
+        setField(out, 127, 124, 0);  // MAX_MIP_LEVEL of a one-level view of level 0
+    setField(out, 150, 150, 0);      // S_R_G_B_CONVERSION
+    setField(out, 227, 224, level);  // RES_VIEW_MIN_MIP_LEVEL
+    setField(out, 231, 228, level);  // RES_VIEW_MAX_MIP_LEVEL
+}
+
 void bufferTic(uint64_t va, uint32_t tic0, bool srgb, uint32_t elements, uint32_t out[8])
 {
     memset(out, 0, 32);

@@ -24,6 +24,12 @@ struct Job {
 	tegra_gm20b_ce_done done;
 };
 
+struct PendingFlush {
+	PendingFlush *next;
+	void (*fn)(void *arg, int status);
+	void *arg;
+};
+
 // Its copies retire on the backings' retirement work (switch_gpu_copy_retire), one thread call for both: a copy's end
 // releases its backings' uses, which that work retires next. That work never waits for the lock, which a submission
 // holds across its wait for room: it asks the holder (retireAsked) to bring it back once the lock is let go.
@@ -35,6 +41,8 @@ struct Copier {
 	uint32_t waitingSources, order, retireAsked;
 	// written under lock, read without it: a retirement run with none takes no lock
 	uint32_t busyJobs;
+	PendingFlush *pendingFlushes;
+	uint32_t pendingFlushTlb;
 	Job jobs[Jobs];
 	SwitchGpuCopyMappings mappings;
 	SwitchGpuEventChannel authority;
@@ -126,6 +134,85 @@ void logFailedPush(const Job &job, int result)
 }
 #endif
 
+void coalescedFlushDone(void *arg, int status)
+{
+	for (auto *node = static_cast<PendingFlush *>(arg); node;) {
+		auto *next = node->next;
+		node->fn(node->arg, status);
+		IODelete(node, PendingFlush, 1);
+		node = next;
+	}
+}
+
+void pushPendingFlushes(PendingFlush *head, bool tlbAll)
+{
+	if (tlbAll)
+		__atomic_fetch_or(&queue.pendingFlushTlb, 1u, __ATOMIC_RELEASE);
+	PendingFlush *tail = head;
+	while (tail->next)
+		tail = tail->next;
+	PendingFlush *cur = __atomic_load_n(&queue.pendingFlushes, __ATOMIC_RELAXED);
+	do {
+		tail->next = cur;
+	} while (!__atomic_compare_exchange_n(&queue.pendingFlushes, &cur, head, true,
+					      __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+
+int submitFlushLocked(void (*fn)(void *arg, int status), void *arg, uint32_t extraFlags)
+{
+	uint32_t slot = 0;
+	while (slot < Jobs && queue.jobs[slot].busy)
+		++slot;
+	int result = queue.turn.waiting() || slot == Jobs ? -16 : channel();
+	if (!result) {
+		auto &job = queue.jobs[slot];
+		// counted before its submission: an interrupt for it can come before this returns
+		__atomic_store_n(&queue.busyJobs, queue.busyJobs + 1, __ATOMIC_RELEASE);
+		tgm_chan *const chan = queue.space.channel;
+		switch_gpu_chan_submit_enter(chan);
+		switch_gpu_chan_next_token(chan, &job.completion);
+		result = switch_gpu_backing_token_retain(&job.completion);
+		uint32_t sequence = 0;
+		if (!result) {
+			result = switch_gpu_chan_exec_visibility(
+				chan, nullptr, 0, nullptr, 0, &sequence, nullptr,
+				SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT |
+					SWITCH_GPU_SUBMIT_VOLATILE_VISIBILITY |
+					SWITCH_GPU_SUBMIT_HOST_WRITTEN |
+					SWITCH_GPU_SUBMIT_L2_FLUSH_INVALIDATE |
+					SWITCH_GPU_SUBMIT_FORCE_FENCE | extraFlags);
+			if (result)
+				switch_gpu_backing_token_release(&job.completion);
+		}
+		switch_gpu_chan_submit_leave();
+		if (!result) {
+			job.busy = true;
+			job.order = queue.order;
+			job.done = {TEGRA_GM20B_CE_NO_SYNCPT, fn, arg};
+		} else {
+			job = {};
+			__atomic_store_n(&queue.busyJobs, queue.busyJobs - 1, __ATOMIC_RELEASE);
+		}
+	}
+	return result;
+}
+
+void drainPendingFlushesLocked(PendingFlush *&failed, int &failedStatus)
+{
+	PendingFlush *batch = __atomic_exchange_n(&queue.pendingFlushes, nullptr, __ATOMIC_ACQ_REL);
+	if (!batch)
+		return;
+	const bool tlbAll = __atomic_exchange_n(&queue.pendingFlushTlb, 0u, __ATOMIC_ACQ_REL) != 0;
+	const int result = submitFlushLocked(coalescedFlushDone, batch,
+					     tlbAll ? SWITCH_GPU_SUBMIT_TLB_INVAL_ALL : 0u);
+	if (result == -16 || result == -11) {
+		pushPendingFlushes(batch, tlbAll);
+	} else if (result) {
+		failed = batch;
+		failedStatus = result;
+	}
+}
+
 // queue.lock held: let go here, before the callbacks
 void retire()
 {
@@ -158,10 +245,16 @@ void retire()
 		}
 		job = {};
 	}
+	PendingFlush *failedFlushes = nullptr;
+	int failedFlushStatus = 0;
+	drainPendingFlushesLocked(failedFlushes, failedFlushStatus);
+	pending |= __atomic_load_n(&queue.busyJobs, __ATOMIC_RELAXED) != 0;
 	__atomic_store_n(&queue.waitingSources, pending, __ATOMIC_RELEASE);
 	IOLockUnlock(queue.lock);
 	for (uint32_t i = 0; i < count; ++i)
 		callbacks[i].fn(callbacks[i].arg, results[i]);
+	if (failedFlushes)
+		coalescedFlushDone(failedFlushes, failedFlushStatus);
 }
 
 bool initialize()
@@ -326,7 +419,8 @@ extern "C" void switch_gpu_copy_retire(void)
 {
 	IOLock *lock = __atomic_load_n(&queue.lock, __ATOMIC_ACQUIRE);
 
-	if (!lock || !__atomic_load_n(&queue.busyJobs, __ATOMIC_ACQUIRE))
+	if (!lock || (!__atomic_load_n(&queue.busyJobs, __ATOMIC_ACQUIRE) &&
+		      !__atomic_load_n(&queue.pendingFlushes, __ATOMIC_ACQUIRE)))
 		return;
 	if (!IOLockTryLock(lock)) {
 		__atomic_store_n(&queue.retireAsked, 1u, __ATOMIC_SEQ_CST);
@@ -337,7 +431,7 @@ extern "C" void switch_gpu_copy_retire(void)
 	retire();
 }
 
-extern "C" int switch_gpu_copy_l2_flush(void (*fn)(void *arg, int status), void *arg)
+static int copyFlush(void (*fn)(void *arg, int status), void *arg, uint32_t extraFlags)
 {
 	if (!fn)
 		return -22;
@@ -350,44 +444,56 @@ extern "C" int switch_gpu_copy_l2_flush(void (*fn)(void *arg, int status), void 
 		if (!IOLockTryLock(queue.lock))
 			return -16;
 	}
-	// with the lock: a busy slot, channel or ring frees at a job's fence, which schedules the retirement work
-	uint32_t slot = 0;
-	while (slot < Jobs && queue.jobs[slot].busy)
-		++slot;
-	int result = queue.turn.waiting() || slot == Jobs ? -16 : channel();
-	if (!result) {
-		auto &job = queue.jobs[slot];
-		// counted before its submission: an interrupt for it can come before this returns
-		__atomic_store_n(&queue.busyJobs, queue.busyJobs + 1, __ATOMIC_RELEASE);
-		tgm_chan *const chan = queue.space.channel;
-		switch_gpu_chan_submit_enter(chan);
-		switch_gpu_chan_next_token(chan, &job.completion);
-		result = switch_gpu_backing_token_retain(&job.completion);
-		uint32_t sequence = 0;
-		if (!result) {
-			result = switch_gpu_chan_exec_visibility(
-				chan, nullptr, 0, nullptr, 0, &sequence, nullptr,
-				SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT |
-					SWITCH_GPU_SUBMIT_VOLATILE_VISIBILITY |
-					SWITCH_GPU_SUBMIT_HOST_WRITTEN |
-					SWITCH_GPU_SUBMIT_L2_FLUSH_INVALIDATE |
-					SWITCH_GPU_SUBMIT_FORCE_FENCE);
-			if (result)
-				switch_gpu_backing_token_release(&job.completion);
-		}
-		switch_gpu_chan_submit_leave();
-		if (!result) {
-			job.busy = true;
-			job.order = queue.order;
-			job.done = {TEGRA_GM20B_CE_NO_SYNCPT, fn, arg};
-		} else {
-			job = {};
-			__atomic_store_n(&queue.busyJobs, queue.busyJobs - 1, __ATOMIC_RELEASE);
-		}
-	}
+	const int result = submitFlushLocked(fn, arg, extraFlags);
 	IOLockUnlock(queue.lock);
 	copyUnlocked();
 	return result;
+}
+
+extern "C" int switch_gpu_copy_l2_flush(void (*fn)(void *arg, int status), void *arg)
+{
+	return copyFlush(fn, arg, 0u);
+}
+
+extern "C" int switch_gpu_copy_l2_tlb_flush(void (*fn)(void *arg, int status), void *arg)
+{
+	return copyFlush(fn, arg, SWITCH_GPU_SUBMIT_TLB_INVAL_ALL);
+}
+
+extern "C" int switch_gpu_copy_l2_flush_queued(void (*fn)(void *arg, int status), void *arg,
+					       int tlb_all)
+{
+	if (!fn)
+		return -22;
+	if (!initialize())
+		return -12;
+	const uint32_t extraFlags = tlb_all ? SWITCH_GPU_SUBMIT_TLB_INVAL_ALL : 0u;
+	if (IOLockTryLock(queue.lock)) {
+		const int direct = submitFlushLocked(fn, arg, extraFlags);
+		IOLockUnlock(queue.lock);
+		copyUnlocked();
+		if (direct != -16 && direct != -11)
+			return direct;
+	}
+	auto *node = IONew(PendingFlush, 1);
+	if (!node)
+		return -12;
+	*node = {nullptr, fn, arg};
+	pushPendingFlushes(node, tlb_all != 0);
+	__atomic_store_n(&queue.retireAsked, 1u, __ATOMIC_SEQ_CST);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (IOLockTryLock(queue.lock)) {
+		PendingFlush *failed = nullptr;
+		int failedStatus = 0;
+		drainPendingFlushesLocked(failed, failedStatus);
+		IOLockUnlock(queue.lock);
+		copyUnlocked();
+		if (failed)
+			coalescedFlushDone(failed, failedStatus);
+	} else {
+		switch_gpu_backing_schedule_retirement();
+	}
+	return 0;
 }
 
 extern "C" int tegra_gm20b_ce_copy_plane_checked(

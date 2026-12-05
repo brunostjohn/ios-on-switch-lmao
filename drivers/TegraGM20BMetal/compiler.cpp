@@ -159,7 +159,7 @@ Compiler::Compiler(RecordCache *cache, Make make)
       persistence_(
           dispatch_queue_create("com.brunostjohn.switch.gm20b.cache",
                                 dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0))),
-      slots_(std::make_unique<CompileSlots>(2))
+      slots_(std::make_unique<CompileSlots>(4))
 {}
 
 Compiler::~Compiler()

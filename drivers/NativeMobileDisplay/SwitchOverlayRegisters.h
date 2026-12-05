@@ -163,14 +163,26 @@ bool planeKeepsGeometry(const PlaneSet &p) const
            switch_display::sameGeometry(p.window[1], now.window[1]);
 }
 
+void holdPlane(PlaneSet p)
+{
+    if (!p.pendingSeq)
+        p.pendingSeq = p.seq;
+    if (planeHeldSet) {
+        const uint64_t prev = planeHeld.pendingSeq ? planeHeld.pendingSeq : planeHeld.seq;
+        if (prev && (!p.pendingSeq || prev < p.pendingSeq))
+            p.pendingSeq = prev;
+    }
+    planeHeld = p;
+    planeHeldSet = true;
+}
+
 // A set waits only for an overlay latch that is coming (its frame end restages it); with none coming, waiting would
 // hold every later swap's retirement for good, so the overlays that keep it from going out are dropped instead.
 bool planeHoldForLatch(const PlaneSet &p)
 {
     if (!planeLatch.requested())
         return false;
-    planeHeld = p;
-    planeHeldSet = true;
+    holdPlane(p);
     return true;
 }
 
@@ -213,9 +225,10 @@ bool planeStage(PlaneSet p, uint32_t &update, uint32_t &request)
         }
     }
     planeTarget = p;
-    if (!planeLatch.mayWrite()) {
-        planeHeld = p;
-        planeHeldSet = true;
+    const bool armedMerged = planeLatch.requested() && planeSetOf(planeLatch.armed).pendingSeq &&
+                             planeSetOf(planeLatch.armed).seq > planeSetOf(planeLatch.armed).pendingSeq;
+    if (!planeLatch.mayWrite() || armedMerged || !planeMayReplace()) {
+        holdPlane(p);
         return false;
     }
     if (!planeKeepsGeometry(p) && planeHoldForLatch(p))
@@ -232,8 +245,7 @@ bool planeStage(PlaneSet p, uint32_t &update, uint32_t &request)
     // Publishing the new commit must not make its first CSC initialization appear live.
     const bool live[2] = {planeWindowLive(planeWindowOf(p, 0)), planeWindowLive(planeWindowOf(p, 1))};
     if (planeLatch.write(commit) < 0) {
-        planeHeld = p;
-        planeHeldSet = true;
+        holdPlane(p);
         return false;
     }
     for (unsigned index = 0; index != 2; ++index)

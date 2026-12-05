@@ -709,9 +709,16 @@ TEST(HostWrittenVolatileWc, DirtyGenTracksNoCopyBuffersTexturesAndSharedHeaps)
     };
     EXPECT_TRUE(copyTex(bufTex));
     EXPECT_FALSE(copyTex(bufTex));
+    EXPECT_EQ(bufTex.cpuSeenGen.gen, bufTex.cpuDirtyGen);
+    EXPECT_FALSE(copyTex(bufTex));
+    gm20b::Texture bufTexCopy = bufTex;
+    EXPECT_EQ(bufTexCopy.cpuSeenGen.gen, 0u);
+    EXPECT_FALSE(copyTex(bufTexCopy));
+    EXPECT_EQ(bufTexCopy.cpuSeenGen.gen, bufTexCopy.cpuDirtyGen);
     bufTex.markCpuDirty();
     EXPECT_TRUE(copyTex(bufTex));
     EXPECT_FALSE(copyTex(bufTex));
+    EXPECT_EQ(bufTex.cpuSeenGen.gen, bufTex.cpuDirtyGen);
 
     uint32_t arena = 0;
     ASSERT_TRUE(dev.createArena(1u << 20, false, arena));

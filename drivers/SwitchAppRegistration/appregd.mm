@@ -29,10 +29,12 @@
 #import "installer_handler.h"
 #include "build_configuration.h"
 #import "bootstrap_registration.h"
+#import "steady_state.h"
 
 static NSString *const kJournalPath = @"/private/var/Switch/app-registration.plist";
 static NSString *const kAppliedPath =
     @"/private/var/mobile/Library/com.brunostjohn.switch.app-registration.applied.plist";
+static NSString *const kStatePath = @"/private/var/mobile/Library/com.brunostjohn.switch.app-registration.state.plist";
 static NSString *const kOverlayApplications = @"/private/var/Switch/overlay/Applications";
 static NSString *const kRegister = @"Register";
 static NSString *const kUnregister = @"Unregister";
@@ -215,8 +217,45 @@ static unsigned repairRegistrations(NSString *overlayApplications, NSString *app
     return failed;
 }
 
+static SwitchSteadyStatePaths defaultSteadyStatePaths(void)
+{
+    return {
+        .journalPath = kJournalPath,
+        .appliedPath = kAppliedPath,
+        .statePath = kStatePath,
+        .overlayApplications = kOverlayApplications,
+        .applications = @"/Applications",
+        .installerApp = @"/Applications/SwitchInstaller.app",
+        .internalDaemonRoot = @"/private/var/mobile/Containers/Data/InternalDaemon",
+        .migrationSentinel = @"/private/var/datamigrator/migrate",
+        .migrationMarker = @"/private/var/Switch/system-app-migration",
+        .migrationPrefs = @"/private/var/mobile/Library/Preferences/com.apple.migration.plist",
+        .osBuild = nil,
+    };
+}
+
+static BOOL writeAppliedTokens(NSArray<NSString *> *tokens, NSError **error)
+{
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:tokens
+                                                              format:NSPropertyListXMLFormat_v1_0
+                                                             options:0
+                                                               error:error];
+    return data && [data writeToFile:kAppliedPath
+                             options:NSDataWritingAtomic | NSDataWritingFileProtectionNone
+                               error:error];
+}
+
 static int applyJournal(void)
 {
+    const SwitchSteadyStatePaths statePaths = defaultSteadyStatePaths();
+    NSArray<NSString *> *prunedApplied = nil;
+    if (switch_steady_state_matches(&statePaths, &prunedApplied)) {
+        NSError *pruneError = nil;
+        if (!prunedApplied || writeAppliedTokens(prunedApplied, &pruneError))
+            return EXIT_SUCCESS;
+        os_log_error(logger, "SwitchAppRegistration: %{public}@ not written: %{public}@", kAppliedPath, pruneError);
+        return EXIT_FAILURE;
+    }
     NSDictionary *journal = [NSDictionary dictionaryWithContentsOfFile:kJournalPath] ?: @{};
     NSError *error = nil;
     if (!switch_app_registration_load(&error)) {
@@ -257,14 +296,7 @@ static int applyJournal(void)
     failed += requested - (unsigned)saved.count;
     [done unionSet:saved];
     if (![done isEqualToSet:applied]) {
-        NSData *data = [NSPropertyListSerialization
-            dataWithPropertyList:[done.allObjects sortedArrayUsingSelector:@selector(compare:)]
-                          format:NSPropertyListXMLFormat_v1_0
-                         options:0
-                           error:&error];
-        if (!data || ![data writeToFile:kAppliedPath
-                                options:NSDataWritingAtomic | NSDataWritingFileProtectionNone
-                                  error:&error]) {
+        if (!writeAppliedTokens([done.allObjects sortedArrayUsingSelector:@selector(compare:)], &error)) {
             os_log_error(logger, "SwitchAppRegistration: %{public}@ not written: %{public}@", kAppliedPath, error);
             return EXIT_FAILURE;
         }
@@ -273,6 +305,11 @@ static int applyJournal(void)
     if (!failed && !switch_register_installer_handler(&error)) {
         ++failed;
         os_log_error(logger, "SwitchAppRegistration: document handler registration failed: %{public}@", error);
+    }
+    if (!failed) {
+        NSError *stateError = nil;
+        if (!switch_steady_state_save(&statePaths, &stateError) && stateError)
+            os_log_error(logger, "SwitchAppRegistration: %{public}@ not written: %{public}@", kStatePath, stateError);
     }
     return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

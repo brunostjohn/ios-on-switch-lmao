@@ -16,6 +16,8 @@
 #                                    its state line, and the GPU clock count's thermal sample
 #   switch_thermal_shutdown_test     software shutdown below the hardware trip, its RTC record, the reset cause decoding
 #   switch_monotonic_base_test       SwitchMonotonicBase.h: kern.monotonicclock never reads below the previous boot's
+#   switch_thermal_rung_gate_test    SwitchThermalRungGate.h: the diode's and PLLX's cap trips and the fan to the CPU
+#                                    governor's interaction rung
 #   switch_thermal_dfll_test         SwitchThermalDfll.h against a stand-in SwitchThermal: a DFLL failure fails that
 #                                    raise and the next raise runs the same path; only -ENODEV ends the DFLL mode; no
 #                                    sleep in SwitchThermal.cpp where governor signals or ALERT wait
@@ -235,10 +237,19 @@ host_test(
 )
 
 host_test(
+    name = "switch_thermal_rung_gate_test",
+    srcs = [
+        "switch_thermal_rung_gate_test.cpp",
+        "//drivers/SwitchPower:SwitchThermalRungGate.h",
+    ],
+)
+
+host_test(
     name = "switch_thermal_dfll_test",
     srcs = [
         "switch_thermal_dfll_test.cpp",
         "//drivers/SwitchPower:SwitchThermalDfll.h",
+        "//drivers/SwitchPower:SwitchThermalDfllLandingMath.h",
         "//drivers/TegraDFLL:TegraDFLL.h",
     ],
     data = [
@@ -311,7 +322,9 @@ PERF_GOVERNOR_SRCS = [
     "//drivers/SwitchPower:SwitchPerfGovernorLine.h",
     "//drivers/SwitchPower:SwitchPerfGovernorState.h",
     "//drivers/SwitchPower:SwitchPower.h",
+    "//drivers/SwitchPower:SwitchWaitWindows.h",
     "//drivers/TegraDFLL:TegraDFLL.h",
+    "//kernel/switch:include/switch/wait_windows.h",
     "//drivers/TegraGM20B:TegraGM20BGpu.h",
 ]
 
@@ -422,6 +435,15 @@ host_test(
     srcs = [
         "switch_emc_hold_test.cpp",
         "//drivers/SwitchPower:SwitchEMCHold.h",
+    ],
+)
+
+host_test(
+    name = "switch_wait_windows_test",
+    srcs = [
+        "switch_wait_windows_test.cpp",
+        "//drivers/SwitchPower:SwitchWaitWindows.h",
+        "//kernel/switch:include/switch/wait_windows.h",
     ],
 )
 

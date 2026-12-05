@@ -1177,6 +1177,10 @@ void compositorSerializesEarlyPromisesOnSameSurface()
     drawManyInto(cb1, frame, o.state, 15);
     id<MTLCommandBuffer> cb2 = [queue commandBuffer];
     drawManyInto(cb2, frame, o.state, 15);
+    id<MTLCommandBuffer> cb3 = [queue commandBuffer];
+    drawManyInto(cb3, frame, o.state, 15);
+    id<MTLCommandBuffer> cb4 = [queue commandBuffer];
+    drawManyInto(cb4, frame, o.state, 15);
     id<MTLCommandBuffer> blocker = [blockQueue commandBuffer];
     drawInto(blocker, scratch, o.state);
 
@@ -1227,27 +1231,38 @@ void compositorSerializesEarlyPromisesOnSameSurface()
     const bool early1 = waitScheduledWithin(cb1, std::chrono::seconds(2), waiter1);
     EXPECT_TRUE(early1) << "first compositor CB must early-schedule";
     EXPECT_EQ(makes.load(std::memory_order_acquire), 1u);
-
-    [cb2 commit];
-    range0Guard.release();
     waiter1.join();
 
-    // Waiting for cb1's second range guarantees the submit worker ran applyChange(cb2) while cb1 still held its
-    // early-promised surface entry.
+    // Pipelined double/triple-buffered compositor frames chain early promises on the same surface without Busy stalls.
+    [cb2 commit];
+    [cb3 commit];
+    [cb4 commit];
+    range0Guard.release();
+
     ASSERT_FALSE(dispatch_semaphore_wait(inRange1, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))));
-    std::thread waiter2;
-    const bool early2 = waitScheduledWithin(cb2, std::chrono::milliseconds(200), waiter2);
-    EXPECT_FALSE(early2) << "second compositor CB writing same IOSurface must wait until first early promise retires";
-    EXPECT_EQ(makes.load(std::memory_order_acquire), 1u);
+    std::thread waiter2, waiter3, waiter4;
+    EXPECT_TRUE(waitScheduledWithin(cb2, std::chrono::seconds(2), waiter2))
+        << "second compositor CB writing same IOSurface must chain early promise";
+    waiter2.join();
+    EXPECT_TRUE(waitScheduledWithin(cb3, std::chrono::seconds(2), waiter3))
+        << "third compositor CB writing same IOSurface must chain early promise";
+    waiter3.join();
+    EXPECT_EQ(makes.load(std::memory_order_acquire), 3u);
+    EXPECT_FALSE(waitScheduledWithin(cb4, std::chrono::milliseconds(150), waiter4))
+        << "fourth concurrent CB writing same IOSurface must respect per-surface cap of 3";
 
     range1Guard.release();
-    waiter2.join();
+    waiter4.join();
     [blocker waitUntilCompleted];
     [cb1 waitUntilCompleted];
     [cb2 waitUntilCompleted];
+    [cb3 waitUntilCompleted];
+    [cb4 waitUntilCompleted];
     EXPECT_EQ(cb1.status, MTLCommandBufferStatusCompleted);
     EXPECT_EQ(cb2.status, MTLCommandBufferStatusCompleted);
-    EXPECT_EQ(makes.load(std::memory_order_acquire), 2u);
+    EXPECT_EQ(cb3.status, MTLCommandBufferStatusCompleted);
+    EXPECT_EQ(cb4.status, MTLCommandBufferStatusCompleted);
+    EXPECT_EQ(makes.load(std::memory_order_acquire), 4u);
 }
 
 void compositorEarlyPromisesCoverSurfaceBufferAndTextureBufferWrites()

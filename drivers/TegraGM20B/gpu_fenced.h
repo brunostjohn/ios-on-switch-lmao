@@ -118,6 +118,23 @@ static inline void stats_fences(struct tgm_chan *chan)
 	}
 	chan->stat_done = done;
 }
+#elif TGM_JOB_STAMPS
+/* The flight recorder without the statistics: each user channel's completed seqnos into its job ring, nothing else. */
+static inline void stats_fences(struct tgm_chan *chan)
+{
+	u32 done = tgm_chan_completed(chan);
+	u32 s = chan->stat_done;
+	volatile struct tgm_stamps *st = NULL;
+
+	if ((s32)(done - s) > CHAN_NSTAMPS)
+		s = done - CHAN_NSTAMPS;
+	for (; !chan->kernel && (s32)(done - s) > 0; s++) {
+		st = chan_stamps(chan, s + 1);
+		switch_gpu_job_ring(chan, s + 1, st->start.payload == s + 1 ? st->start.ns : 0,
+				    st->end.payload == s + 1 ? st->end.ns : 0);
+	}
+	chan->stat_done = done;
+}
 #else
 static inline void stats_fences(struct tgm_chan *chan)
 {
@@ -146,7 +163,7 @@ static inline void high_fenced(struct tgm_chan *chan, u32 from, u32 done)
 
 	tgm_deadline_clock(now, now_pt);
 	end_pt = stats_on() && last->end.payload == done ? last->end.ns : now_pt;
-	if (!chan->kernel && n && st->start.payload == from + 1)
+	if (stats_on() && !chan->kernel && n && st->start.payload == from + 1)
 		sample = tgm_deadline_pt_ns(tgm_gpu_span(end_pt, st->start.ns, tgm_high_end_pt));
 	if (!sample) {
 		for (i = 0; !biased && i < n; i++)

@@ -63,15 +63,24 @@ uint32_t registered(const std::vector<TegraGM20BAbiSurfaceUse> &uses, uint64_t h
 }
 }  // namespace
 
-const SetMember *SetView::find(uint64_t va, uint64_t bytes) const
+const SetMember *SetView::findSlow(uint64_t va, uint64_t bytes) const
 {
     const auto after = std::upper_bound(members.begin(), members.end(), va, [](uint64_t at, const SetMember &m) {
         return at < m.va;
     });
     if (after == members.begin())
         return nullptr;
-    const SetMember &m = *std::prev(after);
-    return va - m.va < m.bytes && bytes <= m.bytes - (va - m.va) ? &m : nullptr;
+    const auto it = std::prev(after);
+    const SetMember &m = *it;
+    if (va - m.va < m.bytes && bytes <= m.bytes - (va - m.va)) {
+        const uint32_t idx = uint32_t(it - members.begin());
+        if (findHint_[0] != idx) {
+            findHint_[1] = findHint_[0];
+            findHint_[0] = idx;
+        }
+        return &m;
+    }
+    return nullptr;
 }
 
 const SetMember *SetView::findHandle(uint64_t handle) const
@@ -113,19 +122,24 @@ void SetView::UseCache::save(uint32_t ch, uint32_t setId, bool isAdmitted, const
     valid = true;
 }
 
+// A registration by syncLock_'s owner, lock_ held through `l`: at its end, one more round for what joined during it
 class ResourceSet::SyncGuard {
 public:
-    explicit SyncGuard(ResourceSet &set) : set_(set)
+    SyncGuard(ResourceSet &set, std::unique_lock<gm20b::UnfairMutex> &own, std::unique_lock<gm20b::Mutex> &l,
+              Kernel &k)
+        : set_(set), own_(own), l_(l), k_(k)
     {
         set_.syncing_ = true;
     }
 
     ~SyncGuard()
     {
+        set_.foldLocked(l_, k_);
         set_.syncing_ = false;
         set_.leftDuringSync_.clear();
-        if (set_.syncWaiters_)
-            set_.syncDone_.notify_all();
+        // Unlock syncLock_ before lock_ so a joiner that acquires lock_ after foldLocked() cannot miss this owner's
+        // fold and still fail syncLock_.try_lock().
+        own_.unlock();
     }
 
     SyncGuard(const SyncGuard &) = delete;
@@ -133,17 +147,59 @@ public:
 
 private:
     ResourceSet &set_;
+    std::unique_lock<gm20b::UnfairMutex> &own_;
+    std::unique_lock<gm20b::Mutex> &l_;
+    Kernel &k_;
 };
 
-void ResourceSet::waitSyncLocked(std::unique_lock<gm20b::Mutex> &l)
+// Candidates of another owner's registration, until its last round: in no kernel set yet, so a job that records a use of
+// one names it (a job names the set meanwhile, view.joining); an `always` one, which jobs write without recording a use
+// (a zcull slot, the draw-time marks), every job names (view's outside). Each is made before its caller hands it out,
+// an always one at a command buffer's begin, before its first job, so no admitted command buffer's uses grow
+void ResourceSet::joinLocked(const Candidate *first, const Candidate *last, bool always)
 {
-    if (!syncing_)
+    for (const Candidate *c = first; c != last; ++c) {
+        if (std::any_of(members_.begin(), members_.end(), [&](const SetMember &m) {
+                return m.handle == c->bo->handle;
+            }))
+            continue;
+        insertInto(joined_, *c->bo, c->access, always);
+    }
+    version_.fetch_add(1, std::memory_order_release);
+}
+
+// One round, no more, for what joined or left during the owner's registration: what arrives during this round stays
+// every job's use (or the kernel's ended generation, for a free) until the next registration, so a stream of arrivals
+// never holds the owner
+void ResourceSet::foldLocked(std::unique_lock<gm20b::Mutex> &l, Kernel &k)
+{
+    if (joined_.empty() && !leftPending_)
         return;
-    ++syncWaiters_;
-    syncDone_.wait(l, [&] {
-        return !syncing_;
-    });
-    --syncWaiters_;
+    leftPending_ = false;
+    const std::vector<SetMember> taking = joined_;
+    std::vector<SetMember> trial = members_;
+    appendExcludedLocked(trial);
+    for (const SetMember &m : taking)
+        insertMemberInto(trial, m);
+    syncLocked(l, k, trial, "for members that joined a registration");
+    for (const SetMember &m : taking) {
+        const auto same = [&](const SetMember &e) {
+            return e.handle == m.handle && e.va == m.va;
+        };
+        // leaving() takes a freed one out of joined_
+        const auto at = std::find_if(joined_.begin(), joined_.end(), same);
+        if (at == joined_.end())
+            continue;
+        joined_.erase(at);
+        if (std::any_of(members_.begin(), members_.end(), same))
+            continue;
+        // not taken in (refused, or no set made): an always one stays every job's use, as add() told its caller
+        if (m.always) {
+            excluded_.erase(std::remove_if(excluded_.begin(), excluded_.end(), same), excluded_.end());
+            insertMemberInto(outside_, m);
+        }
+    }
+    version_.fetch_add(1, std::memory_order_release);
 }
 
 void ResourceSet::insertMemberInto(std::vector<SetMember> &list, const SetMember &member)
@@ -180,13 +236,14 @@ bool ResourceSet::eraseLocked(uint64_t handle)
     const auto gone = [&](const SetMember &m) {
         return m.handle == handle;
     };
-    const size_t before = members_.size() + outside_.size() + excluded_.size();
+    const size_t before = members_.size() + outside_.size() + excluded_.size() + joined_.size();
     members_.erase(std::remove_if(members_.begin(), members_.end(), gone), members_.end());
     outside_.erase(std::remove_if(outside_.begin(), outside_.end(), gone), outside_.end());
     excluded_.erase(std::remove_if(excluded_.begin(), excluded_.end(), gone), excluded_.end());
+    joined_.erase(std::remove_if(joined_.begin(), joined_.end(), gone), joined_.end());
     pendingHostWrites_.erase(std::remove(pendingHostWrites_.begin(), pendingHostWrites_.end(), handle),
                              pendingHostWrites_.end());
-    return members_.size() + outside_.size() + excluded_.size() != before;
+    return members_.size() + outside_.size() + excluded_.size() + joined_.size() != before;
 }
 
 void ResourceSet::noteHostWrite(uint64_t handle)
@@ -421,9 +478,25 @@ bool ResourceSet::syncLocked(std::unique_lock<gm20b::Mutex> &l, Kernel &k, std::
 
 bool ResourceSet::add(Kernel &k, std::initializer_list<Candidate> candidates, bool always)
 {
+    std::unique_lock<gm20b::UnfairMutex> own(syncLock_, std::try_to_lock);
     std::unique_lock<gm20b::Mutex> l(lock_);
-    waitSyncLocked(l);
-    SyncGuard guard(*this);
+    if (!own.owns_lock() && !set_) {
+        // no set for a job to name: what joined would be an unnamed job's use when the registration makes it a member
+        l.unlock();
+        own.lock();
+        l.lock();
+    }
+    if (!own.owns_lock()) {
+        joinLocked(candidates.begin(), candidates.end(), always);
+        l.unlock();
+        // the owner may have ended before the join: then its last round is this thread's
+        if (!own.try_lock())
+            return true;
+        l.lock();
+        SyncGuard guard(*this, own, l, k);
+        return true;
+    }
+    SyncGuard guard(*this, own, l, k);
     return addSyncLocked(l, k, candidates.begin(), candidates.end(), always, "for a new member");
 }
 
@@ -439,8 +512,11 @@ void ResourceSet::addPending(Kernel &k)
 {
     if (!hasPending_.load(std::memory_order_acquire))
         return;
+    // another's registration: they stay named per job by address, for the next begin
+    std::unique_lock<gm20b::UnfairMutex> own(syncLock_, std::try_to_lock);
+    if (!own.owns_lock())
+        return;
     std::unique_lock<gm20b::Mutex> l(lock_);
-    waitSyncLocked(l);
     std::vector<std::pair<Bo, uint32_t>> batch;
     batch.swap(pending_);
     hasPending_.store(false, std::memory_order_relaxed);
@@ -450,7 +526,7 @@ void ResourceSet::addPending(Kernel &k)
     candidates.reserve(batch.size());
     for (const auto &[bo, access] : batch)
         candidates.push_back({&bo, access});
-    SyncGuard guard(*this);
+    SyncGuard guard(*this, own, l, k);
     addSyncLocked(l, k, candidates.data(), candidates.data() + candidates.size(), false, "for an unparked member");
 }
 
@@ -509,8 +585,8 @@ bool ResourceSet::addSyncLocked(std::unique_lock<gm20b::Mutex> &l, Kernel &k, co
 
 void ResourceSet::promote(Kernel &k, uint64_t handle)
 {
+    std::unique_lock<gm20b::UnfairMutex> own(syncLock_);
     std::unique_lock<gm20b::Mutex> l(lock_);
-    waitSyncLocked(l);
     bool changed = false;
     std::vector<SetMember> trial = members_;
     appendExcludedLocked(trial);
@@ -527,7 +603,7 @@ void ResourceSet::promote(Kernel &k, uint64_t handle)
     for (SetMember &m : outside_)
         if (m.handle == handle)
             m.access |= TegraGM20BSurfaceWrite;
-    SyncGuard guard(*this);
+    SyncGuard guard(*this, own, l, k);
     syncLocked(l, k, trial, "for a written member");
 }
 
@@ -535,8 +611,8 @@ void ResourceSet::remove(Kernel &k, const std::vector<uint64_t> &handles)
 {
     if (handles.empty())
         return;
+    std::unique_lock<gm20b::UnfairMutex> own(syncLock_);
     std::unique_lock<gm20b::Mutex> l(lock_);
-    waitSyncLocked(l);
     bool changed = false;
     for (uint64_t handle : handles) {
         dropPendingLocked(handle);
@@ -548,7 +624,7 @@ void ResourceSet::remove(Kernel &k, const std::vector<uint64_t> &handles)
     if (!changed)
         return;
     version_.fetch_add(1, std::memory_order_release);
-    SyncGuard guard(*this);
+    SyncGuard guard(*this, own, l, k);
     if (members_.empty()) {
         if (const uint32_t oldSet = set_) {
             set_ = 0;
@@ -577,13 +653,27 @@ bool ResourceSet::leaving(uint64_t handle)
     return true;
 }
 
+// Another owner's registration in flight takes the member out (leaving() listed it in leftDuringSync_); one not yet
+// registering, or past its last round, is asked for a round. Should it have passed that too, the kernel has taken the
+// freed member out itself and ended the generation, which the next job's renew answers.
 void ResourceSet::left(Kernel &k)
 {
+    std::unique_lock<gm20b::UnfairMutex> own(syncLock_, std::try_to_lock);
     std::unique_lock<gm20b::Mutex> l(lock_);
-    waitSyncLocked(l);
-    if (members_.empty() && excluded_.empty() && outside_.empty()) {
+    if (!own.owns_lock()) {
+        if (syncing_)
+            return;
+        leftPending_ = true;
+        l.unlock();
+        if (!own.try_lock())
+            return;
+        l.lock();
+        SyncGuard guard(*this, own, l, k);
+        return;
+    }
+    if (members_.empty() && excluded_.empty() && outside_.empty() && joined_.empty()) {
         if (const uint32_t oldSet = set_) {
-            SyncGuard guard(*this);
+            SyncGuard guard(*this, own, l, k);
             set_ = 0;
             generation_ = 0;
             mirror_ = nullptr;
@@ -594,7 +684,8 @@ void ResourceSet::left(Kernel &k)
         }
         return;
     }
-    SyncGuard guard(*this);
+    leftPending_ = false;
+    SyncGuard guard(*this, own, l, k);
     std::vector<SetMember> trial = members_;
     appendExcludedLocked(trial);
     syncLocked(l, k, trial, "after a member's free");
@@ -602,13 +693,13 @@ void ResourceSet::left(Kernel &k)
 
 ResourceSet::Renewal ResourceSet::renew(Kernel &k, uint32_t generation)
 {
+    std::unique_lock<gm20b::UnfairMutex> own(syncLock_);
     std::unique_lock<gm20b::Mutex> l(lock_);
-    waitSyncLocked(l);
     if (generation != generation_)
         return Renewal::renewed;
     if (!mirror_ || __atomic_load_n(mirror_, __ATOMIC_ACQUIRE) == generation_)
         return Renewal::current;
-    SyncGuard guard(*this);
+    SyncGuard guard(*this, own, l, k);
     std::vector<SetMember> trial = members_;
     appendExcludedLocked(trial);
     return syncLocked(l, k, trial, "for an ended generation") ? Renewal::renewed : Renewal::refused;
@@ -624,6 +715,10 @@ void ResourceSet::view(SetView &v) const
     v.removals = removals_;
     v.members = members_;
     v.outside = outside_;
+    for (const SetMember &m : joined_)
+        if (m.always)
+            v.outside.push_back(m);
+    v.joining = !joined_.empty();
     v.version = version_.load(std::memory_order_relaxed);
 }
 
@@ -740,6 +835,7 @@ bool submitInSet(Kernel &k, ResourceSet &set, SetView &view, bool named, KernelJ
             job.uses = uses->uses().data();
             job.useCount = uint32_t(uses->uses().size());
         }
+        attemptNamed = attemptNamed || (view.joining && view.set);
         job.set = attemptNamed ? view.set : 0;
         job.generation = job.set ? view.generation : 0;
         job.hostWritten = attemptHostWritten;

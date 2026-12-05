@@ -3,15 +3,32 @@ import HWTestCore
 
 /// Each row is observed on its own, so a test's result redraws its row, not the list. Changed on the main thread only.
 final class RowState: ObservableObject, Identifiable {
+    static let summaryMetricLimit = 8
+
     let test: any HWTest
-    @Published var record: TestRecord?
+    let subtitle: String
+    @Published var record: TestRecord? {
+        didSet {
+            metricsSummary = Self.formatMetricsSummary(record?.outcome.metrics)
+        }
+    }
     @Published var running = false
     @Published var started: Date?
+    private(set) var metricsSummary = ""
 
     var id: String { test.id }
 
     init(test: any HWTest) {
         self.test = test
+        self.subtitle = test.id + (test.interactive ? " · interactive" : "")
+    }
+
+    static func formatMetricsSummary(_ metrics: Metrics?) -> String {
+        guard let metrics, !metrics.keys.isEmpty else { return "" }
+        let ordered = metrics.ordered
+        let head = ordered.prefix(summaryMetricLimit).map { "\($0.0)=\($0.1.logText)" }.joined(separator: "  ")
+        let extra = ordered.count - summaryMetricLimit
+        return extra > 0 ? "\(head)  +\(extra) more" : head
     }
 }
 
@@ -44,18 +61,11 @@ final class RunList: ObservableObject {
 
         static func from(_ row: RowState) -> RowSnapshot {
             let outcome = row.record?.outcome
-            let metricsText: String
-            if let outcome, !outcome.metrics.keys.isEmpty {
-                metricsText =
-                    outcome.metrics.ordered.prefix(8).map { "\($0.0)=\($0.1.logText)" }.joined(separator: "  ")
-            } else {
-                metricsText = ""
-            }
             let startedText = row.started?.formatted(date: .omitted, time: .standard) ?? ""
             return RowSnapshot(
                 id: row.id, name: row.test.name, subsystem: row.test.subsystem.rawValue,
                 interactive: row.test.interactive, running: row.running, startedText: startedText,
-                verdict: outcome?.verdict, metricsText: metricsText, detail: outcome?.detail ?? ""
+                verdict: outcome?.verdict, metricsText: row.metricsSummary, detail: outcome?.detail ?? ""
             )
         }
     }

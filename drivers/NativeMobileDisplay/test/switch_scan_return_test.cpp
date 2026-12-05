@@ -83,7 +83,8 @@ TEST(ScanReturnSource, TheDisplayChecksEveryHandBackAndFrameEnd)
     const CodeText taken = Block(source, "void noteTaken(const OriginalLegacySwapRequest *request, uint64_t kickAt)");
     EXPECT_TRUE(taken.before("take(request);", "scanReturnTaken(request);"));
     EXPECT_TRUE(taken.has("readbackTaken();"));
-    const CodeText retire = Block(source, "bool retireSwap(const OriginalLegacySwapRequest *request, bool force)");
+    const CodeText retire =
+        Block(source, "bool retireSwap(const OriginalLegacySwapRequest *request, bool force, uint64_t shownAt = 0)");
     EXPECT_TRUE(retire.before("scanReturnRetired(request);", "untake(request);"));
     const CodeText tick = Block(source, "void vblankTick()");
     EXPECT_TRUE(tick.before("checkRotation();", "scanReturnFrameEnd();"));

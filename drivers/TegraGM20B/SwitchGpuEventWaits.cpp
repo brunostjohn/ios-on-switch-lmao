@@ -101,7 +101,7 @@ extern "C" void switch_gpu_event_waits_commit(switch_gpu_event_waits **owned)
 	else
 		s->waits = batch;
 	s->waitsTail = batch;
-	__atomic_store_n(&s->pendingSignals, s->pendingSignals + 1u, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&s->pendingSignals, 1u, __ATOMIC_ACQ_REL);
 	IOLockUnlock(s->lock);
 	switch_gpu_events_schedule();
 }
@@ -144,13 +144,15 @@ int switch_gpu_event_waits_query_locked(switch_gpu_event_waits *batch)
 // the waiter's own failure fails it (switch_gpu_event_waits_query_locked).
 int switch_gpu_event_waits_producers_locked(const switch_gpu_event_waits *batch)
 {
-	bool pending = batch->previous && !batch->previous->result;
+	bool pending =
+		batch->previous && !__atomic_load_n(&batch->previous->result, __ATOMIC_ACQUIRE);
 	for (uint32_t i = 0; i < batch->count; ++i) {
 		const auto *use = batch->uses[i];
-		const int result = use->authority ? use->authority->result
-				   : use->batchAuthority
-					   ? use->batchAuthority->result
-					   : switch_gpu_backing_token_status(&use->token);
+		const int result =
+			use->authority ? __atomic_load_n(&use->authority->result, __ATOMIC_ACQUIRE)
+			: use->batchAuthority
+				? __atomic_load_n(&use->batchAuthority->result, __ATOMIC_ACQUIRE)
+				: switch_gpu_backing_token_status(&use->token);
 		pending |= result == 0;
 	}
 	return pending ? 0 : 1;

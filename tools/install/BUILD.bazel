@@ -36,6 +36,7 @@ py_library(
         "direct.py",
         "direct_stream.py",
         "disks.py",
+        "events.py",
         "extents.py",
         "fill.py",
         "folder.py",
@@ -263,6 +264,18 @@ py_test(
     srcs = [
         "artifacts.py",
         "bootstrap_test.py",
+    ],
+    deps = [":lib"],
+)
+
+# events.py against macOS's own APFS and fseventsd on a scratch image: hdiutil and diskutil, so macOS, outside the sandbox.
+py_test(
+    name = "events_image_test",
+    size = "large",
+    srcs = ["events_image_test.py"],
+    tags = [
+        "local",
+        "manual",
     ],
     deps = [":lib"],
 )

@@ -44,6 +44,37 @@ TEST(TegraDfllLanding, AFloorBetweenRequestStepsLandsTheTopRow)
 	});
 }
 
+// The governor's interaction rung, NVIDIA's speedo-0 maximum: a whole DVCO step (MULT 77) with nothing skipped, landed
+// from 1785 MHz and left again.
+namespace
+{
+void rungLandsAndComesBack(unsigned long floor)
+{
+	constexpr unsigned long kRung = 1963500000UL;
+	ASSERT_EQ(tegra_dfll_landing_start(floor, kPerLutStep, 1785 * kMHz), 0);
+	tegra_dfll_landing_run_ms(kSettleMs);
+	askAndSettle(kRung);
+	expectLanded(kRung, "1963.5 MHz from 1785");
+	askAndSettle(1785 * kMHz);
+	expectLanded(1785 * kMHz, "1785 MHz from 1963.5");
+}
+}  // namespace
+
+TEST(TegraDfllLanding, TheInteractionRungLandsAndComesBack)
+{
+	switch_ios::test::ExpectPassesInFreshProcess([] {
+		rungLandsAndComesBack(1797 * kMHz);
+	});
+}
+
+// The device ran 1785 MHz as 1938 MHz skipped (cpu.dfll_landing: FREQ_REQ MULT 76, SCALE 235).
+TEST(TegraDfllLanding, TheInteractionRungLandsFromTheDevicesFloor)
+{
+	switch_ios::test::ExpectPassesInFreshProcess([] {
+		rungLandsAndComesBack(1938 * kMHz);
+	});
+}
+
 TEST(TegraDfllLanding, AFloorOnARequestStepLandsTheTopRow)
 {
 	switch_ios::test::ExpectPassesInFreshProcess([] {

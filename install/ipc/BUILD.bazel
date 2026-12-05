@@ -1,0 +1,40 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel/lint:defs.bzl", "lint_files")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+rust_library(
+    name = "switch_ipc",
+    srcs = [
+        "src/client.rs",
+        "src/lib.rs",
+        "src/protocol.rs",
+        "src/server.rs",
+        "src/transport.rs",
+    ],
+    crate_root = "src/lib.rs",
+    deps = [
+        "//install/session:switch_session",
+        "@installer_crates//:serde",
+        "@installer_crates//:serde_json",
+        "@installer_crates//:thiserror",
+    ] + select({
+        "@platforms//os:windows": ["@installer_crates//:windows-sys"],
+        "//conditions:default": ["@installer_crates//:libc"],
+    }),
+)
+
+rust_test(
+    name = "switch_ipc_test",
+    size = "small",
+    srcs = ["tests/ipc_test.rs"],
+    crate_root = "tests/ipc_test.rs",
+    deps = [
+        ":switch_ipc",
+        "//install/session:switch_session",
+        "@installer_crates//:serde_json",
+        "@installer_crates//:tempfile",
+    ],
+)

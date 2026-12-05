@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MIT
 #include "facade_compute.h"
 #include "facade_drawn.h"
+#include "../TegraGM20BMetalFresh.h"
+#include "../completion_source.h"
 #include "bazel/testing/fresh_process.h"
 
 #include <gtest/gtest.h>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -242,6 +246,78 @@ void directCommitFusesConsecutiveLoadPassesAndStopsOnTargetSample()
     }
 }
 
+void clientCommitsDirectlyWhileAnUnrelatedTextureWaits()
+{
+    const std::string metallib = writeMetallib();
+    const std::string pack = writePack(packKey(kPacked), {}, {}, true, "", {}, fragmentTexEntry());
+    NSString *why = nil;
+    id<MTLDevice> device = open(pack, &why);
+    ASSERT_NE(device, nil) << (why.UTF8String ?: "?");
+    metal_complete_states(dir().c_str());
+    NSError *error = nil;
+    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&error];
+    ASSERT_NE(library, nil) << text(error);
+    id<MTLRenderPipelineState> state =
+        [device newRenderPipelineStateWithDescriptor:descriptor(library, kPacked) error:&error];
+    ASSERT_NE(state, nil) << text(error);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLTexture> target = makeTexture(device, 64, 64, false, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    id<MTLTexture> source = makeTexture(device, 64, 64, false, MTLTextureUsageShaderRead);
+    id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
+    ASSERT_TRUE(target != nil && source != nil && sampler != nil);
+
+    {
+        id<MTLCommandBuffer> warm = [queue commandBuffer];
+        drawPass(warm, target, state, MTLLoadActionClear, 0, 0, source, sampler);
+        [warm commit];
+        [warm waitUntilCompleted];
+        ASSERT_EQ(warm.status, MTLCommandBufferStatusCompleted) << text(warm.error);
+        SwitchMetalQueue *rawQueue = (SwitchMetalQueue *)queue;
+        for (int i = 0; i < 200 && rawQueue->_queuedOnSubmit.load(std::memory_order_acquire) != 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ASSERT_EQ(rawQueue->_queuedOnSubmit.load(std::memory_order_acquire), 0u);
+    }
+    ASSERT_FALSE(gm20bHasFreshPending());
+
+    id<MTLTexture> waiting = makeTexture(device, 64, 64, false, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    ASSERT_NE(waiting, nil);
+    ASSERT_TRUE(gm20bHasFreshPending());
+
+    {
+#if SWITCH_METAL_DIAGNOSTICS
+        const uint64_t deferredBefore = gRM->stats.deferred.load(std::memory_order_relaxed);
+#endif
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        drawPass(cb, target, state, MTLLoadActionClear, 0, 0, source, sampler);
+        [cb commit];
+        [cb waitUntilCompleted];
+        ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted) << text(cb.error);
+        EXPECT_EQ(pathOf(cb), "gm20b");
+#if SWITCH_METAL_DIAGNOSTICS
+        EXPECT_EQ(gRM->stats.deferred.load(std::memory_order_relaxed), deferredBefore)
+            << "an unrelated waiting texture must not force a client frame off direct commit";
+#endif
+        EXPECT_TRUE(gm20bHasFreshPending()) << "the unrelated texture must stay queued until named";
+    }
+
+    {
+#if SWITCH_METAL_DIAGNOSTICS
+        const uint64_t deferredBefore = gRM->stats.deferred.load(std::memory_order_relaxed);
+#endif
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        drawPass(cb, target, state, MTLLoadActionClear, 0, 0, waiting, sampler);
+        [cb commit];
+        [cb waitUntilCompleted];
+        ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted) << text(cb.error);
+        EXPECT_EQ(pathOf(cb), "gm20b");
+#if SWITCH_METAL_DIAGNOSTICS
+        EXPECT_EQ(gRM->stats.deferred.load(std::memory_order_relaxed), deferredBefore + 1)
+            << "a client frame naming the waiting texture must fall back to fill it first";
+#endif
+        EXPECT_FALSE(gm20bHasFreshPending());
+    }
+}
+
 void encodeAheadFusesClosedPasses()
 {
     const Opened o = openPacked(false);
@@ -455,6 +531,194 @@ void renderServerLargeCommandBufferSplitsBeyondThreeRanges()
 
 }  // namespace
 
+@protocol SwitchResourceWaitSPI
+- (void)waitUntilComplete;
+@end
+
+namespace {
+
+using namespace drawn;
+
+// The bound of a wait for something the device or the test's own thread is about to do: a hang guard inside the
+// test's timeout, not a deadline a busy machine can make the test lose
+constexpr auto kHangGuard = std::chrono::seconds(60);
+
+// The job the model holds in flight: the newest submitted, under `lock`; `changed` at each job and at the release
+struct Held {
+    std::mutex lock;
+    std::condition_variable changed;
+    uint32_t channel = 0, seqno = 0;
+};
+
+void resourceWaitUntilCompleteTracksPerResourceFence()
+{
+    const Opened o = openPacked(true);
+    ASSERT_TRUE(o.device != nil && o.state != nil) << o.why;
+
+    id<MTLCommandQueue> queue = [o.device newCommandQueue];
+    id<MTLTexture> doneTex = makeTexture(o.device, 64, 64, false, MTLTextureUsageRenderTarget);
+    id<MTLTexture> busyTex = makeTexture(o.device, 64, 64, false, MTLTextureUsageRenderTarget);
+    id<MTLTexture> untouchedTex = makeTexture(o.device, 64, 64, false, MTLTextureUsageRenderTarget);
+    ASSERT_TRUE(doneTex != nil && busyTex != nil && untouchedTex != nil);
+
+    // Complete a write to doneTex first.
+    id<MTLCommandBuffer> cb1 = [queue commandBuffer];
+    drawPass(cb1, doneTex, o.state, MTLLoadActionClear);
+    [cb1 commit];
+    [cb1 waitUntilCompleted];
+    ASSERT_EQ(cb1.status, MTLCommandBufferStatusCompleted);
+
+    // Hold the next job (writing busyTex) incomplete on the GPU fence page. A kernel's WaitFence waits for a job in
+    // flight, so the model's does too (blockUntil). With none the model answers a held job's wait kIOReturnTimeout at
+    // once; the completion thread asks the kernel for a quiet range's interrupt a display period after it
+    // (completion_source.h) and takes three such answers as a killed channel, which fails the command buffer.
+    kernel_model::Model &m = kernel_model::model;
+    Held held;
+    const kernel_model::HooksCleared cleared;
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        m.inFlight = true;
+        m.jobAdded = [&m, &held] {
+            std::lock_guard<std::mutex> g(held.lock);
+            held.channel = m.jobs.back().channel;
+            held.seqno = m.jobs.back().seqno;
+            held.changed.notify_all();
+        };
+        m.blockUntil = [&m, &held](uint32_t channel, uint32_t seqno) {
+            std::unique_lock<std::mutex> g(held.lock);
+            return held.changed.wait_for(g, kHangGuard, [&] {
+                return int32_t(__atomic_load_n(&m.fence(channel - 1).completed, __ATOMIC_ACQUIRE) - seqno) >= 0;
+            });
+        };
+    }
+
+    id<MTLCommandBuffer> cb2 = [queue commandBuffer];
+    drawPass(cb2, busyTex, o.state, MTLLoadActionClear);
+    [cb2 commit];
+    uint32_t heldSeqno = 0;
+    {
+        std::unique_lock<std::mutex> g(held.lock);
+        ASSERT_TRUE(held.changed.wait_for(g, kHangGuard, [&] {
+            return held.seqno != 0;
+        }));
+        heldSeqno = held.seqno;
+    }
+    ASSERT_EQ(gRM->raw->submitted(), heldSeqno);
+
+    // Waiting on untouchedTex or already-completed doneTex returns while cb2's fence is held: one that stalled on that
+    // fence could not return before the release below.
+    const auto finishesWhileHeld = [](id<MTLTexture> tex) {
+        std::promise<void> done;
+        auto fut = done.get_future();
+        std::thread([tex, p = std::move(done)]() mutable {
+            [(id<SwitchResourceWaitSPI>)tex waitUntilComplete];
+            p.set_value();
+        }).detach();
+        return fut.wait_for(kHangGuard) == std::future_status::ready;
+    };
+    EXPECT_TRUE(finishesWhileHeld(untouchedTex));
+    EXPECT_TRUE(finishesWhileHeld(doneTex));
+    // held past a display period, when the completion thread is in the kernel's wait for cb2's job
+    std::this_thread::sleep_for(std::chrono::nanoseconds(2 * gm20b::kFrameEndNs));
+
+    // Complete cb2 so waitUntilComplete on busyTex and cb2 finish cleanly: what follows it completes on its own.
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        std::lock_guard<std::mutex> g(held.lock);
+        m.inFlight = false;
+        m.jobAdded = nullptr;
+        __atomic_store_n(&m.fence(held.channel - 1).completed, held.seqno, __ATOMIC_RELEASE);
+    }
+    held.changed.notify_all();
+    [(id<SwitchResourceWaitSPI>)busyTex waitUntilComplete];
+    [cb2 waitUntilCompleted];
+    EXPECT_EQ(cb2.status, MTLCommandBufferStatusCompleted) << text(cb2.error);
+}
+
+void ringGrowsInsteadOfWaitingOnHeldInFlightGpu()
+{
+    const Opened o = openPacked(false);
+    ASSERT_TRUE(o.device != nil && o.state != nil) << o.why;
+
+    id<MTLCommandQueue> queue = [o.device newCommandQueue];
+    id<MTLTexture> tex = makeTexture(o.device, 64, 64, false, MTLTextureUsageRenderTarget);
+    ASSERT_NE(tex, nil);
+    // Warm up the channel and fresh texture fill before holding GPU completions.
+    ASSERT_GE(jobsOfDrawn(queue, tex, o.state, nil), 1u);
+
+    kernel_model::Model &m = kernel_model::model;
+    const kernel_model::HooksCleared cleared;
+    std::mutex gateLock;
+    std::condition_variable gateCv;
+    bool released = false;
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        m.inFlight = true;
+        m.blockUntil = [&m, &gateLock, &gateCv, &released](uint32_t ch, uint32_t seq) {
+            std::unique_lock<std::mutex> gl(gateLock);
+            return gateCv.wait_for(gl, std::chrono::seconds(15), [&] {
+                return released && int32_t(__atomic_load_n(&m.fence(ch - 1).completed, __ATOMIC_ACQUIRE) - seq) >= 0;
+            });
+        };
+    }
+
+    const uint64_t waitsBefore = gRM->raw->stats.ringWaits.load();
+    const uint64_t grownBefore = gRM->raw->stats.ringsOutgrown.load();
+
+    // Submit 32 multi-pass CBs (>400 KiB push words > 256 KiB initial client push ring) while GPU completions are held;
+    // Device::alloc(Ring&) must grow via outgrow() without blocking on WaitFence.
+    constexpr int kBuffers = 32;
+    NSMutableArray<id<MTLCommandBuffer>> *cbs = [NSMutableArray array];
+    for (int i = 0; i < kBuffers; ++i) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        for (int p = 0; p < 4; ++p)
+            drawPass(cb, tex, o.state, MTLLoadActionClear, 0, 0, nil, nil, 128);
+        [cb commit];
+        [cbs addObject:cb];
+    }
+
+    for (int i = 0; i < 600; ++i) {
+        bool allSubmitted = true;
+        for (id<MTLCommandBuffer> cb in cbs) {
+            if (!((SwitchMetalCommandBuffer *)cb)->_submittedAll.load(std::memory_order_acquire)) {
+                allSubmitted = false;
+                break;
+            }
+        }
+        if (allSubmitted)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_EQ(gRM->raw->stats.ringWaits.load(), waitsBefore);
+    EXPECT_GT(gRM->raw->stats.ringsOutgrown.load(), grownBefore);
+
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        std::lock_guard<std::mutex> gl(gateLock);
+        m.inFlight = false;
+        for (const auto &j : m.jobs)
+            __atomic_store_n(&m.fence(j.channel - 1).completed, j.seqno, __ATOMIC_RELEASE);
+        released = true;
+    }
+    gateCv.notify_all();
+    for (id<MTLCommandBuffer> cb in cbs) {
+        [cb waitUntilCompleted];
+        EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << text(cb.error);
+    }
+}
+
+}  // namespace
+
+TEST(GM20BFacadeRuntimePacing, ResourceWaitUntilCompleteTracksPerResourceFence)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(resourceWaitUntilCompleteTracksPerResourceFence);
+}
+
+TEST(GM20BFacadeRuntimePacing, RingGrowsInsteadOfWaitingOnHeldInFlightGpu)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(ringGrowsInsteadOfWaitingOnHeldInFlightGpu);
+}
+
 TEST(GM20BFacadeRuntimePacing, PassReadFastHitsMipLevelAndRotatedTargets)
 {
     switch_ios::test::ExpectPassesInFreshProcess(passReadFastHitsMipLevelAndRotatedTargets);
@@ -463,6 +727,11 @@ TEST(GM20BFacadeRuntimePacing, PassReadFastHitsMipLevelAndRotatedTargets)
 TEST(GM20BFacadeRuntimePacing, DirectCommitFusesConsecutiveLoadPassesAndStopsOnTargetSample)
 {
     switch_ios::test::ExpectPassesInFreshProcess(directCommitFusesConsecutiveLoadPassesAndStopsOnTargetSample);
+}
+
+TEST(GM20BFacadeRuntimePacing, ClientCommitsDirectlyWhileAnUnrelatedTextureWaits)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(clientCommitsDirectlyWhileAnUnrelatedTextureWaits);
 }
 
 TEST(GM20BFacadeRuntimePacing, EncodeAheadFusesClosedPasses)

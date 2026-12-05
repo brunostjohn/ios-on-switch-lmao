@@ -18,6 +18,16 @@ bool freshBuffer(uint64_t bytes, uint64_t run, switch_iokit_fresh_cache cache,
 		memory->release();
 		return false;
 	}
+	// Cached fresh memory is non-persistent, so its _memRef is built lazily on the first task map; trigger it once
+	// here on the refill thread so BoAlloc+Map does not pay mach_make_memory_entry on the allocating thread.
+	if (cache == SWITCH_IOKIT_FRESH_CACHED) {
+		const IOByteCount warmLen =
+			memory->getLength() < PAGE_SIZE ? memory->getLength() : PAGE_SIZE;
+		if (IOMemoryMap *warm = memory->createMappingInTask(
+			    kernel_task, 0, kIOMapAnywhere | kIOMapUnique | kIOMapDefaultCache, 0,
+			    warmLen))
+			warm->release();
+	}
 	*out = {memory, nullptr, cpu};
 	return true;
 }

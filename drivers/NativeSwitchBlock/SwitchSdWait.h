@@ -22,8 +22,16 @@ inline bool switchSdShouldWakePipeline(SwitchSdWaitMode mode, bool hasPendingWor
     return false;
 }
 
+constexpr uint64_t kSwitchSdFlushReadLimitNs = 50000000ULL;
+
 inline bool switchSdHasFlushWork(bool hasSyncs, bool hasFuaPending, uint32_t queuedTier0Reads, unsigned chainsSinceSync,
                                  unsigned syncDeferChains)
 {
     return (hasSyncs || hasFuaPending) && (queuedTier0Reads == 0u || chainsSinceSync >= syncDeferChains);
+}
+
+inline bool switchSdAllowFlushReads(uint64_t nowNs, uint64_t flushBeganNs,
+                                    uint64_t limitNs = kSwitchSdFlushReadLimitNs)
+{
+    return nowNs < flushBeganNs || nowNs - flushBeganNs < limitNs;
 }

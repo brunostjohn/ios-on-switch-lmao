@@ -351,6 +351,17 @@ void BlitEncoder::end()
         cb_->computeReleased_ = beforeComputeReleased_;
         cb_->pendingShaderFlush_ = beforePendingShaderFlush_;
     }
+#if SWITCH_METAL_DIAGNOSTICS
+    if (p_.at != opened_ && cb_->drawTimes_) {
+        TimedLabel l;
+        l.kind = TimedKind::Blit;
+        const uint32_t index = dev_->drawTimes_.reserve(*cb_->drawTimes_, l);
+        if (index != kNoMark) {
+            room(kTimedMarkWords);
+            dev_->emitDrawTime(p_, index);
+        }
+    }
+#endif
     checkRoom(p_, "a blit encoder");
     cb_->loops_.closeSegment(stream());
     dev_->push_.head = uint64_t(reinterpret_cast<uint8_t *>(p_.at) - dev_->push_.bo.cpu);

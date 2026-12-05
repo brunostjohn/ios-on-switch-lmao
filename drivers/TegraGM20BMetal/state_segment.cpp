@@ -66,23 +66,4 @@ void matrixCall(std::vector<PushBody> &bodies, uint32_t *start, uint32_t *at, ui
         bodies.push_back(PushBody::resident(clampVa, clampWords, TegraGM20BPushNoPrefetch));
 }
 
-uint64_t appendBodies(PushBatches &pushes, const std::vector<PushBody> &bodies,
-                      const std::function<uint64_t(const uint32_t *)> &ringVa)
-{
-    uint64_t words = 0;
-    for (const PushBody &b : bodies) {
-        if (b.va) {
-            pushes.append({b.va, b.words, b.flags}, false);
-        } else if (b.second > b.first) {
-            pushes.append({ringVa(b.first), uint32_t(b.second - b.first), 0});
-            if (b.incomplete)
-                pushes.back().flags |= TegraGM20BPushIncomplete;
-            words += uint64_t(b.second - b.first);
-        }
-        if (b.batchEnd)
-            pushes.finishBatch();
-    }
-    return words;
-}
-
 }  // namespace gm20b

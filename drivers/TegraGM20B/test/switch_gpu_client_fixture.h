@@ -441,7 +441,10 @@ public:
 		switch_gpu_backing_token snapshots[kMaxChannels];
 		uint8_t kind, vol;
 		uint32_t epoch;
+		uint32_t submitWaitMask;
+		uint64_t submitWaitGen;
 		bool unmapped;
+		bool unsealed;
 	};
 
 	struct Binding {
@@ -539,6 +542,7 @@ public:
 	IOLock *submitLocks_[kMaxChannels] = {
 		&submitStorage[0], &submitStorage[1], &submitStorage[2], &submitStorage[3],
 		&submitStorage[4], &submitStorage[5], &submitStorage[6], &submitStorage[7]};
+	uint64_t submitActive_[kMaxChannels] = {};
 
 	RetiredBinding *retired_ = nullptr, **retiredTail_ = &retired_, *unmapping_ = nullptr;
 	IOLock unmapStorage;
@@ -556,7 +560,7 @@ public:
 	thread_call_t wakeCall_ = &wakeStorage;
 	uint32_t promisesKept_ = 0;
 	uint32_t retiredCount_ = 0, retireRemaining_ = 0, retirementPending_ = 0,
-		 retirementStopped_ = 0;
+		 submitRetireWaitMask_ = 0, retirementStopped_ = 0;
 	uint64_t retirementEpoch_ = 0, retireScanEpoch_ = 0, pool_bytes_ = 0, control_bytes_ = 0,
 		 smmu_compressible_bytes_ = 0;
 	uint64_t bindGen_ = 1, boGen_ = 1;
@@ -622,7 +626,10 @@ public:
 	static void retirementFence(void *);
 	static void retirementWork(thread_call_param_t, thread_call_param_t);
 	static void chanRetireWork(thread_call_param_t, thread_call_param_t);
-	bool bindingIdle(const RetiredBinding *) const;
+	void snapshotBindingSlotLocked(RetiredBinding *, uint32_t) const;
+	void sealRetiredLocked(uint64_t);
+	bool bindingIdle(RetiredBinding *);
+	void finishRetiredLocked(RetiredBinding *);
 	void retireBatch();
 	void retireChannels();
 	void takeRetiredOverlaps(uint64_t, uint64_t);
@@ -671,8 +678,8 @@ public:
 		bos_ = bo;
 		auto *mapping = new switch_gpu_mapping{id, va, bytes, buffer, 0, false, big};
 		installPtes(mapping);
-		auto *record =
-			new RetiredBinding{nullptr, va, bytes, bo, mapping, {}, 0, 0, 0, false};
+		auto *record = new RetiredBinding{nullptr, va, bytes, bo, mapping, {},   0,
+						  0,       0,  0,     0,  false,   false};
 		const uint32_t at = switch_gpu_binding_upper(binds_, nbinds_, va);
 		memmove(&binds_[at + 1], &binds_[at], sizeof(Binding) * (nbinds_ - at));
 		binds_[at] = {va, bytes, bo, 0, record};

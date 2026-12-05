@@ -170,6 +170,9 @@ public:
             switch_mc::programGpuMc(mcRegs, dramKhz);
     }
 
+    void noteRate() const
+    {}
+
     static IOReturn memoryAction(OSObject *, void *, void *, void *, void *);
     static IOReturn governAction(OSObject *, void *, void *, void *, void *);
     static IOReturn pauseAction(OSObject *, void *, void *, void *, void *);

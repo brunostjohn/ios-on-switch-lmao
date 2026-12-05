@@ -38,8 +38,8 @@ IOReturn AGXDeviceUserClient::cutOverlaps(uint64_t va, uint64_t range, bool now,
 				return nullptr;
 			auto *kept = *spare;
 			*spare++ = nullptr;
-			*kept = {nullptr, from,         bytes,       b.bo, part,
-				 {},      record->kind, record->vol, 0,    false};
+			*kept = {nullptr,     from, bytes, b.bo, part,  {},   record->kind,
+				 record->vol, 0,    0,     0,    false, false};
 			if (b.bo)
 				++b.bo->bindings;
 			const uint32_t at = switch_gpu_binding_upper(binds_, nbinds_, from);
@@ -100,7 +100,7 @@ IOReturn AGXDeviceUserClient::mapRange(const TegraGM20BAbiBindOp &op, Bo *bo,
 		IODelete(record, RetiredBinding, 1);
 		return ioreturn(err);
 	}
-	*record = {nullptr, op.va, op.range, bo, mapping, {}, kind, vol, 0, false};
+	*record = {nullptr, op.va, op.range, bo, mapping, {}, kind, vol, 0, 0, 0, false, false};
 	if (bo)
 		++bo->bindings;
 	const uint32_t at = switch_gpu_binding_upper(binds_, nbinds_, op.va);
@@ -155,6 +155,8 @@ bool AGXDeviceUserClient::workQueued(uint64_t va, uint64_t range) const
 	if (!held)
 		return false;
 	for (uint32_t slot = 0; slot < kMaxChannels; ++slot) {
+		if (__atomic_load_n(&submitActive_[slot], __ATOMIC_ACQUIRE) & 1u)
+			return true;
 		if (retiringChans_[slot].active)
 			return true;
 		if (chans_[slot] && !tgm_chan_error(chans_[slot]) &&

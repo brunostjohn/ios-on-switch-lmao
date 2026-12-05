@@ -380,6 +380,7 @@ mod tests {
             view_type: 0,
             format: 0,
             compare: 0,
+            raw_unorm: 0,
         };
         assert_eq!(probed_format(&state, &write(3)), 550);
         assert_eq!(probed_format(&state, &write(4)), 550);

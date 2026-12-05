@@ -62,11 +62,6 @@ public:
     uint64_t pa = 0x90000000ULL, length = 0, segmentStep = 4096;
     int64_t hole = -1;
 
-    const void *metaCast(const char *) const
-    {
-        return this;
-    }
-
     uint64_t getLength() const
     {
         return length;
@@ -107,6 +102,11 @@ public:
     }
 };
 
+inline bool switch_is_memory_descriptor(const IOMemoryDescriptor *memory)
+{
+    return memory != nullptr;
+}
+
 #define OSSafeReleaseNULL(object) \
     do {                          \
         if (object)               \
@@ -138,6 +138,11 @@ extern "C" int tegra_gm20b_surface_compressed(uint64_t pa)
     if (onSurfaceCompressedCheck)
         onSurfaceCompressedCheck(pa);
     return surfaceCompressedFlag ? 1 : 0;
+}
+
+extern "C" int tegra_gm20b_surface_held_info(const void *, struct tgm_layout *, int *)
+{
+    return -1;
 }
 
 extern "C" struct switch_gpu_backing *switch_gpu_backing_find_pa(uint64_t pa)
@@ -347,6 +352,12 @@ struct Display {
         EXPECT_EQ(planeSpace.bytesTotal() - planeSpace.bytesFree(), taken);
     }
 
+    void lockDomain()
+    {}
+
+    void unlockDomain()
+    {}
+
 #include "../SwitchPlaneSlots.h"
 #include "../SwitchNativePlaneDisplay.h"
 };
@@ -455,7 +466,7 @@ protected:
         layer.src = {0, 0, 1280, 720};
         layer.dst = {0, 437, 720, 405};
         nextNative = {};
-        nextNative.lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
+        nextNative.lease.lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
         nextNative.view.native = reinterpret_cast<switch_gpu_backing *>(1);
         nextNative.view.producer = {73, 1, SWITCH_GPU_ENGINE_NVDEC, 163};
         auto &layout = nextNative.view.layout;

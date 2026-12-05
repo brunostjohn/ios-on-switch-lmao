@@ -23,12 +23,12 @@ constexpr uint32_t kSide = 64;
 constexpr uint32_t kCompute = 1, kSendPcasA = 0x02b4;  // NVB1C0_SEND_PCAS_A
 const uint32_t kThreads[3] = {8, 8, 1};
 // the library's kernels the records are made for
-constexpr uint32_t kStore = 0, kLoad = 1, kFloatRead = 2, kHalfRead = 3;
+constexpr uint32_t kStore = 0, kLoad = 1, kFloatRead = 2, kHalfRead = 3, kFloatReadSrgb = 4;
 constexpr uint32_t kR32Uint = 98, kRgba16Float = 97, kRg32Uint = 101;   // VkFormat
 constexpr uint8_t kRgba[4] = {2, 3, 4, 5}, kRgbZero[4] = {2, 3, 4, 0};  // MTLTextureSwizzle
 
 id<MTLDevice> gDevice;
-id<MTLComputePipelineState> gStates[4];
+id<MTLComputePipelineState> gStates[5];
 
 // The header word 0 the direct compile records for the translator's view of `vkFormat` (direct_compute.cpp
 // Entries::texture), the texture's default swizzle composed in
@@ -220,7 +220,8 @@ protected:
         const uint32_t maxThreads = uint32_t([MTLComputePipelineDescriptor new].maxTotalThreadsPerThreadgroup);
         const std::string reflections = reflection_blob::section(
             {{kernelFacts(kFloatRead, maxThreads).keyHash, true, readsSlotZero(MTLDataTypeFloat)},
-             {kernelFacts(kHalfRead, maxThreads).keyHash, true, readsSlotZero(MTLDataTypeHalf)}});
+             {kernelFacts(kHalfRead, maxThreads).keyHash, true, readsSlotZero(MTLDataTypeHalf)},
+             {kernelFacts(kFloatReadSrgb, maxThreads).keyHash, true, readsSlotZero(MTLDataTypeFloat)}});
         gDevice = open(writePack(
             packKey(MTLPixelFormatBGRA8Unorm),
             {planesRecord(kStore, maxThreads, false), planesRecord(kLoad, maxThreads, true),
@@ -228,13 +229,16 @@ protected:
              readRecord(kFloatRead, maxThreads, gm20b::kXrStandInFormat, kRgba16Float, samplerAtZero(mipSampler())),
              readRecord(kHalfRead, maxThreads, gm20b::kXrStandInFormat, kRgba16Float),
              readRecord(kFloatRead, maxThreads, MTLPixelFormatBGR10_XR, kR32Uint, "", kRgbZero),
-             readRecord(kFloatRead, maxThreads, 550, kRg32Uint)},
+             readRecord(kFloatRead, maxThreads, 550, kRg32Uint),
+             readRecord(kFloatReadSrgb, maxThreads, gm20b::kXrStandInFormat, kRgba16Float)},
             {kernelFacts(kStore, maxThreads), kernelFacts(kLoad, maxThreads), kernelFacts(kFloatRead, maxThreads),
-             kernelFacts(kHalfRead, maxThreads)},
+             kernelFacts(kHalfRead, maxThreads), kernelFacts(kFloatReadSrgb, maxThreads)},
             true, reflections,
             {{"raw.xr.xr_planes_merge_frag", MTLPixelFormat(103)},
              {"raw.xr.xr_planes_split_frag", MTLPixelFormat(53)},
-             {gm20b::xrConversionOf(uint32_t(MTLPixelFormatBGR10_XR)), MTLPixelFormatRGBA16Float}}));
+             {gm20b::xrConversionOf(uint32_t(MTLPixelFormatBGR10_XR)), MTLPixelFormatRGBA16Float},
+             {gm20b::xrConversionOf(uint32_t(MTLPixelFormatBGRA10_XR_sRGB)), MTLPixelFormatRGBA16Float},
+             {gm20b::xrConversionOf(uint32_t(MTLPixelFormatBGR10_XR_sRGB)), MTLPixelFormatRGBA16Float}}));
         ASSERT_TRUE(gDevice != nil);
         metal_complete_states(dir().c_str());
         const std::string bytes = kernelLibrary();
@@ -243,7 +247,7 @@ protected:
         NSError *error = nil;
         id<MTLLibrary> library = [gDevice newLibraryWithData:data error:&error];
         ASSERT_TRUE(library != nil) << (error.description.UTF8String ?: "");
-        for (uint32_t i : {kStore, kLoad, kFloatRead, kHalfRead}) {
+        for (uint32_t i : {kStore, kLoad, kFloatRead, kHalfRead, kFloatReadSrgb}) {
             MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
             d.computeFunction = [library newFunctionWithName:@(kernelName(i).c_str())];
             gStates[i] = [gDevice newComputePipelineStateWithDescriptor:d
@@ -367,6 +371,22 @@ TEST_F(FacadeKernelXr, WordsAloneAreReadAsBgr10XrWithAlphaZero)
     EXPECT_EQ(ran.status, MTLCommandBufferStatusCompleted) << ran.error;
     EXPECT_EQ(ran.launches, 1u);
     CFRelease(one);
+}
+
+TEST_F(FacadeKernelXr, AFloatReadOfAnExtendedRangeSrgbTextureReadsItsStandIn)
+{
+    for (const MTLPixelFormat format : {MTLPixelFormatBGRA10_XR_sRGB, MTLPixelFormatBGR10_XR_sRGB}) {
+        MTLTextureDescriptor *d =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:kSide height:kSide mipmapped:NO];
+        d.usage = MTLTextureUsageShaderRead;
+        d.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> t = [gDevice newTextureWithDescriptor:d];
+        ASSERT_TRUE(t != nil) << format;
+        dispatch(kFloatReadSrgb, t);
+        const Ran ran = dispatch(kFloatReadSrgb, t);
+        EXPECT_EQ(ran.status, MTLCommandBufferStatusCompleted) << format << ": " << ran.error;
+        EXPECT_EQ(ran.launches, 1u) << format;
+    }
 }
 
 }  // namespace

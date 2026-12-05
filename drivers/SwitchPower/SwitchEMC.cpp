@@ -36,6 +36,9 @@
 #include "SwitchDisplayBandwidth.h"
 #include "SwitchPower.h"
 #include "SwitchSocTherm.h"
+#if SWITCH_RECORDER
+#include "../../kernel/switch/include/switch/recorder_clock.h"
+#endif
 
 namespace {
 uint64_t gDisplayBytes = 78000000ULL * 4;
@@ -251,6 +254,14 @@ public:
         return idx < count ? khz[idx] : 0u;
     }
 #endif
+
+    // After each publish of cur: the flight recorder's EMC clock (<switch/recorder_clock.h>).
+    void noteRate() const
+    {
+#if SWITCH_RECORDER
+        switch_recorder_clock(SWITCH_RECORDER_CLOCK_EMC, cur < count ? khz[cur] : 0u);
+#endif
+    }
 };
 
 namespace {

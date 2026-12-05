@@ -42,14 +42,19 @@ struct switch_us_edit {
 	uint8_t patched[32];                        /* SWITCH_US_FIXED's */
 };
 
+#define SWITCH_US_CHUNK_SIZE      0x1000ULL
+#define SWITCH_US_PAGE_SIZE       0x4000ULL
+#define SWITCH_US_MAX_EDITS       3u
+#define SWITCH_US_MAX_SITES       40u
+
 struct switch_us_site {
 	uint8_t uuid[16];
 	uint64_t page_vmaddr;                       /* unslid; one 16 KB page */
 	uint64_t page_fileoff;
-	uint64_t chunk_offset;                      /* the 4 KB chunk within the page that holds every edit */
+	uint64_t chunk_offset;                      /* first 4 KB chunk within the page holding edits */
 	unsigned slot;                              /* switch_shared_cache_text_pager()'s, one per site of a mapping */
 	unsigned edits;
-	struct switch_us_edit edit[2];
+	struct switch_us_edit edit[SWITCH_US_MAX_EDITS];
 	const char *name, *applied;
 	/* applied at scale 1 too: SWITCH_US_FIXED edits, and SWITCH_US_MG_SCALE, whose 1.0 is the stock answer there */
 	bool every_scale;
@@ -64,8 +69,19 @@ struct switch_us_cache {
 	int main_screen_class;                      /* the identity's, which MobileGestalt's site answers */
 };
 
-#define SWITCH_US_PAGE_SIZE       0x4000ULL
-#define SWITCH_US_MAX_SITES       24u
+static inline uint64_t
+switch_us_site_chunk_end(const struct switch_us_site *site)
+{
+	uint64_t end = site->chunk_offset + SWITCH_US_CHUNK_SIZE;
+	for (unsigned i = 0; i < site->edits; i++) {
+		uint64_t edit_end = (site->edit[i].fileoff - site->page_fileoff) + site->edit[i].length;
+		uint64_t aligned = (edit_end + SWITCH_US_CHUNK_SIZE - 1) & ~(SWITCH_US_CHUNK_SIZE - 1);
+		if (aligned > end) {
+			end = aligned;
+		}
+	}
+	return end;
+}
 
 #include <vm/switch_ui_scale_sites_21H461.h>
 #include <vm/switch_ui_scale_sites_24B119.h>

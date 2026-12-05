@@ -10,6 +10,27 @@
 
 static struct tgm_napll_state tgm_napll;
 
+#if defined(SWITCH_RECORDER) && SWITCH_RECORDER
+#include "../../kernel/switch/include/switch/recorder_clock.h"
+
+/* XNU kernel/switch/recorder (--//kernel:recorder) */
+__attribute__((weak)) void switch_recorder_clock(unsigned int clock, uint64_t value)
+{
+	(void)clock;
+	(void)value;
+}
+#endif
+
+/* Every rate the GPC clock took, for the flight recorder. */
+static void clock_noted(u32 khz)
+{
+#if defined(SWITCH_RECORDER) && SWITCH_RECORDER
+	switch_recorder_clock(SWITCH_RECORDER_CLOCK_GPU, khz);
+#else
+	(void)khz;
+#endif
+}
+
 static uint32_t napll_rd32(void *arg, uint32_t reg)
 {
 	return nvkm_rd32((struct nvkm_device *)arg, reg);
@@ -46,7 +67,7 @@ static int clk_prog_fixed_khz(struct nvkm_device *device, u32 khz)
 	return ret;
 }
 
-static int clk_prog_khz(struct nvkm_device *device, u32 khz)
+static int clk_prog_rate(struct nvkm_device *device, u32 khz)
 {
 	if (tgm_napll.active) {
 		struct tgm_napll_io io = napll_io(device);
@@ -64,6 +85,15 @@ static int clk_prog_khz(struct nvkm_device *device, u32 khz)
 		return tgm_napll_reprogram(&io, &tgm_napll, khz);
 	}
 	return clk_prog_fixed_khz(device, khz);
+}
+
+static int clk_prog_khz(struct nvkm_device *device, u32 khz)
+{
+	const int ret = clk_prog_rate(device, khz);
+
+	if (!ret)
+		clock_noted(khz);
+	return ret;
 }
 
 void tgm_clk_suspend(struct nvkm_device *device)
@@ -91,8 +121,11 @@ static int clk_state(struct nvkm_device *device, const char *what, int ret, u32 
 		   "BUS_INTR %08x\n",
 		   what, ret, cfg, coeff, dvfs1, coeff & 0xff, (coeff >> 8) & 0xff,
 		   (coeff >> 16) & 0x3f, vco, out, now, ring, bus);
-	return !ret && tgm_napll_cfg_running(cfg, dvfs1) && (vco & 1) && !(out & 0x3f3f) &&
-	       now == (int)khz && !badf(ring) && (ring & 1) && !(bus & 0x8);
+	if (ret || !tgm_napll_cfg_running(cfg, dvfs1) || !(vco & 1) || (out & 0x3f3f) ||
+	    now != (int)khz || badf(ring) || !(ring & 1) || (bus & 0x8))
+		return 0;
+	clock_noted(khz);
+	return 1;
 }
 
 int tgm_clk_raise(char *line, unsigned int len)
@@ -278,13 +311,14 @@ static int pl_switch(u32 pl)
 		preempt_enable();
 	}
 	back = nvkm_rd32(device, GPCPLL_COEFF_R);
-	return ((back >> 16) & 0x3f) == pl &&
-			       tgm_napll_cfg_running(nvkm_rd32(device, GPCPLL_CFG_R),
-						     nvkm_rd32(device, TGM_GPCPLL_DVFS1_R)) &&
-			       (nvkm_rd32(device, SEL_VCO_R) & 1) &&
-			       !(nvkm_rd32(device, GPC2CLK_OUT_R) & 0x3f3f)
-		       ? 0
-		       : -EIO;
+	if (((back >> 16) & 0x3f) != pl ||
+	    !tgm_napll_cfg_running(nvkm_rd32(device, GPCPLL_CFG_R),
+				   nvkm_rd32(device, TGM_GPCPLL_DVFS1_R)) ||
+	    !(nvkm_rd32(device, SEL_VCO_R) & 1) || (nvkm_rd32(device, GPC2CLK_OUT_R) & 0x3f3f))
+		return -EIO;
+	if (tgm_idle.vco_khz && pl)
+		clock_noted(tgm_idle.vco_khz / (2u * pl));
+	return 0;
 }
 
 #include "SwitchGpuClockControl.h"

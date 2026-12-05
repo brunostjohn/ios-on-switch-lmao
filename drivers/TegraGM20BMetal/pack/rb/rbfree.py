@@ -69,12 +69,24 @@ ITERATED = {
     'difference': 'dif',
     'linear_burn': 'lbn',
 }
+ITERATED_UNORM8_27 = {
+    'darken_by_luma': 'dso',
+    'lighten_by_luma': 'lso',
+}
 KEPT = {
     'copy': 'copy: its coverage lerp needs dual-source blend',
     'plus_saturated': 'its saturated alpha is not linear in coverage',
     'plus_darker': 'its saturated alpha is not linear in coverage',
     'pin_light': 'pin light: at S = Sa/2 it takes the min arm and pin the max, apart where D > Da',
 }
+
+
+def _iterated_program(tables: rbspec.Tables, mode: str) -> str | None:
+    if mode in ITERATED:
+        return ITERATED[mode]
+    if tables.build == '24B119':
+        return ITERATED_UNORM8_27.get(mode)
+    return None
 
 
 def classify(tables: rbspec.Tables, line: str) -> tuple[int, str]:
@@ -90,7 +102,7 @@ def classify(tables: rbspec.Tables, line: str) -> tuple[int, str]:
         if why:
             return 0, why
     mode = tables.modes[spec.field(tables, 'mode')]
-    return (2, '') if mode in FIXED else (3, ITERATED[mode])
+    return (2, '') if mode in FIXED else (3, _iterated_program(tables, mode))
 
 
 def _blend(tables: rbspec.Tables, spec: rbspec.Spec) -> str:
@@ -103,7 +115,7 @@ def _blend(tables: rbspec.Tables, spec: rbspec.Spec) -> str:
     mode = tables.modes.get(number)
     if mode is None:
         return f'mode {number} not read'
-    if mode not in FIXED and mode not in ITERATED:
+    if mode not in FIXED and _iterated_program(tables, mode) is None:
         return KEPT.get(mode, f'{mode} is not linear in coverage')
     return ''
 
@@ -133,6 +145,9 @@ def _target(tables: rbspec.Tables, spec: rbspec.Spec) -> str:
         return f'blended colour {fmt} not RGBA8, BGRA8, RGB8_444_2P, RGBA16Float or XR'
     if spec.field(tables, 'alpha_only'):
         return 'destination alpha only'
+    mode = tables.modes[spec.field(tables, 'mode')]
+    if mode in ITERATED_UNORM8_27 and fmt not in UNORM8:
+        return f'{mode} only matches on an 8-bit unorm target'
     saturates = spec.field(tables, 'mode') in tables.saturated_unless_extended
     if fmt in FLOAT_TARGETS and saturates and not spec.field(tables, 'extended'):
         return 'saturates a source alpha the float target does not clamp'

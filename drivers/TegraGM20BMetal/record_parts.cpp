@@ -166,6 +166,8 @@ bool handleEntry(const LayoutEntry &e, RuntimeRecord &rec, PackEntry &p, std::st
     }
     if (e.texArrayView)
         p.pad |= kEntryArrayView;
+    if (e.texRawUnorm)
+        p.pad |= kEntryRawUnorm;
     return true;
 }
 

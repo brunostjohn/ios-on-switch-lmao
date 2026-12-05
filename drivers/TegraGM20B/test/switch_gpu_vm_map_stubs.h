@@ -286,7 +286,6 @@ int nvif_vmm_raw_map(nvif_vmm *vm, u64 va, u64 bytes, u8 shift, void *args, size
 	return mapCount++ == failMap ? -5 : 0;
 }
 
-// A removal is synchronous; a sparse PTE (nvkm writes it through its unmap) goes where nothing was, as a map's PTEs do.
 int nvif_vmm_raw_unmap(nvif_vmm *vm, u64 va, u64 bytes, u8 shift, bool sparse)
 {
 	record(vm, 'u', va, bytes, shift);
@@ -294,14 +293,12 @@ int nvif_vmm_raw_unmap(nvif_vmm *vm, u64 va, u64 bytes, u8 shift, bool sparse)
 		std::lock_guard held(callsMutex);
 		calls.back().sparse = sparse;
 	}
-	EXPECT_EQ(ordered.active(owner()), sparse);
 	return 0;
 }
 
 void nvif_vmm_raw_put(nvif_vmm *vm, u64 va, u64 bytes, u8 shift)
 {
 	record(vm, 'p', va, bytes, shift);
-	EXPECT_FALSE(ordered.active(owner()));
 }
 
 void mmu_invalidate_all()

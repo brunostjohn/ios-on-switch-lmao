@@ -8,6 +8,7 @@
 #include "../../kits/SwitchGM20B/SwitchGM20B.h"
 #include "../../kits/SwitchGM20BEmit/SwitchGM20BEmitPredicate.h"
 #include "kit.h"
+#include "level_view.h"
 #include "level_zero.h"
 #include "compute_visibility.h"
 #include "dispatch_bands.h"
@@ -63,6 +64,89 @@ constexpr uint32_t qmdCbufLo(uint32_t i)
 gm20b::UnfairMutex gStatesLock;
 std::map<std::pair<const Device *, uint64_t>, ComputeState> gStates;
 
+void initComputeStateMeta(ComputeState &c, const PackKernel &r)
+{
+    uint32_t uboMask = 0;
+    for (uint32_t i = 0; i < 8; i++)
+        if (cbufKind(c.cbufType[i]) == CbufUbo)
+            uboMask |= 1u << (c.cbufType[i] >> 3);
+    c.uboMask = uboMask;
+    uint32_t texRead = 0, texWrite = 0, texWindow = 0;
+    uint32_t bufRead = 0, bufWrite = 0;
+    uint16_t sampSlot = 0;
+    uint8_t winCount = 0;
+    bool winExact = true;
+    bool hasTexPlane = false, hasUnpairedSampler = false, hasTableEntry = false;
+    for (uint32_t i = 0; i < r.entries; ++i) {
+        const PackKernelEntry &e = r.entry[i];
+        const uint8_t kind = kernelEntryKind(e);
+        const bool writes = kernelEntryWrites(r, i);
+        if (kind == KernelBuffer) {
+            if (e.slot < 31)
+                (writes ? bufWrite : bufRead) |= 1u << e.slot;
+        } else if (kind == KernelTexture || kind == KernelTexturePlane) {
+            if (kind == KernelTexturePlane)
+                hasTexPlane = true;
+            const uint8_t slot = kernelTextureSlot(e);
+            if (slot < 31) {
+                (writes ? texWrite : texRead) |= 1u << slot;
+                if (e.window) {
+                    texWindow |= 1u << slot;
+                    if (kind == KernelTexture) {
+                        const uint32_t w0 = kernelTextureWord0(e.window);
+                        const bool srgb = (e.window & kKernelWindowSrgb) != 0;
+                        bool dup = false;
+                        for (uint8_t j = 0; j < winCount; ++j)
+                            if (c.windowChecks[j].slot == slot && c.windowChecks[j].word0 == w0 &&
+                                c.windowChecks[j].wantSrgb == srgb) {
+                                dup = true;
+                                break;
+                            }
+                        if (!dup) {
+                            if (winCount < 4) {
+                                c.windowChecks[winCount++] = {w0, slot, uint8_t(texelBytes(w0)), srgb};
+                            } else {
+                                winExact = false;
+                            }
+                        }
+                    } else {
+                        winExact = false;
+                    }
+                }
+            }
+        } else if (kind == KernelSampler) {
+            if (e.slot < 16)
+                sampSlot |= uint16_t(1u << e.slot);
+            if (!kernelSamplerPairsKnown(e))
+                hasUnpairedSampler = true;
+        } else if (kind == KernelTextureTable || kind == KernelSamplerTable) {
+            hasTableEntry = true;
+        }
+    }
+    c.texReadMask = texRead;
+    c.texWriteMask = texWrite;
+    c.texWindowMask = texWindow;
+    c.windowCheckCount = winCount;
+    c.windowChecksExact = winExact;
+    c.bufReadMask = bufRead;
+    c.bufWriteMask = bufWrite;
+    c.sampSlotMask = sampSlot;
+    c.hasTexPlane = hasTexPlane;
+    c.hasUnpairedSampler = hasUnpairedSampler;
+    c.hasTableEntry = hasTableEntry;
+    bool anyStageInStride = false;
+    for (const auto &stride : r.stageInStride)
+        if (stride[1] && stride[1] <= 32) {
+            anyStageInStride = true;
+            break;
+        }
+    c.hasStageIn = r.stageInRegionWord != 0 || anyStageInStride;
+    c.hasActiveRootPush = r.pushMask != 0 || r.regionWord >= 0 ||
+                          (r.rootSlots && r.rootTableWord && r.rootTableWord <= 31) ||
+                          (r.stageInRegionWord && r.stageInRegionWord - 1u + 8u <= 32) || anyStageInStride;
+    c.metaReady = true;
+}
+
 }  // namespace
 
 const ComputeState *computeState(Device &dev, uint64_t keyHash)
@@ -88,6 +172,7 @@ const ComputeState *computeState(Device &dev, uint64_t keyHash)
     memcpy(c.cbufType, p.cbufType, std::min<size_t>(sizeof c.cbufType, p.cbufs));
     c.spill = dev.pack().spills(*k);
     dev.bindKernelArguments(c, *k);
+    initComputeStateMeta(c, *k);
     return &gStates.emplace(std::make_pair(&dev, keyHash), c).first->second;
 }
 
@@ -129,7 +214,7 @@ const ComputeState *placeCompute(Device &dev, const ComputeRecord &r)
         for (uint32_t i = 0; i < c.placed.entries; i++) {
             PackKernelEntry &e = c.placed.entry[i];
             uint32_t index = 0;
-            if (e.kind != KernelSampler || !(e.slot & kConstexprSampler))
+            if (kernelEntryKind(e) != KernelSampler || !(e.slot & kConstexprSampler))
                 continue;
             if ((e.slot & ~kConstexprSampler) >= r.samplers.size() ||
                 !dev.constexprSampler(r.samplers[e.slot & ~kConstexprSampler], index) || index >= kConstexprSampler)
@@ -147,6 +232,7 @@ const ComputeState *placeCompute(Device &dev, const ComputeRecord &r)
     c.data = r.data.empty() ? 0 : dev.heap_.va + at + computeSlotDataAt(r);
     c.spill = r.spill.size() == r.kernel.spillWords ? r.spill.data() : nullptr;
     dev.bindKernelArguments(c, r.kernel);
+    initComputeStateMeta(c, c.placed);
     ComputeState &placed = gStates.emplace(std::make_pair(&dev, key), c).first->second;
     placed.rec = &placed.placed;
     return &placed;
@@ -160,7 +246,7 @@ void Device::bindKernelArguments(ComputeState &c, const PackKernel &k)
 {
     const PackKernelEntry *end = k.entry + std::min<uint32_t>(k.entries, kKernelEntries);
     const bool tables = std::any_of(k.entry, end, [](const PackKernelEntry &e) {
-        return e.kind == KernelTextureTable || e.kind == KernelSamplerTable;
+        return kernelEntryKind(e) == KernelTextureTable || kernelEntryKind(e) == KernelSamplerTable;
     });
     if (!k.rootTableWord && !k.statusWord && !k.heapArrays && !tables)
         return;
@@ -195,15 +281,17 @@ bool Device::rebindKernelArguments(const ComputeState &placed)
     return bound;
 }
 
-ComputeEncoder::ComputeEncoder(CommandBuffer &cb, Device &dev) : cb_(cb), dev_(dev)
+void ComputeEncoder::openStream()
 {
-    cb_.heldSegment_.lose();
+    CommandBuffer &cb = *cb_;
+    Device &dev = *dev_;
+    cb.heldSegment_.lose();
     uint64_t va;
-    start_ = reinterpret_cast<uint32_t *>(dev_.alloc(dev_.push_, kEncoderWords * 4, 256, va));
+    start_ = reinterpret_cast<uint32_t *>(dev.alloc(dev.push_, kEncoderWords * 4, 4, va));
     p_ = Push{start_, start_ + kEncoderWords};
-    cb_.loops_.openSegment(stream());
-    if (tiledCache(dev_.k_.info()) && cb.tiledCacheDirty_) {
-        tiledCacheDrain(p_, dev_.k_.info());
+    cb.loops_.openSegment(stream());
+    if (tiledCache(dev.k_.info()) && cb.tiledCacheDirty_) {
+        tiledCacheDrain(p_, dev.k_.info());
         cb.tiledCacheDirty_ = false;
     }
     const BarrierForms forms = cb.barrierForms();
@@ -239,9 +327,111 @@ ComputeEncoder::ComputeEncoder(CommandBuffer &cb, Device &dev) : cb_(cb), dev_(d
     SWITCH_METAL_DIAGNOSTIC(cb.taken_.count(opened));
 }
 
+ComputeEncoder::ComputeEncoder(CommandBuffer &cb, Device &dev) : cb_(&cb), dev_(&dev)
+{
+    cb.heldSegment_.lose();
+    uint64_t va;
+    start_ = reinterpret_cast<uint32_t *>(dev.alloc(dev.push_, kEncoderWords * 4, 4, va));
+    p_ = Push{start_, start_ + kEncoderWords};
+    cb.loops_.openSegment(stream());
+    if (tiledCache(dev.k_.info()) && cb.tiledCacheDirty_) {
+        tiledCacheDrain(p_, dev.k_.info());
+        cb.tiledCacheDirty_ = false;
+    }
+    const BarrierForms forms = cb.barrierForms();
+    const bool alreadyIdle = forms.switchForm == SwitchForm::Rule && cb.computeReleased_;
+    const uint64_t chGen = dev.channelGeneration();
+    if (!cb.computeHeaderUpdated_) {
+        cb.computeTicBefore_ = cb.computeTicInvalidated_;
+        cb.computeTscBefore_ = cb.computeTscInvalidated_;
+        cb.computeHeaderGenBefore_ = cb.computeHeaderGen_;
+        cb.computeHeaderUpdated_ = true;
+    }
+    if (cb.computeHeaderGen_ != chGen) {
+        cb.computeTicInvalidated_ = 0;
+        cb.computeTscInvalidated_ = 0;
+        cb.computeHeaderGen_ = chGen;
+    }
+    const uint64_t ticGen = dev.ticWritten_.load(std::memory_order_acquire);
+    const uint64_t tscGen = dev.tscWritten_.load(std::memory_order_acquire);
+    const bool invHeaders = ticGen != cb.computeTicInvalidated_;
+    const bool invSamplers = tscGen != cb.computeTscInvalidated_;
+    if (invHeaders)
+        cb.computeTicInvalidated_ = ticGen;
+    if (invSamplers)
+        cb.computeTscInvalidated_ = tscGen;
+    [[maybe_unused]] const Opened opened = computeEncoderOpening(
+        p_, switchFormFor(forms.switchForm, cb.lastEngine_, BarrierEngine::Compute), entryFormFor(forms.entry),
+        cb.lastEngine_, alreadyIdle, invSamplers, invHeaders, cb.pendingShaderFlush_);
+    cb.pendingShaderFlush_ = false;
+    cb.lastEngine_ = BarrierEngine::Compute;
+    cb.passShaderFlushed_ = false;
+    cb.computeReleased_ = false;
+    cb.encodersOpened_++;
+    SWITCH_METAL_DIAGNOSTIC(cb.taken_.count(opened));
+}
+
+void ComputeEncoder::open(CommandBuffer &cb, Device &dev)
+{
+    for (uint32_t m = touchedBufs_; m; m &= m - 1)
+        bufs_[__builtin_ctz(m)] = Bound{};
+    touchedBufs_ = 0;
+    for (uint32_t m = touchedTexs_; m; m &= m - 1)
+        textures_[__builtin_ctz(m)] = nullptr;
+    touchedTexs_ = 0;
+    for (uint16_t m = touchedSamps_; m; m &= uint16_t(m - 1))
+        samplers_[__builtin_ctz(m)] = nullptr;
+    touchedSamps_ = 0;
+    if (__builtin_expect(touchedStrides_ != 0, 0)) {
+        for (uint32_t m = touchedStrides_; m; m &= m - 1)
+            stageIn_.strides[__builtin_ctz(m)] = kNoBindStride;
+        touchedStrides_ = 0;
+    }
+    if (__builtin_expect(stageInDirty_, 0)) {
+        stageIn_.region = {};
+        stageInDirty_ = false;
+    }
+    cb_ = &cb;
+    dev_ = &dev;
+    state_ = nullptr;
+    serial_ = false;
+    dispatched_ = false;
+    apiWork_ = 0;
+    bindingRevision_ = 0;
+    describedRevision_ = 0;
+    describedState_ = nullptr;
+    descriptorData_ = nullptr;
+    descriptorBytes_ = 0;
+    residualMask_ = 0;
+    setVa_ = 0;
+    rootVa_ = 0;
+    rootBytes_ = 0x800;
+    slotTableVa_ = 0;
+    grid_ = {};
+    base_ = {};
+    region_ = {};
+    stageInRegion_ = nullptr;
+    stageInRegionOffset_ = 0;
+    curReadCount_ = 0;
+    curWriteCount_ = 0;
+    curUnknownRead_ = false;
+    curUnknownWrite_ = false;
+    pendingReadCount_ = 0;
+    pendingWriteCount_ = 0;
+    pendingUnknownRead_ = false;
+    pendingUnknownWrite_ = false;
+    dispatches_ = 0;
+    failure_ = ComputeFailure::Internal;
+    candidate_ = {};
+#if defined(SWITCH_METAL_HARNESS_MARKS)
+    benchQmd = {};
+#endif
+    openStream();
+}
+
 void ComputeEncoder::emitKindSwitch()
 {
-    if (!cb_.takeKindSwitch())
+    if (!cb_->takeKindSwitch())
         return;
     room(SWITCH_GM20B_KIND_SWITCH_WORDS);
     kit(p_, switch_gm20b_kind_switch);
@@ -251,17 +441,17 @@ void ComputeEncoder::room(uint32_t words)
 {
     if (p_.room() >= words + 16)
         return;
-    cb_.loops_.closeSegment(stream());
-    dev_.push_.head = uint64_t(reinterpret_cast<uint8_t *>(p_.at) - dev_.push_.bo.cpu);
+    cb_->loops_.closeSegment(stream());
+    dev_->push_.head = uint64_t(reinterpret_cast<uint8_t *>(p_.at) - dev_->push_.bo.cpu);
     uint64_t va;
-    auto *chunk = reinterpret_cast<uint32_t *>(dev_.alloc(dev_.push_, kEncoderWords * 4, 256, va));
+    auto *chunk = reinterpret_cast<uint32_t *>(dev_->alloc(dev_->push_, kEncoderWords * 4, 4, va));
     p_ = Push{chunk, chunk + kEncoderWords};
-    cb_.loops_.openSegment(stream());
+    cb_->loops_.openSegment(stream());
 }
 
 LoopStream ComputeEncoder::stream()
 {
-    return cb_.loopStream(p_, start_);
+    return cb_->loopStream(p_, start_);
 }
 
 void ComputeEncoder::setBytes(uint32_t slot, const void *bytes, uint32_t length)
@@ -270,14 +460,14 @@ void ComputeEncoder::setBytes(uint32_t slot, const void *bytes, uint32_t length)
         return;
     uint64_t va;
     const uint32_t chunk = std::max((length + kUploadChunk - 1) & ~(kUploadChunk - 1), kUploadChunk);
-    uint8_t *m = dev_.alloc(dev_.upload_, chunk, kUploadChunk, va);
+    uint8_t *m = dev_->alloc(dev_->upload_, chunk, kUploadChunk, va);
     if (length)
         memcpy(m, bytes, length);
     const uint32_t aligned = length ? (length + 15u) & ~15u : 16u;
     if (aligned > length)
         memset(m + length, 0, aligned - length);
-    bindBuffer(slot, {va, length, nullptr, 0, dev_.upload_.bo.va});
-    SWITCH_METAL_DIAGNOSTIC(dev_.stats.uploadBytes += chunk);
+    bindBuffer(slot, {va, length, nullptr, 0, dev_->upload_.bo.va});
+    SWITCH_METAL_DIAGNOSTIC(dev_->stats.uploadBytes += chunk);
 }
 
 void ComputeEncoder::setBytesAt(uint32_t slot, uint64_t va, uint32_t length, const Buffer *allocation)
@@ -285,10 +475,10 @@ void ComputeEncoder::setBytesAt(uint32_t slot, uint64_t va, uint32_t length, con
     if (slot < 31) {
         bindBuffer(slot, {va, length, nullptr, 0, allocation ? allocation->va : va});
         if (allocation) {
-            cb_.use(*allocation, false);
+            cb_->use(*allocation, false);
             if (allocation->hostVisible && !allocation->wc && allocation->cpu && va >= allocation->va &&
                 va - allocation->va <= allocation->length && length <= allocation->length - (va - allocation->va))
-                cb_.clean(allocation->cpu + (va - allocation->va), length);
+                cb_->clean(allocation->cpu + (va - allocation->va), length);
         }
     }
 }
@@ -321,15 +511,20 @@ void ComputeEncoder::setBufferStride(uint32_t slot, uint32_t stride)
 {
     if (slot < 31 && stageIn_.strides[slot] != stride) {
         stageIn_.strides[slot] = stride;
+        touchedStrides_ |= 1u << slot;
         rootVa_ = 0;
     }
 }
 
 void ComputeEncoder::setStageInRegion(const std::array<uint32_t, 6> &region)
 {
+    if (__builtin_expect(!stageInDirty_ && (region[0] | region[1] | region[2] | region[3] | region[4] | region[5]) == 0,
+                         1))
+        return;
     const std::array<uint32_t, 8> words = {region[0], region[1], region[2], 0, region[3], region[4], region[5], 0};
     if (words != stageIn_.region) {
         stageIn_.region = words;
+        stageInDirty_ = true;
         rootVa_ = 0;
     }
 }
@@ -403,27 +598,28 @@ Predication::Answer ComputeEncoder::startIf(uint64_t wordVa, PredicateCompare co
 {
     room(Predication::kStartWords);
     uint64_t va;
-    uint8_t *cpu = dev_.alloc(dev_.upload_, Predication::kSlotBytes, Predication::kSlotAlign, va);
-    return cb_.predication_.startIf(p_, {cpu, va}, wordVa, predicateTest(compare, reference));
+    uint8_t *cpu = dev_->alloc(dev_->upload_, Predication::kSlotBytes, Predication::kSlotAlign, va);
+    return cb_->predication_.startIf(p_, {cpu, va}, wordVa, predicateTest(compare, reference));
 }
 
 Predication::Answer ComputeEncoder::startElse()
 {
     room(Predication::kStartWords);
     uint64_t va;
-    uint8_t *cpu = dev_.alloc(dev_.upload_, Predication::kSlotBytes, Predication::kSlotAlign, va);
-    return cb_.predication_.startElse(p_, {cpu, va});
+    uint8_t *cpu = dev_->alloc(dev_->upload_, Predication::kSlotBytes, Predication::kSlotAlign, va);
+    return cb_->predication_.startElse(p_, {cpu, va});
 }
 
 Predication::Answer ComputeEncoder::endIf()
 {
-    return cb_.predication_.endIf();
+    return cb_->predication_.endIf();
 }
 
 void ComputeEncoder::setTexture(uint32_t slot, const Texture *t)
 {
     if (slot < 31 && textures_[slot] != t) {
         textures_[slot] = t;
+        touchedTexs_ |= 1u << slot;
         ++bindingRevision_;
     }
 }
@@ -432,6 +628,7 @@ void ComputeEncoder::setSampler(uint32_t slot, const Sampler *s)
 {
     if (slot < 16 && samplers_[slot] != s) {
         samplers_[slot] = s;
+        touchedSamps_ |= uint16_t(1u << slot);
         ++bindingRevision_;
     }
 }
@@ -440,6 +637,7 @@ void ComputeEncoder::bindBuffer(uint32_t slot, const Bound &binding)
 {
     if (!(bufs_[slot] == binding)) {
         bufs_[slot] = binding;
+        touchedBufs_ |= 1u << slot;
         ++bindingRevision_;
     }
 }
@@ -511,14 +709,23 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
         }
     };
     const uint32_t setBytes = std::max<uint32_t>((r.setBytes + 255) & ~255u, 256);
-    descriptorWords_.assign(setBytes / 4, 0);
-    uint32_t *set = descriptorWords_.data();
-    residuals_.fill(0);
+    uint32_t *set = nullptr;
+    if (__builtin_expect(setBytes <= sizeof(descriptorInline_), 1)) {
+        memset(descriptorInline_, 0, setBytes);
+        set = descriptorInline_;
+    } else {
+        descriptorOverflow_.assign(setBytes / 4, 0);
+        set = descriptorOverflow_.data();
+    }
+    descriptorData_ = set;
+    descriptorBytes_ = setBytes;
     residualMask_ = 0;
-    spilled_ = {};
-    if (r.spillEntry && !state_->spill) {
-        *why = "an argument table whose words the kernel's record does not hold";
-        return false;
+    if (__builtin_expect(r.spillEntry != 0, 0)) {
+        spilled_ = {};
+        if (!state_->spill) {
+            *why = "an argument table whose words the kernel's record does not hold";
+            return false;
+        }
     }
     // a planar or YCbCr texture's address map: its samplers' headers with the map applied, as a draw's handle takes them
     // (admission keeps a kernel here only where every texture it binds is under one map, or the map changes no sampler;
@@ -527,51 +734,108 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
     // it would move: else such a texture's samplers are no dispatch
     uint8_t map = 0;
     bool levelZero = false, other = false;
-    for (uint32_t i = 0; i < r.entries; i++)
-        if (r.entry[i].kind == KernelTexture && kernelTextureSlot(r.entry[i]) < 31 &&
-            textures_[kernelTextureSlot(r.entry[i])]) {
-            const Texture &t = *textures_[kernelTextureSlot(r.entry[i])];
-            map = std::max(map, t.addressMap);
-            if (!kernelEntryWrites(r, i)) {
-                levelZero |= t.levelZero;
-                other |= !samplesLevelZeroAlone(t);
+    if (__builtin_expect(!state_->metaReady || state_->hasUnpairedSampler, 0)) {
+        for (uint32_t i = 0; i < r.entries; i++)
+            if (kernelEntryKind(r.entry[i]) == KernelTexture && kernelTextureSlot(r.entry[i]) < 31 &&
+                textures_[kernelTextureSlot(r.entry[i])]) {
+                const Texture &t = *textures_[kernelTextureSlot(r.entry[i])];
+                map = std::max(map, t.addressMap);
+                if (!kernelEntryWrites(r, i)) {
+                    levelZero |= t.levelZero;
+                    other |= !samplesLevelZeroAlone(t);
+                }
             }
-        }
-    const uint32_t uboMask = kernelUboOffsets(*state_);
+    }
+    const uint32_t uboMask = state_->metaReady ? state_->uboMask : kernelUboOffsets(*state_);
+    uint32_t usedTexReadMask = 0, usedTexWriteMask = 0;
+    const Texture *cachedTex = nullptr;
+    const FormatInfo *cachedFmt = nullptr;
+    uint32_t cachedOwn = 0;
     for (uint32_t i = 0; i < r.entries; i++) {
         const PackKernelEntry &e = r.entry[i];
         const bool writes = kernelEntryWrites(r, i);
         uint32_t *at = set + e.offset / 4;
-        if (e.kind == KernelBuffer) {
-            const Bound &b = bufs_[e.slot];
-            if (b.buffer) {
-                cb_.use(*b.buffer, writes);
-                noteAccess(writes, b.buffer->va, b.buffer->length);
-            } else if (!b.kernelMemory) {
-                cb_.useAddress(b.va, b.size, writes);
-                noteAccess(writes, b.va, b.size);
-            }
-            const bool ubo = e.offset < kInlineUboBytes && (e.offset % 16) == 0 && (uboMask >> (e.offset / 16) & 1u);
-            BufferDescriptor desc;
-            kernelBufferDescriptor(e, b.va, b.size, desc, !ubo);
-            if (spilledWord(desc.word)) {
-                spilled_.set(desc.word, desc.residual);
-            } else if (desc.word >= 0) {
-                residuals_[desc.word] = desc.residual;
-                residualMask_ |= 1u << desc.word;
-            }
-            if (b.buffer && b.buffer->hostVisible && !b.buffer->wc && b.buffer->cpu)
-                cb_.clean(b.buffer->cpu + b.offset, std::min<uint64_t>(desc.range - desc.residual, b.size));
-            // a slot bound to nothing reads the zero page: no buffer load is bounds-checked (nak_target.h)
-            const uint64_t base = b.va ? desc.base : dev_.zero_.va;
-            at[0] = uint32_t(base);
-            at[1] = uint32_t(base >> 32);
-            at[2] = b.va ? desc.range : 0;
-            at[3] = 0;
-        } else if (e.kind == KernelTexture || e.kind == KernelTexturePlane) {
+        const uint8_t kind = kernelEntryKind(e);
+        if (kind == KernelTexture || kind == KernelTexturePlane) {
             const uint8_t slot = kernelTextureSlot(e);
             const Texture *bound = slot < 31 ? textures_[slot] : nullptr;
-            const Texture *t = writes ? bound : cb_.readTexture(bound);
+            const Texture *t = writes ? bound : cb_->readTexture(bound);
+            if (__builtin_expect(t != nullptr && t->tic != 0 && !t->standIn && !t->xrPlanes && !t->sampled &&
+                                     kind == KernelTexture,
+                                 1)) {
+                const uint32_t slotBit = 1u << slot;
+                if (!((writes ? usedTexWriteMask : usedTexReadMask) & slotBit)) {
+                    (writes ? usedTexWriteMask : usedTexReadMask) |= slotBit;
+                    cb_->use(*t, writes);
+                    const auto st = t->storageRange();
+                    noteAccess(writes, st.bytes ? st.va : t->va, st.bytes ? st.bytes : fusionImageBytes(*t));
+                }
+                const int level = kernelTextureLevel(e);
+                const bool oneLevel = bindsOneLevel(*t, level);
+                const bool cubeAsArray =
+                    kernelTextureArray(e) && (t->type == fx::kTexCube || t->type == fx::kTexCubeArray);
+                if (__builtin_expect(!e.window && !oneLevel && !cubeAsArray, 1)) {
+                    at[0] |= t->tic;
+                    continue;
+                }
+                if (oneLevel) {
+                    if (__builtin_expect(t != bound || !t->chain || t->zeta || t->converted() ||
+                                             kernelTextureArray(e) || t->layers != 1 || t->samples != 1 ||
+                                             t->type != fx::kTexTwoD || uint32_t(level) >= t->chain->layout.levels,
+                                         0)) {
+                        *why = levelViewRefusal(*t, bound, uint32_t(level), kernelTextureArray(e));
+                        return false;
+                    }
+                }
+                if (t != cachedTex) {
+                    cachedTex = t;
+                    cachedFmt = formatInfo(t->format);
+                    cachedOwn = cachedFmt ? swizzledWord0(cachedFmt->tic0, t->swizzle) : 0u;
+                }
+                uint32_t tic = t->tic;
+                if (__builtin_expect(cachedFmt != nullptr, 1)) {
+                    SlotView view = SlotView::Own;
+                    uint32_t targetWord0 = cachedOwn;
+                    if (__builtin_expect(e.window != 0, 0)) {
+                        view = slotView(e.window, cachedFmt->tic0, cachedOwn, cachedFmt->bpp,
+                                        blockCompressed(cachedFmt), cachedFmt->srgb);
+                        if (view == SlotView::None) {
+                            *why = "a kernel m2v binds a view of another texel size at a texture slot";
+                            return false;
+                        }
+                        const uint32_t word0 = kernelTextureWord0(e.window);
+                        targetWord0 = view == SlotView::Own || word0 == cachedFmt->tic0 ? cachedOwn : word0;
+                    }
+                    if (oneLevel) {
+                        const bool srgb = view == SlotView::Own && cachedFmt->srgb;
+                        if (__builtin_expect(!srgb && targetWord0 == t->chain->storeWord0 &&
+                                                 t->chain->levelStoreTic[level] != 0,
+                                             1)) {
+                            tic = t->chain->levelStoreTic[level];
+                        } else if (!(tic = dev_->levelViewTic(*t, uint32_t(level), targetWord0, srgb))) {
+                            *why = "no texture header left for a kernel's view of one level";
+                            failure_ = ComputeFailure::OutOfMemory;
+                            return false;
+                        }
+                    } else if (view == SlotView::View) {
+                        if (!(tic = dev_->viewTic(*t, targetWord0, ViewAccess::Texture, cubeAsArray))) {
+                            *why = "no texture header left for a kernel's view of another format";
+                            failure_ = ComputeFailure::OutOfMemory;
+                            return false;
+                        }
+                    } else if (cubeAsArray && !(tic = dev_->arrayViewTic(*t))) {
+                        *why = "no texture header left for a kernel's 2D array view of a cube";
+                        failure_ = ComputeFailure::OutOfMemory;
+                        return false;
+                    }
+                } else if (cubeAsArray && !(tic = dev_->arrayViewTic(*t))) {
+                    *why = "no texture header left for a kernel's 2D array view of a cube";
+                    failure_ = ComputeFailure::OutOfMemory;
+                    return false;
+                }
+                at[0] |= tic;
+                continue;
+            }
             if (t && !t->tic) {  // memoryless, or depth without ShaderRead: a load reads header 0's zeros
                 if (writes) {
                     *why = "a kernel stores a texture with no memory a shader can address";
@@ -587,17 +851,17 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
             }
             // a two-plane texture's color words at the slot's own entry, its alpha bytes at its plane entry
             if (t && t->xrPlanes && t->luma && t->chroma) {
-                t = e.kind == KernelTexturePlane ? t->chroma : t->luma;
-            } else if (t && e.kind == KernelTexturePlane) {
+                t = kind == KernelTexturePlane ? t->chroma : t->luma;
+            } else if (t && kind == KernelTexturePlane) {
                 *why = "a kernel record's alpha plane at a texture held in one image";
                 return false;
             }
             if (t) {
-                cb_.use(*t, writes);
+                cb_->use(*t, writes);
                 const auto st = t->storageRange();
                 noteAccess(writes, st.bytes ? st.va : t->va, st.bytes ? st.bytes : fusionImageBytes(*t));
                 if (t->sampled) {
-                    cb_.use(*t->sampled, writes);
+                    cb_->use(*t->sampled, writes);
                     const auto ss = t->sampled->storageRange();
                     noteAccess(writes, ss.bytes ? ss.va : t->sampled->va,
                                ss.bytes ? ss.bytes : fusionImageBytes(*t->sampled));
@@ -606,6 +870,13 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
             uint32_t tic = t ? t->tic : 0;
             const bool cubeAsArray =
                 t && kernelTextureArray(e) && (t->type == fx::kTexCube || t->type == fx::kTexCubeArray);
+            const int level = kernelTextureLevel(e);
+            const bool oneLevel = t && bindsOneLevel(*t, level);
+            if (oneLevel)
+                if (const char *refusal = levelViewRefusal(*t, bound, uint32_t(level), kernelTextureArray(e))) {
+                    *why = refusal;
+                    return false;
+                }
             if (const FormatInfo *f = t ? formatInfo(t->format) : nullptr) {
                 const uint32_t own = swizzledWord0(f->tic0, t->swizzle);
                 const SlotView view = slotView(e.window, f->tic0, own, f->bpp, blockCompressed(f), f->srgb);
@@ -613,36 +884,69 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
                     *why = "a kernel m2v binds a view of another texel size at a texture slot";
                     return false;
                 }
-                if (view == SlotView::View) {
-                    const uint32_t word0 = kernelTextureWord0(e.window);
-                    const uint32_t targetWord0 = word0 == f->tic0 ? own : word0;
-                    if (!(tic = dev_.viewTic(*t, targetWord0, ViewAccess::Texture, cubeAsArray))) {
+                const uint32_t word0 = kernelTextureWord0(e.window);
+                const uint32_t targetWord0 = view == SlotView::Own || word0 == f->tic0 ? own : word0;
+                if (oneLevel) {
+                    if (!(tic =
+                              dev_->levelViewTic(*t, uint32_t(level), targetWord0, view == SlotView::Own && f->srgb))) {
+                        *why = "no texture header left for a kernel's view of one level";
+                        failure_ = ComputeFailure::OutOfMemory;
+                        return false;
+                    }
+                } else if (view == SlotView::View) {
+                    if (!(tic = dev_->viewTic(*t, targetWord0, ViewAccess::Texture, cubeAsArray))) {
                         *why = "no texture header left for a kernel's view of another format";
                         failure_ = ComputeFailure::OutOfMemory;
                         return false;
                     }
-                } else if (cubeAsArray && !(tic = dev_.arrayViewTic(*t))) {
+                } else if (cubeAsArray && !(tic = dev_->arrayViewTic(*t))) {
                     *why = "no texture header left for a kernel's 2D array view of a cube";
                     failure_ = ComputeFailure::OutOfMemory;
                     return false;
                 }
-            } else if (cubeAsArray && !(tic = dev_.arrayViewTic(*t))) {
+            } else if (cubeAsArray && !(tic = dev_->arrayViewTic(*t))) {
                 *why = "no texture header left for a kernel's 2D array view of a cube";
                 failure_ = ComputeFailure::OutOfMemory;
                 return false;
             }
             at[0] |= tic;
-        } else if (e.kind == KernelSpillTable) {
+        } else if (kind == KernelBuffer) {
+            const Bound &b = bufs_[e.slot];
+            if (b.buffer) {
+                cb_->use(*b.buffer, writes);
+                noteAccess(writes, b.buffer->va, b.buffer->length);
+            } else if (!b.kernelMemory) {
+                cb_->useAddress(b.va, b.size, writes);
+                noteAccess(writes, b.va, b.size);
+            }
+            const bool ubo = e.offset < kInlineUboBytes && (e.offset % 16) == 0 && (uboMask >> (e.offset / 16) & 1u);
+            BufferDescriptor desc;
+            kernelBufferDescriptor(e, b.va, b.size, desc, !ubo);
+            if (spilledWord(desc.word)) {
+                spilled_.set(desc.word, desc.residual);
+            } else if (desc.word >= 0) {
+                residuals_[desc.word] = desc.residual;
+                residualMask_ |= 1u << desc.word;
+            }
+            if (b.buffer && b.buffer->hostVisible && !b.buffer->wc && b.buffer->cpu)
+                cb_->clean(b.buffer->cpu + b.offset, std::min<uint64_t>(desc.range - desc.residual, b.size));
+            // a slot bound to nothing reads the zero page: no buffer load is bounds-checked (nak_target.h)
+            const uint64_t base = b.va ? desc.base : dev_->zero_.va;
+            at[0] = uint32_t(base);
+            at[1] = uint32_t(base >> 32);
+            at[2] = b.va ? desc.range : 0;
+            at[3] = 0;
+        } else if (kind == KernelSpillTable) {
             continue;
-        } else if (e.kind != KernelSampler && e.kind != KernelTextureTable && e.kind != KernelSamplerTable) {
+        } else if (kind != KernelSampler && kind != KernelTextureTable && kind != KernelSamplerTable) {
             *why = "a kernel record entry of a kind the driver does not bind";
             return false;
-        } else if (e.kind == KernelTextureTable || e.kind == KernelSamplerTable) {
+        } else if (kind == KernelTextureTable || kind == KernelSamplerTable) {
             curUnknownRead_ = curUnknownWrite_ = true;
-            tableDescriptor(dev_, e, at);
+            tableDescriptor(*dev_, e, at);
         } else if (kernelSamplerPairsKnown(e)) {
             uint32_t tsc = 0;
-            if (const char *refused = pairedSamplerTsc(dev_, e, textures_, samplers_, r.mapsStated, tsc)) {
+            if (const char *refused = pairedSamplerTsc(*dev_, e, textures_, samplers_, r.mapsStated, tsc)) {
                 *why = refused;
                 return false;
             }
@@ -652,11 +956,11 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
             return false;
         } else if (e.slot & kConstexprSampler) {
             const uint32_t index = e.slot & ~kConstexprSampler;
-            if (index >= dev_.constexprCount_) {
+            if (index >= dev_->constexprCount_) {
                 *why = "a kernel's constexpr sampler the pack holds no header of";
                 return false;
             }
-            const uint32_t tsc = levelZero ? dev_.constexprMapped_[index][kLevelZeroMap] : dev_.constexprTsc_[index];
+            const uint32_t tsc = levelZero ? dev_->constexprMapped_[index][kLevelZeroMap] : dev_->constexprTsc_[index];
             if (!tsc) {
                 *why = "a kernel sampler without its header for a texture whose every lod reads level 0";
                 return false;
@@ -666,7 +970,7 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
             const Sampler *s = e.slot < 16 ? samplers_[e.slot] : nullptr;
             const Texture *sampled = nullptr;
             for (uint32_t j = 0; s && s->desc.border && j < r.entries; j++)
-                if (r.entry[j].kind == KernelTexture && r.entry[j].offset == e.offset &&
+                if (kernelEntryKind(r.entry[j]) == KernelTexture && r.entry[j].offset == e.offset &&
                     kernelTextureSlot(r.entry[j]) < 31)
                     sampled = textures_[kernelTextureSlot(r.entry[j])];
             const uint8_t sampledMap = levelZero ? kLevelZeroMap : map;
@@ -675,7 +979,7 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
                 *why = "a kernel sampler without its header for a texture whose every lod reads level 0";
                 return false;
             }
-            const uint32_t tsc = s ? (mapped ? mapped : borderedTsc(*s, sampled)) : dev_.neutralTsc_;
+            const uint32_t tsc = s ? (mapped ? mapped : borderedTsc(*s, sampled)) : dev_->neutralTsc_;
             if (!tsc) {
                 *why = "a kernel's sampler without its opaque border's header for the texture";
                 return false;
@@ -683,27 +987,28 @@ bool ComputeEncoder::prepareDescriptors(const char **why)
             at[0] |= tsc << 20;
         }
     }
-    if (r.spillEntry && r.spillEntry <= r.entries) {
+    if (__builtin_expect(r.spillEntry && r.spillEntry <= r.entries, 0)) {
         uint32_t words[kSpillWordsMax];
         composeSpill(state_->spill, r.spillWords, spilled_, words);
         uint64_t va = 0;
-        memcpy(dev_.alloc(dev_.upload_, spillRange(r.spillWords), 256, va), words, r.spillWords * sizeof(uint32_t));
+        memcpy(dev_->alloc(dev_->upload_, spillRange(r.spillWords), 256, va), words, r.spillWords * sizeof(uint32_t));
         spillDescriptor(va, r.spillWords, set + r.entry[r.spillEntry - 1].offset / 4);
     }
     // All descriptor read/modify/write operations above touch cached CPU scratch, never the WC upload.
-    uint8_t *upload = dev_.alloc(dev_.upload_, setBytes, 256, setVa_);
+    uint8_t *upload = dev_->alloc(dev_->upload_, setBytes, 256, setVa_);
     memcpy(upload, set, setBytes);
     describedState_ = state_;
     describedRevision_ = bindingRevision_;
     rootVa_ = 0;
-    SWITCH_METAL_DIAGNOSTIC(dev_.stats.uploadBytes += setBytes);
+    SWITCH_METAL_DIAGNOSTIC(dev_->stats.uploadBytes += setBytes);
     return true;
 }
 
 // A kernel placed while the device had no memory for its argument tables binds them at the dispatch that meets it
 bool ComputeEncoder::argumentTables(const char **why)
 {
-    if (!__atomic_load_n(&state_->heapMissing, __ATOMIC_ACQUIRE) || dev_.rebindKernelArguments(*state_))
+    if (__builtin_expect(!__atomic_load_n(&state_->heapMissing, __ATOMIC_ACQUIRE), 1) ||
+        dev_->rebindKernelArguments(*state_))
         return true;
     *why = "no memory for the tables a kernel reads argument buffers through";
     failure_ = ComputeFailure::OutOfMemory;
@@ -748,7 +1053,8 @@ const char *ComputeEncoder::icbRefusal(const ComputeState &k)
     const PackKernel &r = *k.rec;
     for (uint32_t i = 0; i < r.entries; i++) {
         const PackKernelEntry &e = r.entry[i];
-        if (e.kind == KernelBuffer && spilledWord(kernelResidualWord(e)) && (!r.spillEntry || r.spillEntry > r.entries))
+        if (kernelEntryKind(e) == KernelBuffer && spilledWord(kernelResidualWord(e)) &&
+            (!r.spillEntry || r.spillEntry > r.entries))
             return "a kernel whose bind offset spills past its push window into no argument table";
     }
     return nullptr;
@@ -762,7 +1068,7 @@ bool ComputeEncoder::icbArgumentTables(Device &dev, const ComputeState &k)
 void ComputeEncoder::tableDescriptor(const Device &dev, const PackKernelEntry &e, uint32_t *at)
 {
     const HeapTables &tables = dev.heapTables_;
-    const bool textures = e.kind == KernelTextureTable;
+    const bool textures = kernelEntryKind(e) == KernelTextureTable;
     const uint64_t va = textures ? tables.textureTableVa() : tables.samplerTableVa();
     at[0] = uint32_t(va);
     at[1] = uint32_t(va >> 32);
@@ -794,7 +1100,7 @@ bool ComputeEncoder::icbBinds(const ComputeState &k, uint64_t va, std::vector<ic
     const uint64_t rootVa = va + icb::kComputeQmdBytes, setVa = rootVa + icb::kComputeRootBytes;
     for (uint32_t i = 0; i < r.entries; i++) {
         const PackKernelEntry &e = r.entry[i];
-        if (e.kind != KernelBuffer || e.slot >= 31)
+        if (kernelEntryKind(e) != KernelBuffer || e.slot >= 31)
             continue;
         if (e.offset < kInlineUboBytes && (e.offset % 16) == 0 && (uboMask >> (e.offset / 16) & 1u)) {
             *why = "an indirect command buffer inheriting a kernel's constant-buffer uniform";
@@ -833,6 +1139,11 @@ bool ComputeEncoder::icbBinds(const ComputeState &k, uint64_t va, std::vector<ic
 uint32_t ComputeEncoder::activeRootBytes(const ComputeState &k, const PackKernel &r, uint32_t residualMask,
                                          bool indirectStageIn)
 {
+    if (k.metaReady) {
+        const bool usesPush = k.hasActiveRootPush || residualMask != 0 || k.argumentMask != 0 ||
+                              (indirectStageIn && r.stageInRegionWord && r.stageInRegionWord + 7u <= 32);
+        return usesPush ? kRootBytes : 256u;
+    }
     bool usesPush = r.pushMask != 0 || residualMask != 0 || r.regionWord >= 0 || k.argumentMask != 0 ||
                     (r.rootSlots && r.rootTableWord && r.rootTableWord <= 31) ||
                     (r.stageInRegionWord && r.stageInRegionWord - 1u + 8u <= 32) ||
@@ -855,9 +1166,8 @@ bool ComputeEncoder::qmdWords(const ComputeState &k, const uint32_t groups[3], u
     qmd[kQmdProgramOffset] = k.program;
     qmd[kQmdRasterWidth] = groups[0];
     qmd[kQmdRasterHeightDepth] = groups[1] | groups[2] << 16;
-    for (uint32_t i = 0; i < 8; i++) {
-        if (!(qmd[kQmdCbufValid] >> i & 1))
-            continue;
+    for (uint32_t valid = qmd[kQmdCbufValid] & 0xffu; valid; valid &= valid - 1) {
+        const uint32_t i = uint32_t(__builtin_ctz(valid));
         uint64_t va = 0;
         uint32_t size = 0;
         const uint8_t kind = cbufKind(k.cbufType[i]);
@@ -913,53 +1223,57 @@ bool ComputeEncoder::dispatchRegion(const ComputeRegion &part, const std::array<
 {
     const auto *groups = part.groups.data();
     const auto *threads = part.local.data();
-    cb_.scratch_->bufferWrites.anything();
-    if (!state_) {
+    cb_->scratch_->bufferWrites.anything();
+    if (__builtin_expect(!state_, 0)) {
         *why = "a dispatch without a kernel";
         return false;
     }
-    if (!groups[0] || !groups[1] || !groups[2])
+    if (__builtin_expect(!groups[0] || !groups[1] || !groups[2], 0))
         return true;
-    if (qmdSliceCount({groups[0], groups[1], groups[2]}) > kMaxQmdSlices) {
+    const uint64_t totalSlices = qmdSliceCount({groups[0], groups[1], groups[2]});
+    if (__builtin_expect(totalSlices > kMaxQmdSlices, 0)) {
         *why = "a grid of more slices than raw launches";
         return false;
     }
     const PackKernel &r = *state_->rec;
     std::array<uint32_t, 8> region{};
-    if (r.regionWord >= 0 && !computeRegionWords(part.base, total, nominal, region.data())) {
+    if (__builtin_expect(r.regionWord >= 0, 0) && !computeRegionWords(part.base, total, nominal, region.data())) {
         *why = "a threadgroup m2v's dispatch region cannot name";
         return false;
     }
-    if (!argumentTables(why))
+    if (__builtin_expect(!argumentTables(why), 0))
         return false;
-    if (!prepareDescriptors(why))
+    if (__builtin_expect(!prepareDescriptors(why), 0))
         return false;
     const std::array<uint32_t, 3> grid{groups[0], groups[1], groups[2]};
     uint64_t units = 1;
     for (uint32_t axis = 0; axis < 3; ++axis)
         units = laneWork(laneWork(units, groups[axis]), threads[axis]);
-    const uint8_t axis = pieceAxis(grid);
     // A loop's body is laid down once and listed per copy (loop_copies.h): no band cuts a batch inside it, and its
     // copies end the batches between them
-    const bool looping = cb_.loops_.open();
-    const uint64_t progressVa = dev_.channelProgressVa();
-    const bool unmeasured = units >= kMeasureUnits && !measuredOnce(state_->rate);
-    const uint32_t maxPieces = progressVa ? kMaxTileBands : kMaxBands;
-    const uint32_t left =
-        progressVa ? kMaxTileBands : (cb_.bands < kBandsPerCommandBuffer ? kBandsPerCommandBuffer - cb_.bands : 0);
-    uint32_t pieces = dev_.compositorClass() || looping
-                          ? 1
-                          : pieceCount(estimatedNs(state_->rate, units, workNs(laneWork(units, state_->instructions))),
-                                       dev_.bandBudgetNs(), grid[axis], left, maxPieces, unmeasured,
-                                       state_->rate.nsPerBand.load(std::memory_order_relaxed));
-    if (pieces > 1) {
-        const uint32_t pieceCap = std::min<uint32_t>({grid[axis], left, maxPieces});
-        pieces = std::min(probeBands(state_->rate, units, pieces, first && last && dispatches_ == 0), pieceCap);
+    const bool looping = cb_->loops_.open();
+    uint8_t axis = 0;
+    uint64_t progressVa = 0;
+    uint32_t pieces = 1;
+    if (__builtin_expect(!dev_->compositorClass() && !looping, 1)) {
+        axis = pieceAxis(grid);
+        progressVa = dev_->channelProgressVa();
+        const bool unmeasured = units >= kMeasureUnits && !measuredOnce(state_->rate);
+        const uint32_t maxPieces = progressVa ? kMaxTileBands : kMaxBands;
+        const uint32_t left = progressVa ? kMaxTileBands
+                                         : (cb_->bands < kBandsPerCommandBuffer ? kBandsPerCommandBuffer - cb_->bands : 0);
+        pieces = pieceCount(estimatedNs(state_->rate, units, workNs(laneWork(units, state_->instructions))),
+                            dev_->bandBudgetNs(), grid[axis], left, maxPieces, unmeasured,
+                            state_->rate.nsPerBand.load(std::memory_order_relaxed));
+        if (__builtin_expect(pieces > 1, 0)) {
+            const uint32_t pieceCap = std::min<uint32_t>({grid[axis], left, maxPieces});
+            pieces = std::min(probeBands(state_->rate, units, pieces, first && last && dispatches_ == 0), pieceCap);
+        }
     }
     emitKindSwitch();
     AccessRange extras[1];
     uint32_t extraCount = 0;
-    if (stageInRegion_)
+    if (__builtin_expect(stageInRegion_ != nullptr, 0))
         extras[extraCount++] = {stageInRegion_->va + stageInRegionOffset_,
                                 stageInRegion_->va + stageInRegionOffset_ + 24};
     if (serial_ && dispatched_ && first && (looping || dispatchHasHazard(extras, extraCount)))
@@ -967,11 +1281,11 @@ bool ComputeEncoder::dispatchRegion(const ComputeRegion &part, const std::array<
     dispatched_ = true;
     if (first)
         recordDispatchAccesses(extras, extraCount);
-    if (pieces > 1 && cb_.batchWork_.operations) {
+    if (__builtin_expect(pieces > 1, 0) && cb_->batchWork_.operations) {
         if (progressVa) {
             room(kProgressReleaseWords);
-            emitProgressRelease(p_, progressVa, dev_.nextProgressSeq());
-            cb_.batchWork_ = {};
+            emitProgressRelease(p_, progressVa, dev_->nextProgressSeq());
+            cb_->batchWork_ = {};
         } else {
             cutBatch();
         }
@@ -979,59 +1293,61 @@ bool ComputeEncoder::dispatchRegion(const ComputeRegion &part, const std::array<
     bool selfMeasured = false;
     DrawTiming selfTiming;
 #if SWITCH_METAL_DIAGNOSTICS
-    if (pieces > 1 && first && last && !looping && !dev_.compositorClass()) {
+    if (pieces > 1 && first && last && !looping && !dev_->compositorClass()) {
         dispatches_++;
-        if (cb_.timings.size() < kMeasuredPerCommandBuffer && measure(state_->rate, units)) {
+        if (cb_->timings.size() < kMeasuredPerCommandBuffer && measure(state_->rate, units)) {
             noteProbeBands(state_->rate, pieces);
             selfMeasured = true;
-            const uint32_t n = dev_.drawStamps_++;
+            const uint32_t n = dev_->drawStamps_++;
             selfTiming = {&state_->rate,        units, n % kDrawStampSlots, n + 1 ? n + 1 : 1, state_->rec->keyHash,
                           state_->instructions, pieces};
             room(kStampWords);
-            emitStamp(p_, dev_.stamps_.va + drawStampOffset(selfTiming.slot, false), selfTiming.payload);
+            emitStamp(p_, dev_->stamps_.va + drawStampOffset(selfTiming.slot, false), selfTiming.payload);
         }
     } else if (first) {
         noteDispatch(units, looping, pieces);
     }
-#else
-    (void)units;
 #endif
     slotTableVa_ = 0;
-    for (uint32_t i = 0; i < pieces; i++) {
-        const DispatchPiece piece = dispatchPiece(grid, axis, i, pieces);
-        const uint64_t slices = qmdSliceCount({piece.groups[0], piece.groups[1], piece.groups[2]});
-        for (uint64_t s = 0; s < slices; s++)
-            if (!launch(grid, qmdSlice(piece, s), region, why))
-                return false;
-        if (pieces > 1) {
-            if (selfMeasured && i + 1 == pieces) {
-                room(kStampWords + (progressVa ? kProgressReleaseWords : 0));
-                emitStamp(p_, dev_.stamps_.va + drawStampOffset(selfTiming.slot, true), selfTiming.payload);
-            }
-            if (progressVa) {
-                room(kProgressReleaseWords);
-                emitProgressRelease(p_, progressVa, dev_.nextProgressSeq());
-                cb_.batchWork_ = {};
-            } else {
-                cutBatch();
+    if (__builtin_expect(pieces == 1 && totalSlices == 1, 1)) {
+        const DispatchPiece whole{{0, 0, 0}, grid};
+        if (!launch(grid, whole, region, why))
+            return false;
+    } else {
+        for (uint32_t i = 0; i < pieces; i++) {
+            const DispatchPiece piece = dispatchPiece(grid, axis, i, pieces);
+            const uint64_t slices = qmdSliceCount({piece.groups[0], piece.groups[1], piece.groups[2]});
+            for (uint64_t s = 0; s < slices; s++)
+                if (!launch(grid, qmdSlice(piece, s), region, why))
+                    return false;
+            if (pieces > 1) {
+                if (selfMeasured && i + 1 == pieces) {
+                    room(kStampWords + (progressVa ? kProgressReleaseWords : 0));
+                    emitStamp(p_, dev_->stamps_.va + drawStampOffset(selfTiming.slot, true), selfTiming.payload);
+                }
+                if (progressVa) {
+                    room(kProgressReleaseWords);
+                    emitProgressRelease(p_, progressVa, dev_->nextProgressSeq());
+                    cb_->batchWork_ = {};
+                } else {
+                    cutBatch();
+                }
             }
         }
     }
-    if (selfMeasured)
-        cb_.timings.push_back(selfTiming);
-    if (pieces > 1) {
-        cb_.bands += pieces;
-        SWITCH_METAL_DIAGNOSTIC(dev_.stats.bandedDispatches++; dev_.stats.bands += pieces);
+    if (__builtin_expect(selfMeasured, 0))
+        cb_->timings.push_back(selfTiming);
+    if (__builtin_expect(pieces > 1, 0)) {
+        cb_->bands += pieces;
+        SWITCH_METAL_DIAGNOSTIC(dev_->stats.bandedDispatches++; dev_->stats.bands += pieces);
     }
-    uint64_t work = state_->instructions;
-    for (uint32_t a = 0; a < 3; ++a)
-        work = BatchWork::product(BatchWork::product(work, groups[a]), threads[a]);
+    const uint64_t work = BatchWork::product(state_->instructions, units);
     apiWork_ = std::min(BatchWork::kSaturated, (first ? 0 : apiWork_) + work);
     if (pieces < 2 && last && looping)
-        cb_.loops_.addWork(apiWork_);
-    else if (pieces < 2 && last && cb_.batchWork_.add(apiWork_, cb_.batchLimit()))
+        cb_->loops_.addWork(apiWork_);
+    else if (pieces < 2 && last && cb_->batchWork_.add(apiWork_, cb_->batchLimit()))
         cutBatch();
-    SWITCH_METAL_DIAGNOSTIC(dev_.stats.dispatches++);
+    SWITCH_METAL_DIAGNOSTIC(dev_->stats.dispatches++);
     return true;
 }
 
@@ -1046,50 +1362,52 @@ bool ComputeEncoder::launch(const std::array<uint32_t, 3> &grid, const DispatchP
         uint32_t root[kRootBytes / 4];
         memset(root, 0, rootBytes);
         rootWords(r, piece.base.data(), grid.data(), setVa_, residualMask_, residuals_, region.data(), root);
-        argumentRoot(r, root);
-        if (rootBytes > kRootPush)
+        if (__builtin_expect(state_->argumentMask != 0 || state_->heapSet != nullptr || r.rootSlots != 0, 0))
+            argumentRoot(r, root);
+        if (rootBytes > kRootPush && (!state_->metaReady || state_->hasStageIn))
             stageInWords(r, stageIn_, root + kRootPush / 4);
-        uint8_t *upload = dev_.alloc(dev_.upload_, rootBytes, 256, rootVa_);
+        uint8_t *upload = dev_->alloc(dev_->upload_, rootBytes, 256, rootVa_);
         memcpy(upload, root, rootBytes);
         rootBytes_ = rootBytes;
         grid_ = grid;
         base_ = piece.base;
         region_ = region;
-        SWITCH_METAL_DIAGNOSTIC(dev_.stats.uploadBytes += rootBytes);
-        stageInFromMemory(r, rootVa_);
+        SWITCH_METAL_DIAGNOSTIC(dev_->stats.uploadBytes += rootBytes);
+        if (__builtin_expect(stageInRegion_ != nullptr, 0))
+            stageInFromMemory(r, rootVa_);
     }
     uint64_t qmdVa = 0;
     uint32_t qmd[kQmdWords];
-    if (!qmdWords(*state_, piece.groups.data(), rootVa_, setVa_, qmd, why, rootBytes_, descriptorWords_.data(),
-                  uint32_t(descriptorWords_.size() * sizeof(uint32_t))))
+    if (!qmdWords(*state_, piece.groups.data(), rootVa_, setVa_, qmd, why, rootBytes_, descriptorData_,
+                  descriptorBytes_))
         return false;
 #if defined(SWITCH_METAL_HARNESS_MARKS)
     if (benchQmd && !benchQmd(qmd))
         return true;
 #endif
-    uint8_t *qmdUpload = dev_.alloc(dev_.upload_, sizeof qmd, 256, qmdVa);
+    uint8_t *qmdUpload = dev_->alloc(dev_->upload_, sizeof qmd, 256, qmdVa);
     memcpy(qmdUpload, qmd, sizeof qmd);
-    SWITCH_METAL_DIAGNOSTIC(dev_.stats.uploadBytes += sizeof qmd);
-    const bool looping = cb_.loops_.open();
+    SWITCH_METAL_DIAGNOSTIC(dev_->stats.uploadBytes += sizeof qmd);
+    const bool looping = cb_->loops_.open();
     room(8 + Predication::kGuardWords + Predication::kReleaseWords +
          (looping ? SWITCH_GM20B_INLINE_WORDS_WORDS(kQmdWords) : 0));
     // Every copy of a loop launches this QMD: QMDV01_07 has words only the hardware writes (HW_ONLY_*, clb1c0qmd.h:429),
     // so each launch takes the CPU's bytes again, written in the stream before SEND_PCAS invalidates the scheduler's copy
     // as NVK writes an indirect dispatch's grid (nvk_CmdDispatchIndirect2KHR)
-    if (looping)
+    if (__builtin_expect(looping, 0))
         kit(p_, switch_gm20b_compute_inline_words, qmdVa, qmd, kQmdWords);
-    cb_.predication_.guard(p_);
+    cb_->predication_.guard(p_);
     p_.m(SEND_PCAS_A, uint32_t(qmdVa >> 8), SUBC_COMPUTE);
     p_.m(SEND_SIGNALING_PCAS_B, kPcasInvalidateSchedule, SUBC_COMPUTE);
-    cb_.predication_.release(p_);
+    cb_->predication_.release(p_);
     return true;
 }
 
 void ComputeEncoder::cutBatch()
 {
-    cb_.segment(start_, p_.at);
-    cb_.segments_.finishBatch();
-    cb_.batchWork_ = {};
+    cb_->segment(start_, p_.at);
+    cb_->segments_.finishBatch();
+    cb_->batchWork_ = {};
     start_ = p_.at;
 }
 
@@ -1101,16 +1419,16 @@ void ComputeEncoder::cutBatch()
 void ComputeEncoder::noteDispatch(uint64_t units, bool looping, uint32_t pieces)
 {
 #if SWITCH_METAL_DIAGNOSTICS
-    if (++dispatches_ != 1 || looping || dev_.compositorClass() || cb_.timings.size() >= kMeasuredPerCommandBuffer)
+    if (++dispatches_ != 1 || looping || dev_->compositorClass() || cb_->timings.size() >= kMeasuredPerCommandBuffer)
         return;
     candidate_ = {&state_->rate, units, 0, 0, state_->rec->keyHash, state_->instructions, pieces};
     if (!wouldMeasure(state_->rate, units))
         return;
-    const uint32_t n = dev_.drawStamps_++;
+    const uint32_t n = dev_->drawStamps_++;
     candidate_.slot = n % kDrawStampSlots;
     candidate_.payload = n + 1 ? n + 1 : 1;
     room(kStampWords);
-    emitStamp(p_, dev_.stamps_.va + drawStampOffset(candidate_.slot, false), candidate_.payload);
+    emitStamp(p_, dev_->stamps_.va + drawStampOffset(candidate_.slot, false), candidate_.payload);
 #else
     (void)units;
     (void)looping;
@@ -1139,28 +1457,28 @@ void ComputeEncoder::argumentRoot(const PackKernel &r, uint32_t *root)
         if (!(r.rootSlots >> n & 1) || !b.va)
             continue;
         if (b.buffer) {
-            cb_.use(*b.buffer, true);
+            cb_->use(*b.buffer, true);
             slot[n] = {b.buffer->va, b.buffer->length, b.offset};
         } else {
             if (!b.kernelMemory)
-                cb_.useAddress(b.va, b.size, true);
+                cb_->useAddress(b.va, b.size, true);
             slot[n] = {b.va, b.size, 0};
         }
     }
     uint64_t va = 0;
-    auto *table = reinterpret_cast<RootEntry *>(dev_.alloc(dev_.upload_, entries * sizeof(RootEntry), 256, va));
-    writeDrawRoots(table, va, r.rootSlots, slot, dev_.heapTables_.sinkVa(), dev_.heapTables_.identityVa(),
-                   dev_.zero_.va);
+    auto *table = reinterpret_cast<RootEntry *>(dev_->alloc(dev_->upload_, entries * sizeof(RootEntry), 256, va));
+    writeDrawRoots(table, va, r.rootSlots, slot, dev_->heapTables_.sinkVa(), dev_->heapTables_.identityVa(),
+                   dev_->zero_.va);
     slotTableVa_ = va;
     root[kRootPush / 4 + r.rootTableWord - 1] = uint32_t(va);
     root[kRootPush / 4 + r.rootTableWord] = uint32_t(va >> 32);
-    SWITCH_METAL_DIAGNOSTIC(dev_.stats.uploadBytes += entries * sizeof(RootEntry));
+    SWITCH_METAL_DIAGNOSTIC(dev_->stats.uploadBytes += entries * sizeof(RootEntry));
 }
 
 void ComputeEncoder::timestamp(uint64_t va)
 {
     room(counters::kTimestampWords);
-    cb_.useAddress(va, counters::kRecordBytes, true);
+    cb_->useAddress(va, counters::kRecordBytes, true);
     counters::emitCompute(p_, va);
 }
 
@@ -1170,16 +1488,27 @@ void ComputeEncoder::end()
 #if SWITCH_METAL_DIAGNOSTICS
     if (dispatches_ == 1 && candidate_.rate && measure(*candidate_.rate, candidate_.units) && candidate_.payload) {
         noteProbeBands(*candidate_.rate, candidate_.bands);
-        emitStamp(p_, dev_.stamps_.va + drawStampOffset(candidate_.slot, true), candidate_.payload);
-        cb_.timings.push_back(candidate_);
+        emitStamp(p_, dev_->stamps_.va + drawStampOffset(candidate_.slot, true), candidate_.payload);
+        cb_->timings.push_back(candidate_);
     }
 #endif
     if (dispatched_)
         computeRelease(p_);
-    cb_.computeReleased_ = true;
-    cb_.loops_.closeSegment(stream());
-    dev_.push_.head = uint64_t(reinterpret_cast<uint8_t *>(p_.at) - dev_.push_.bo.cpu);
-    SWITCH_METAL_DIAGNOSTIC(dev_.stats.pushBytes += uint64_t(p_.at - start_) * 4);
+#if SWITCH_METAL_DIAGNOSTICS
+    if (dispatched_ && cb_->drawTimes_) {
+        TimedLabel l;
+        l.kind = TimedKind::Compute;
+        const uint32_t index = dev_->drawTimes_.reserve(*cb_->drawTimes_, l);
+        if (index != kNoMark) {
+            room(kTimedMarkWords);
+            dev_->emitDrawTime(p_, index);
+        }
+    }
+#endif
+    cb_->computeReleased_ = true;
+    cb_->loops_.closeSegment(stream());
+    dev_->push_.head = uint64_t(reinterpret_cast<uint8_t *>(p_.at) - dev_->push_.bo.cpu);
+    SWITCH_METAL_DIAGNOSTIC(dev_->stats.pushBytes += uint64_t(p_.at - start_) * 4);
 }
 
 }  // namespace gm20b

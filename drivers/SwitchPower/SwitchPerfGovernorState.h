@@ -5,10 +5,11 @@
 //   * the table, built by start() and swapped whole (gConfig[gGeneration & 1]);
 //   * each CPU's load slot (SwitchCpuLoad.h), written by that CPU's context-switch callout;
 //   * each boost's deadline: the touch filter's, the display gate's, and exec's in the slot of the CPU it ran on with
-//     interrupts masked;
+//     interrupts masked; a foreground role's launch bound the same way;
 //   * the tick's stepping state and its published decision: XNU runs deadline_passed on one CPU at a time;
-//   * the thermal floor and caps, thermalmonitord's ceiling and the boot window: the thread side under gThreadLock,
-//     which publishes them to the callouts as one limits word and one deadline;
+//   * the thermal floor and caps, thermalmonitord's ceiling, the budget, Low Power Mode and the boot window: the thread
+//     side under gThreadLock, which publishes them to the callouts as one limits word (with whether the interaction
+//     rung is open) and one deadline;
 //   * the index the DFLL runs: the owner's work loop.
 #ifndef SWITCH_PERF_GOVERNOR_STATE_H
 #define SWITCH_PERF_GOVERNOR_STATE_H
@@ -18,17 +19,21 @@
 #include "SwitchCpuLoad.h"
 #include "SwitchGovernor.h"
 #include "SwitchPerfGovernor.h"
+#include "SwitchWaitWindows.h"
 
 namespace switchperf {
 
 constexpr unsigned kCpus = kSignalCpus;
 
+// The points are the sustained ones, 0..top, and at most one above them, the interaction rung (rung == top: none). The
+// tick's decision (switch_gov) sees only 0..top; the owner runs the rung while rungNow() holds.
 struct Config {
     uint32_t khz[SWITCH_GOV_MAX_OPPS];
     uint32_t mv[SWITCH_GOV_MAX_OPPS];
-    unsigned count, start, cpus;
+    unsigned count, top, rung, start, cpus;
     switch_gov_tunables tunables;
-    uint64_t window, logWindow, touchHold, frameHold, launchHold;
+    switch_wait_tunables waitTunables;
+    uint64_t window, logWindow, touchHold, frameHold, launchHold, launchWait, rungTouch;
 };
 
 extern Config gConfig[2];
@@ -56,9 +61,15 @@ struct alignas(64) Boost {
 
 extern Boost gTouch, gFrame, gLaunch[kCpus];
 
+// The launch wait window's bound (SwitchWaitWindows.h), from a foreground role in the slot of the CPU it ran on, and
+// whether SpringBoard has started: exec's store, once.
+extern uint64_t gLaunchWaitUntil[kCpus];
+extern bool gShellStarted;
+
 extern IOLock *gThreadLock;
-alignas(64) extern uint32_t gLimits;  // lo | hi << 8
+alignas(64) extern uint32_t gLimits;  // lo | hi << 8 | rung open << 16
 extern uint64_t gBootUntil;           // the boot window's end, 0 once it closed
+extern uint64_t gContactFloor;        // start() and stop(): touch stamps at or before it never open the rung
 extern bool gBootDone;                // read from any context; written under gThreadLock
 extern bool gLowPowerMode;
 extern bool gLowLatencyAudio;
@@ -68,6 +79,8 @@ alignas(64) extern uint32_t gApplied;
 extern uint32_t gAppliedKhz;
 
 alignas(64) extern uint32_t gDecided;  // the tick's index | gGeneration << 8
+extern uint32_t gWaitWanted;           // SWITCH_WAIT_*: the tick's
+extern uint32_t gWaitApplied;          // what the owner last handed to XNU
 
 #if SWITCH_STATS_POWER
 extern uint32_t gBootHints;  // under gThreadLock
@@ -78,9 +91,9 @@ inline const Config &config()
     return gConfig[__atomic_load_n(&gGeneration, __ATOMIC_ACQUIRE) & 1];
 }
 
-inline uint32_t packLimits(unsigned lo, unsigned hi)
+inline uint32_t packLimits(unsigned lo, unsigned hi, bool rungOpen = false)
 {
-    return lo | hi << 8;
+    return lo | hi << 8 | (rungOpen ? 1u : 0u) << 16;
 }
 
 inline unsigned limitsLo(uint32_t limits)
@@ -93,10 +106,26 @@ inline unsigned limitsHi(uint32_t limits)
     return limits >> 8 & 0xffu;
 }
 
+inline bool limitsRungOpen(uint32_t limits)
+{
+    return (limits >> 16 & 1u) != 0;
+}
+
 // The latest boost deadline of any source.
 uint64_t boostUntil();
+// The latest of the touch's and the missed frame's boosts, and of the launch wait bounds.
+uint64_t touchUntil();
+uint64_t launchWaitUntil();
 
-// What the owner applies now: the tick's decision, the top while a boost runs, inside the limits published last.
+// Whether the owner runs the interaction rung now: `limits` leave it open, the boot window has ended, a boost holds
+// until `until`, and the touch screen interrupted within the config's rungTouch.
+bool rungNow(const Config &in, uint32_t limits, uint64_t until, uint64_t now);
+
+// When the rung rungNow() allows stops being due on its own: its boost's end or its touch window's, the earlier.
+uint64_t rungEnd(const Config &in, uint64_t until);
+
+// What the owner applies now: the tick's decision, the sustained top while a boost runs, inside the limits published
+// last; the interaction rung while rungNow().
 unsigned indexNow(uint64_t now);
 
 // Wakes the owner from thread context (interrupts masked around it, so this CPU's source has one producer).

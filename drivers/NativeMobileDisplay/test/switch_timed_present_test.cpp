@@ -99,11 +99,18 @@ TEST(TimedPresent, FirstUnmaskedFrameEndResyncsExtrapolatedPhaseSmoothly)
     EXPECT_EQ(decide(tick + 3 * kPeriod, at(realFrameEnd + 2000, 0, realFrameEnd)), Decision::Early);
 }
 
-// A frame end the filter stamped after the clock was read is taken as now, not as a lost phase.
+// A frame end the filter stamped after the clock was read (or a 650 us active-scanout phase lead) keeps the period grid.
 TEST(TimedPresent, AFrameEndNewerThanNowIsNow)
 {
     const uint64_t now = kFrameEnd + 3 * kPeriod + 12000;
     EXPECT_EQ(decide(now + 2 * kPeriod, at(now, 0, now + 40, now - 200)), Decision::Early);
+    const uint64_t phaseLead = 650;
+    const uint64_t fe = kFrameEnd + 4 * kPeriod;
+    const uint64_t phaseBase = fe + phaseLead;
+    // Inside the vertical blanking window (fe + 200 us < phaseBase): next active scanout is phaseBase + kPeriod.
+    EXPECT_EQ(decide(phaseBase + kPeriod, at(fe + 200, 0, phaseBase, fe + 100)), Decision::Due);
+    EXPECT_EQ(decide(phaseBase + 2 * kPeriod, at(fe + 200, 0, phaseBase, fe + 100)), Decision::Early);
+    EXPECT_EQ(decide(phaseBase + 2 * kPeriod - kPeriod / 8, at(fe + 200, 0, phaseBase, fe + 100)), Decision::Due);
 }
 
 // Extrapolation holds up to kMaxPhaseAgePeriods and falls back to NeedsPhase past it (and inside the small boundary
@@ -163,6 +170,34 @@ TEST(TimedPresent, PeriodEstimatorCancelsIrqJitterAndTracksTrueHardwareRate)
     EXPECT_FALSE(est.observe(wake, last, kNominal));
     EXPECT_EQ(est.measured, saved);
     EXPECT_EQ(est.spanCount, 0u);
+}
+
+TEST(TimedPresent, PeriodEstimatorBootstrapsWithinShortBurstAndRefinesAt64Frames)
+{
+    constexpr uint64_t kNominal = 16667;
+    constexpr uint64_t kTruePeriod = 16684;
+    switch_timed_present::PeriodEstimator est;
+    uint64_t last = 0;
+    uint64_t base = 500000;
+    for (unsigned i = 0; i <= switch_timed_present::kInitialPeriodSpanFrames; ++i) {
+        const uint64_t now = base + i * kTruePeriod + (i % 3) * 15;
+        est.observe(now, last, kNominal);
+        last = now;
+    }
+    ASSERT_NE(est.measured, 0u) << "must publish calibrated period within a 0.5 s burst";
+    const uint64_t initialErr = est.measured > kTruePeriod ? est.measured - kTruePeriod : kTruePeriod - est.measured;
+    EXPECT_LE(initialErr, 4u);
+    EXPECT_FALSE(est.refined);
+
+    for (unsigned i = switch_timed_present::kInitialPeriodSpanFrames + 1; i <= switch_timed_present::kPeriodSpanFrames;
+         ++i) {
+        const uint64_t now = base + i * kTruePeriod + (i % 3) * 15;
+        est.observe(now, last, kNominal);
+        last = now;
+    }
+    EXPECT_TRUE(est.refined);
+    const uint64_t refinedErr = est.measured > kTruePeriod ? est.measured - kTruePeriod : kTruePeriod - est.measured;
+    EXPECT_LE(refinedErr, 2u);
 }
 
 // 21H461 keeps the ordinary-frame clause (kPhasedOrdinary): a phased swap within 1.5 periods of its acceptance goes at

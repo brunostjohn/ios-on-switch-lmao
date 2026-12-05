@@ -2559,8 +2559,13 @@ _memstat_proc_has_importance_assertion(proc_t p)
 
 #define SWITCH_IDLE_DEMOTION_WARN_MAX 16
 
+#if VM_PRESSURE_EVENTS
+extern boolean_t switch_memorystatus_warn_proc_limit_ref(const proc_t p);
+#endif
+
 struct switch_idle_demotion_warns {
 	proc_t procs[SWITCH_IDLE_DEMOTION_WARN_MAX];
+	enum switch_memstat_warn_kind kind[SWITCH_IDLE_DEMOTION_WARN_MAX];
 	boolean_t fatal[SWITCH_IDLE_DEMOTION_WARN_MAX];
 	unsigned int count;
 };
@@ -2577,10 +2582,13 @@ _switch_memstat_queue_idle_warn_locked(proc_t p, struct switch_idle_demotion_war
 	}
 	const uint64_t limit = (uint64_t)p->p_memstat_memlimit_inactive << 20;
 	const uint64_t footprint = get_task_phys_footprint(t);
-	if (switch_memstat_inactive_warn(footprint, limit, &p->p_memstat_inactive_warned) &&
-	    proc_ref(p, true) == p) {
+	const bool is_fatal = _memstat_proc_inactive_memlimit_is_fatal(p);
+	const enum switch_memstat_warn_kind kind =
+	    switch_memstat_inactive_warn_kind(footprint, limit, is_fatal, &p->p_memstat_inactive_warned);
+	if (kind != SWITCH_MEMSTAT_WARN_NONE && proc_ref(p, true) == p) {
 		warns->procs[warns->count] = p;
-		warns->fatal[warns->count] = _memstat_proc_inactive_memlimit_is_fatal(p);
+		warns->kind[warns->count] = kind;
+		warns->fatal[warns->count] = is_fatal;
 		warns->count++;
 	}
 }
@@ -2676,7 +2684,11 @@ memorystatus_perform_idle_demotion(__unused void *spare1, __unused void *spare2)
 
 	for (unsigned int i = 0; i < warns.count; i++) {
 #if VM_PRESSURE_EVENTS
-		(void)memorystatus_warn_process_ref(warns.procs[i], FALSE, warns.fatal[i], FALSE);
+		if (warns.kind[i] == SWITCH_MEMSTAT_WARN_PRESSURE) {
+			(void)memorystatus_warn_process_ref(warns.procs[i], FALSE, warns.fatal[i], FALSE);
+		} else {
+			(void)switch_memorystatus_warn_proc_limit_ref(warns.procs[i]);
+		}
 #endif
 		proc_rele(warns.procs[i]);
 	}
@@ -3678,7 +3690,7 @@ memorystatus_dirty_set(proc_t p, boolean_t self, uint32_t pcontrol)
 	bool now_dirty = false;
 	int priority;
 	task_t t = proc_task(p);
-	bool warn_inactive = false;
+	enum switch_memstat_warn_kind warn_kind = SWITCH_MEMSTAT_WARN_NONE;
 	boolean_t warn_fatal = FALSE;
 
 	memorystatus_log_debug("memorystatus_dirty_set(): %d %d 0x%x 0x%x\n", self, proc_getpid(p), pcontrol, p->p_memstat_dirty);
@@ -3780,10 +3792,9 @@ memorystatus_dirty_set(proc_t p, boolean_t self, uint32_t pcontrol)
 	    memstat_proc_is_active_locked(p)) {
 		const uint64_t limit = (uint64_t)p->p_memstat_memlimit_inactive << 20;
 		const uint64_t footprint = get_task_phys_footprint(t);
-		if (switch_memstat_inactive_warn(footprint, limit, &p->p_memstat_inactive_warned)) {
-			warn_inactive = true;
-			warn_fatal = _memstat_proc_inactive_memlimit_is_fatal(p);
-		}
+		const bool is_fatal = _memstat_proc_inactive_memlimit_is_fatal(p);
+		warn_kind = switch_memstat_inactive_warn_kind(footprint, limit, is_fatal, &p->p_memstat_inactive_warned);
+		warn_fatal = is_fatal;
 	}
 
 exit:
@@ -3793,10 +3804,14 @@ exit:
 		proc_rele(p);
 	} else {
 		proc_list_unlock();
-		if (warn_inactive) {
+#if VM_PRESSURE_EVENTS
+		if (warn_kind == SWITCH_MEMSTAT_WARN_PRESSURE) {
 			/* a warning even past the limit: the critical note panics for a fatal one, and the demotion is still to come */
 			(void)memorystatus_warn_process(p, FALSE, warn_fatal, FALSE);
+		} else if (warn_kind == SWITCH_MEMSTAT_WARN_PROC_LIMIT) {
+			(void)switch_memorystatus_warn_proc_limit_ref(p);
 		}
+#endif
 	}
 
 	return ret;

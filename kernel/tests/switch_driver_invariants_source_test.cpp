@@ -2,12 +2,14 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <regex>
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "bazel/testing/source_text.h"
@@ -111,31 +113,68 @@ std::string readFile(const std::filesystem::path &path)
     return buffer.str();
 }
 
+constexpr char kStatsMacro[] = "SWITCH_STATS_";
+constexpr char kThreadCall[] = "thread_call_allocate_with_options(";
+
+// Each audited file is read once for every case, and its comments are stripped only if it mentions what a case looks
+// for. Reading and stripping all of them per case, with a regex over every line, took 32 to 56 s of a 60 s limit.
+struct Audit {
+    using Code = std::vector<std::pair<std::filesystem::path, std::string>>;
+    size_t files = 0;
+    Code stats;        // comment-stripped text of the files that mention kStatsMacro
+    Code threadCalls;  // and of those that mention kThreadCall
+};
+
+const Audit &audit()
+{
+    static const Audit all = [] {
+        Audit a;
+        for (const auto &path : auditedSources()) {
+            ++a.files;
+            const std::string raw = readFile(path);
+            const bool stats = raw.find(kStatsMacro) != std::string::npos;
+            const bool threadCalls = raw.find(kThreadCall) != std::string::npos;
+            if (!stats && !threadCalls)
+                continue;
+            const std::string code = stripComments(raw);
+            if (stats)
+                a.stats.emplace_back(path, code);
+            if (threadCalls)
+                a.threadCalls.emplace_back(path, code);
+        }
+        return a;
+    }();
+    return all;
+}
+
 }  // namespace
 
 TEST(SwitchDriverInvariants, AuditedStatsMacrosRequireDevelopmentOrDebug)
 {
-    const std::vector<std::filesystem::path> files = auditedSources();
-    ASSERT_GT(files.size(), 100u);
+    ASSERT_GT(audit().files, 100u);
+    ASSERT_FALSE(audit().stats.empty());
     const std::regex ungated(R"(^\s*#\s*if\s+defined\(SWITCH_STATS_(IO|POWER|FRAME|DISPLAY)\))");
-    for (const auto &path : files) {
-        std::istringstream in(stripComments(readFile(path)));
-        std::string line;
-        unsigned lineno = 0;
-        while (std::getline(in, line)) {
-            ++lineno;
+    for (const auto &[path, code] : audit().stats) {
+        // Only a line that names a stats macro can match, so only those lines meet the regex.
+        for (size_t at = code.find(kStatsMacro); at != std::string::npos; at = code.find(kStatsMacro, at)) {
+            const size_t begin = code.rfind('\n', at) + 1;
+            size_t end = code.find('\n', at);
+            if (end == std::string::npos)
+                end = code.size();
+            const std::string line = code.substr(begin, end - begin);
+            const auto lineno = 1 + std::count(code.begin(), code.begin() + static_cast<std::ptrdiff_t>(begin), '\n');
             EXPECT_FALSE(std::regex_search(line, ungated)) << path << ":" << lineno << ": " << line;
+            at = end;
         }
     }
 }
 
 TEST(SwitchDriverInvariants, ThreadCallAllocateWithOptionsUsesOnce)
 {
-    const std::vector<std::filesystem::path> files = auditedSources();
-    ASSERT_GT(files.size(), 100u);
-    const std::string needle = "thread_call_allocate_with_options(";
-    for (const auto &path : files) {
-        const std::string code = stripComments(readFile(path));
+    ASSERT_GT(audit().files, 100u);
+    ASSERT_FALSE(audit().threadCalls.empty());
+    const std::string needle = kThreadCall;
+    for (const auto &[path, code] : audit().threadCalls) {
         size_t pos = 0;
         while ((pos = code.find(needle, pos)) != std::string::npos) {
             size_t depth = 1;

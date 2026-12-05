@@ -32,7 +32,7 @@ void switch_native_surface_empty(SwitchNativeSurface *object)
 {
     object->delivered = 0;
     if (object->readLease)
-        switch_gpu_backing_cpu_release_owned(&object->readLease, 0);
+        switch_gpu_backing_snapshot_release(&object->readLease);
     if (object->native)
         switch_gpu_backing_release(object->native);
     object->native = nullptr;

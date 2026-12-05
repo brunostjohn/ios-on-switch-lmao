@@ -18,6 +18,7 @@ struct nvkm_ltc {
 	u32 num_tags;
 	u32 tag_base;
 	struct nvkm_memory *tag_ram;
+	bool tags_cleared_once;
 
 	int zbc_color_min;
 	int zbc_color_max;

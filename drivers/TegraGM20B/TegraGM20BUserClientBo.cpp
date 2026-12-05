@@ -340,7 +340,8 @@ IOReturn AGXDeviceUserClient::boAlloc(const TegraGM20BAbiBoAlloc *in,
 	Spare *spare = nullptr;
 	bool chunksRefused = false;
 	bool smmuComp = false;
-	IOMemoryDescriptor *smmuDesc = nullptr;
+	SwitchGpuCachedBuffer smmuBuf = {};
+	switch_gpu_cached_mapping *smmuMap = nullptr;
 	if (!ret && compressible) {
 		bo->pas = IONew(uint64_t, bo->npages);
 		ret = bo->pas ? kIOReturnSuccess : kIOReturnNoMemory;
@@ -348,7 +349,35 @@ IOReturn AGXDeviceUserClient::boAlloc(const TegraGM20BAbiBoAlloc *in,
 			ret = charge.refused ? kIOReturnNoMemory : takeChunks(in->bytes, bo->pas);
 			bo->chunked = ret == kIOReturnSuccess;
 			if (!bo->chunked && charge.smmuComp && switch_gpu_smmu_ready()) {
-				ret = allocateSmmuCompressible(in->bytes, bo->pas, &smmuDesc);
+				if (Spare *compSpare = spareTake(in->bytes, SWITCH_GPU_SPARE_CACHED,
+								 charge.critical)) {
+					IODelete(bo->pas, uint64_t, bo->npages);
+					bo->pas = compSpare->pas;
+					bo->backing_pages =
+						static_cast<uint32_t>(compSpare->bytes >> 12);
+					smmuBuf = compSpare->buffer;
+					smmuMap = compSpare->mapping;
+					IODelete(compSpare, Spare, 1);
+					kind = TGM_BO_SPARE;
+					ret = kIOReturnSuccess;
+				} else {
+					const uint32_t c = classUp(in->bytes);
+					const uint64_t backing =
+						c < kClasses ? classBytes(c) : in->bytes;
+					const uint32_t backingPages =
+						static_cast<uint32_t>(backing >> 12);
+					if (backingPages != bo->npages) {
+						IODelete(bo->pas, uint64_t, bo->npages);
+						bo->pas = IONew(uint64_t, backingPages);
+						bo->backing_pages = backingPages;
+					}
+					IOMemoryDescriptor *smmuDesc = nullptr;
+					ret = bo->pas ? allocateSmmuCompressible(backing, bo->pas,
+										 &smmuDesc)
+						      : kIOReturnNoMemory;
+					if (!ret)
+						smmuBuf = switch_gpu_cached_buffer_of(smmuDesc);
+				}
 				smmuComp = ret == kIOReturnSuccess;
 				bo->smmuCompressible = smmuComp;
 			}
@@ -480,9 +509,15 @@ IOReturn AGXDeviceUserClient::boAlloc(const TegraGM20BAbiBoAlloc *in,
 	if (!ret) {
 		if (bo->chunked)
 			bo->backing = switch_gpu_pin_chunks(bo->pas, bo->npages);
-		else if (smmuDesc)
-			bo->backing = switch_gpu_pin_memory(bo->pas, bo->npages, 0, smmuDesc, true);
-		else if (bo->buffer.memory && !(in->flags & TegraGM20BBoContiguous)) {
+		else if (smmuBuf.memory) {
+			bo->backing =
+				switch_gpu_pin_cached(bo->pas, bo->backing_pages, bo->npages,
+						      smmuBuf, SWITCH_GPU_SPARE_CACHED, smmuMap);
+			if (bo->backing) {
+				smmuMap = nullptr;
+				smmuBuf.map = nullptr;
+			}
+		} else if (bo->buffer.memory && !(in->flags & TegraGM20BBoContiguous)) {
 			bo->bufferKernelMap = bo->buffer.map != nullptr;
 			bo->backing =
 				switch_gpu_pin_cached(bo->pas, bo->backing_pages, bo->npages,
@@ -499,11 +534,8 @@ IOReturn AGXDeviceUserClient::boAlloc(const TegraGM20BAbiBoAlloc *in,
 		if (!bo->backing)
 			ret = kIOReturnNoMemory;
 	}
-	if (smmuDesc) {
-		smmuDesc->complete();
-		smmuDesc->release();
-		smmuDesc = nullptr;
-	}
+	switch_gpu_cached_mapping_drop(&smmuMap);
+	switch_gpu_cached_buffer_free(&smmuBuf);
 	if (!ret && !bo->chunked && !smmuComp && !(in->flags & TegraGM20BBoCoherent))
 		ret = ioreturn(switch_gpu_backing_cpu_track(bo->backing));
 	if (!ret) {

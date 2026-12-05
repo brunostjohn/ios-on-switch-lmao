@@ -294,6 +294,30 @@ TEST_F(SurfaceClient, AnAttestedImportRetainsItsActualSurfaceIdentity)
 	EXPECT_EQ(current.refs, 1u);
 }
 
+TEST_F(SurfaceClient, HoldExistingPreparedAndGeometryHeldSkipPrepareWalks)
+{
+	Surface current(32768, 0x90000000);
+	current.memory.prepared = 0;
+	current.memory.completed = 0;
+	auto *held =
+		switch_gpu_surface_hold_existing(&current, 4, current.memory.pages.data(), 8, 1);
+	ASSERT_EQ(held, &current);
+	EXPECT_EQ(current.refs, 2u);
+	EXPECT_EQ(current.memory.prepared, 0u);
+	EXPECT_EQ(current.memory.completed, 0u);
+
+	SwitchGpuSurfaceGeometry geometry = {};
+	ASSERT_EQ(switch_gpu_surface_geometry_held(held, &geometry), 0);
+	EXPECT_EQ(geometry.width, 64u);
+	EXPECT_EQ(geometry.height, 64u);
+	EXPECT_EQ(geometry.pitch, 512u);
+	EXPECT_EQ(geometry.bytes, 32768u);
+	EXPECT_EQ(current.memory.prepared, 0u);
+	EXPECT_EQ(current.memory.completed, 0u);
+	held->release();
+	EXPECT_EQ(current.refs, 1u);
+}
+
 TEST_F(SurfaceClient, CpuOwnershipFollowsCurrentPagesAcrossNumericIdReuse)
 {
 	Surface current(32768, 0x90000000), old(65536, 0x80000000);

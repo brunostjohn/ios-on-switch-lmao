@@ -284,6 +284,14 @@ std::string gm20bLinkedText(NSArray *vertex, NSArray *vertexPrivate, NSArray *fr
 
 bool metal_linked_packable(MTLRenderPipelineDescriptor *d)
 {
+    __unsafe_unretained NSArray *lists[4];
+    if (__builtin_expect(gm20bReadLinkedFunctionsPod(d, lists), 1)) {
+        for (int k = 0; k < 4; ++k)
+            for (id f in lists[k])
+                if (![f isKindOfClass:[SwitchMetalFunction class]] || ((SwitchMetalFunction *)f)->_framework.empty())
+                    return false;
+        return true;
+    }
     for (MTLLinkedFunctions *l : {d.vertexLinkedFunctions, d.fragmentLinkedFunctions})
         for (NSArray *functions : {l.functions, l.privateFunctions})
             for (id f in functions)

@@ -54,7 +54,7 @@ inline bool host_acquire_wanted(const switch_gpu_backing &backing,
 
 // Marks in a transaction's uses' reserved words (zero again when it ends): lock/clean state and cached prepare slot.
 constexpr uint32_t kUseLocked = 1, kUseHasSlot = 2, kUseFastLocked = 4, kUseCleaned = 8,
-		   kUseSlotShift = 4;
+		   kUseNoConflict = 16, kUseSlotShift = 5;
 
 void hold_ordered(switch_gpu_backing_transaction *transaction);
 void hold_claimed(switch_gpu_backing_transaction *transaction);

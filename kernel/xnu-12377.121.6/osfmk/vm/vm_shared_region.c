@@ -82,8 +82,8 @@ extern bool a64x_cache_pretranslated(struct vnode *vp);
 static void
 switch_sr_mark_contig_object(vm_object_t obj, uint64_t va, uint64_t obj_offset, bool force_phase)
 {
-#if !__ARM_16K_PG__ && (PAGE_SHIFT == 14)
-	if (obj == VM_OBJECT_NULL) {
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+	if (PAGE_SHIFT != 14 || obj == VM_OBJECT_NULL) {
 		return;
 	}
 	const uint8_t phase = switch_vm_contig_phase(va, obj_offset, PAGE_SHIFT);
@@ -108,7 +108,7 @@ switch_sr_mark_contig_object(vm_object_t obj, uint64_t va, uint64_t obj_offset, 
 struct vnode;
 extern memory_object_t switch_shared_cache_text_pager(vm_object_t file_object, uint64_t object_base, uint64_t file_offset,
     uint64_t size, uint64_t unslid_address, struct vnode *vp, unsigned slot, uint64_t *range_offset, uint64_t *range_size);
-#define SWITCH_TEXT_SLOTS 5   /* 24B119 .01: keyboard, timebase, keyline, table focus, keyboard layout class */
+#define SWITCH_TEXT_SLOTS 8   /* 24B119 .01: keyboard table, timebase, four UIKitCore sites, QuartzCore's two */
 
 /*
  * Switch: replace a few pages of an executable cache mapping, just entered in the shared region, with apple_protect

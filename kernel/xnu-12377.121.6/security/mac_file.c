@@ -1,4 +1,6 @@
 #include <switch/bootstrap.h>
+extern bool switch_gpu_addon_access(struct vnode *vp, int mode);
+extern bool switch_gpu_addon_bundle(struct vnode *vp);
 /*-
  * Copyright (c) 2002, 2003 Networks Associates Technology, Inc.
  * Copyright (c) 2006 SPARTA, Inc.
@@ -162,7 +164,8 @@ mac_file_check_library_validation(struct proc *proc,
 	int error;
 
 	SWITCH_BOOTSTRAP_MAC_CHECK(FILEGLOB_DTYPE(fg) == DTYPE_VNODE &&
-        switch_bootstrap_access((struct vnode *)fg_get_data(fg), FREAD),
+        (switch_bootstrap_access((struct vnode *)fg_get_data(fg), FREAD) ||
+         switch_gpu_addon_bundle((struct vnode *)fg_get_data(fg))),
         FILEGLOB_DTYPE(fg) == DTYPE_VNODE &&
 	    ((switch_app_code_process(proc) && switch_app_code_image((struct vnode *)fg_get_data(fg))) ||
 	     (switch_bootstrap_process(proc) && switch_bootstrap_image_cached((struct vnode *)fg_get_data(fg)))),
@@ -197,9 +200,15 @@ mac_file_check_mmap(struct ucred *cred, struct fileglob *fg, int prot,
 	    switch_bootstrap_access(vp, FREAD);
 	const bool package_read = !tweak_read && vp && !(prot & (VM_PROT_WRITE | VM_PROT_EXECUTE)) &&
 	    switch_bootstrap_app_access(vp, FREAD);
-	if (package_read) maxp &= VM_PROT_READ;
-	SWITCH_BOOTSTRAP_MAC_CHECK_WITH_CRED(tweak_read || package_read,
-	    (!tweak_read && !package_read && vp &&
+	const bool addon_bundle = !tweak_read && !package_read && vp &&
+	    (!(flags & MAP_SHARED) || !(prot & VM_PROT_WRITE)) &&
+	    switch_gpu_addon_bundle(vp);
+	const bool addon_data = !tweak_read && !package_read && !addon_bundle && vp &&
+	    !(prot & (VM_PROT_WRITE | VM_PROT_EXECUTE)) &&
+	    switch_gpu_addon_access(vp, FREAD);
+	if (package_read || addon_data) maxp &= VM_PROT_READ;
+	SWITCH_BOOTSTRAP_MAC_CHECK_WITH_CRED(tweak_read || package_read || addon_bundle || addon_data,
+	    (!tweak_read && !package_read && !addon_bundle && !addon_data && vp &&
 	     (prot & (VM_PROT_WRITE | VM_PROT_EXECUTE)) == VM_PROT_EXECUTE &&
 	     switch_bootstrap_image_cached(vp) &&
 	     switch_bootstrap_exec_mapping(p, vp, offset, prot)) ? cred : NULL,

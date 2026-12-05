@@ -165,7 +165,7 @@ static int chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *
 	chan->event_through = chan->submitted;
 	switch_gpu_jobs_init(&chan->jobs, chan->submitted);
 	switch_gpu_quiet_init(&chan->quiet, chan->submitted);
-#if TGM_STATS
+#if TGM_JOB_STAMPS
 	chan->stat_done = chan->submitted;
 #endif
 	chan->woken_done = chan->submitted;
@@ -239,11 +239,6 @@ static int chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *
 		chan->chid = args.chan.chid;
 		if (ret)
 			goto fail_chan;
-		ret = tgm_chan_ramfc_open(chan, critical);
-		if (ret)
-			goto fail_chan;
-		if (critical && vm_owner)
-			chan_prioritize(chan);
 		ret = nvif_object_map(&chan->user, NULL, 0); /* USERD (BAR1) for GP_PUT */
 		if (ret)
 			goto fail_chan;
@@ -266,12 +261,7 @@ static int chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *
 		ret = nvif_event_allow(&chan->kill);
 		if (ret)
 			goto fail_chan;
-		ret = nvif_chan906f_ctor(
-			&chan->chan, chan->user.map.ptr, (u8 *)chan->ring + CHAN_PUSH_BYTES,
-			CHAN_GPFIFO_BYTES, chan->ring, chan->ring_va, CHAN_PUSH_BYTES,
-			(u8 *)chan->ring + CHAN_PUSH_BYTES + CHAN_GPFIFO_BYTES,
-			chan->ring_va + CHAN_PUSH_BYTES + CHAN_GPFIFO_BYTES);
-fail_chan:
+	fail_chan:
 		ltc_pending = nvkm_instobj_batch_end(tgm_gpu.device);
 		if (stats_on()) {
 			__atomic_fetch_add(&tgm_stats.lock_new, 1, __ATOMIC_RELAXED);
@@ -282,6 +272,18 @@ fail_chan:
 		nvkm_instobj_batch_flush(tgm_gpu.device, ltc_pending);
 		if (ret)
 			goto fail;
+		ret = nvif_chan906f_ctor(&chan->chan, chan->user.map.ptr,
+					 (u8 *)chan->ring + CHAN_PUSH_BYTES, CHAN_GPFIFO_BYTES,
+					 chan->ring, chan->ring_va, CHAN_PUSH_BYTES,
+					 (u8 *)chan->ring + CHAN_PUSH_BYTES + CHAN_GPFIFO_BYTES,
+					 chan->ring_va + CHAN_PUSH_BYTES + CHAN_GPFIFO_BYTES);
+		if (ret)
+			goto fail;
+		ret = tgm_chan_ramfc_open(chan, critical);
+		if (ret)
+			goto fail;
+		if (critical && vm_owner)
+			chan_prioritize(chan);
 	}
 
 	push = &chan->chan.push;
@@ -506,6 +508,7 @@ void tgm_chan_del(struct tgm_chan **pchan)
 #endif
 	switch_gpu_live_dir_clear(&tgm_live_dir, chan->chid);
 	mutex_unlock(&tgm_live_lock);
+	tgm_chan_ramfc_drain();
 	switch_gpu_chan_table_set(&tgm_chan_table, chan->chid, NULL);
 	nvxnu_pass_barrier();
 	/* A closing user channel leaves binding retirement unable to check its visibility word

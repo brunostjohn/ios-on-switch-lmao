@@ -26,6 +26,7 @@ IOReturn SwitchEMC::holdFixedRate()
     }
     cur = 0;
     __atomic_store_n(&curPublished, 0u, __ATOMIC_RELEASE);
+    noteRate();
     __atomic_store_n(&gTopHeld, true, __ATOMIC_RELEASE);
     if (!programMemory(now, now, true))
         uncoveredDisplayMemory(now, "the rate the warm boot restored");

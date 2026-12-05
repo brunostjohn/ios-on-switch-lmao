@@ -32,6 +32,9 @@ void gov_run(struct switch_gov *g, const uint64_t *times, const uint32_t *busy, 
 unsigned gov_cpu_table(const uint32_t *khz, const uint32_t *mv, unsigned rows, uint32_t max_khz, uint32_t vmin_mv,
                        uint32_t *khz_out, uint32_t *mv_out, unsigned cap);
 unsigned gov_index_at_mv(const uint32_t *mv, unsigned count, uint32_t limit_mv);
+unsigned gov_cpu_rung(const uint32_t *khz, const uint32_t *mv, unsigned rows, uint32_t rung_khz, uint32_t max_mv);
+unsigned gov_append_rung(uint32_t *khz, uint32_t *mv, unsigned count, unsigned cap, const uint32_t *row_khz,
+                         const uint32_t *row_mv, unsigned rows, uint32_t rung_khz, uint32_t max_mv);
 
 #ifdef __cplusplus
 }

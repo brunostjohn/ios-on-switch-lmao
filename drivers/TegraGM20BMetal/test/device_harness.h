@@ -103,6 +103,22 @@ struct DeviceHarness {
         return l.owns_lock();
     }
 
+    // Whether the pool has asked its grower for a chunk ahead it has not finished
+    static bool growAsked(Device &d)
+    {
+        std::lock_guard<gm20b::Mutex> l(d.lock_);
+        return d.growing_ || !d.tiledWanted_.empty();
+    }
+
+    // Whether the pool's grower finished what it was asked for within `bound`
+    template <class Duration> static bool grown(Device &d, Duration bound)
+    {
+        std::unique_lock<gm20b::Mutex> l(d.lock_);
+        return d.grown_.wait_for(l, bound, [&] {
+            return !d.growing_ && d.tiledWanted_.empty();
+        });
+    }
+
     // A lease's hold on an arena (alias.cpp: a CPU access, or a placement made aliasable)
     static void holdArena(Device &d, uint32_t arena, bool hold)
     {
@@ -178,6 +194,12 @@ struct DeviceHarness {
         return d.comp_.ready.size();
     }
 
+    static uint32_t compPoolChunks(Device &d, uint32_t kind = 0)
+    {
+        std::lock_guard<gm20b::Mutex> l(d.lock_);
+        return d.compPool_.liveChunkCount(kind);
+    }
+
     // Plain private textures wanting compressed memory (private_comp.h)
     static size_t wanting(Device &d)
     {
@@ -224,10 +246,16 @@ struct DeviceHarness {
         return e.spillUploads_ ? (*e.spillUploads_)[k].va() : 0;
     }
 
+    // Where a compute encoder's next method goes
+    static const uint32_t *pushed(const ComputeEncoder &e)
+    {
+        return e.p_.at;
+    }
+
     // The set-0 words a compute encoder made for its last dispatch, null: none
     static const uint32_t *kernelSet(const ComputeEncoder &e)
     {
-        return e.descriptorWords_.empty() ? nullptr : e.descriptorWords_.data();
+        return e.descriptorBytes_ ? e.descriptorData_ : nullptr;
     }
 
     // The sampler header the device wrote at index `tsc`

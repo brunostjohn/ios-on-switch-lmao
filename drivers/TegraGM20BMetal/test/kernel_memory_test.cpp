@@ -213,6 +213,35 @@ TEST_F(GM20BKernelMemory, CachedControlMemoryBindsThroughTheL2FromTheControlRese
     kernel.free(ring);
 }
 
+// Every process that opens the device holds the interlock tickets; a CPU mapping of them would count whole in its
+// phys_footprint (iokit_mapped) though the CPU never touches them
+TEST_F(GM20BKernelMemory, ControlMemoryTheCpuNeverTouchesIsNotMappedIntoTheTask)
+{
+    using gm20b::ControlUse;
+    for (ControlUse use : {ControlUse::InterlockTickets, ControlUse::ZcullStorage})
+        EXPECT_FALSE(gm20b::controlCpuMapped(use)) << int(use);
+    for (ControlUse use : {ControlUse::TextureHeaders, ControlUse::SamplerHeaders, ControlUse::Stamps, ControlUse::Ring,
+                           ControlUse::Bytes, ControlUse::TransferSlot, ControlUse::RootTable, ControlUse::ZeroPage,
+                           ControlUse::ColorTable, ControlUse::StateSegments, ControlUse::HandleTables,
+                           ControlUse::ArgumentRoots})
+        EXPECT_TRUE(gm20b::controlCpuMapped(use)) << int(use);
+    const uint64_t before = kernel.controlMappedBytes();
+    gm20b::Bo tickets, zcull, ring;
+    ASSERT_TRUE(kernel.allocControl(0x40000, tickets, ControlUse::InterlockTickets));
+    ASSERT_TRUE(kernel.allocControl(0x10000, zcull, ControlUse::ZcullStorage));
+    EXPECT_EQ(tickets.cpu, nullptr);
+    EXPECT_EQ(zcull.cpu, nullptr);
+    EXPECT_NE(tickets.va, 0u);
+    EXPECT_EQ(kernel.controlMappedBytes(), before);
+    ASSERT_TRUE(kernel.allocControl(0x10000, ring, ControlUse::Ring));
+    EXPECT_NE(ring.cpu, nullptr);
+    EXPECT_EQ(kernel.controlMappedBytes(), before + ring.mapped);
+    kernel.free(tickets);
+    kernel.free(zcull);
+    kernel.free(ring);
+    EXPECT_EQ(kernel.controlMappedBytes(), before);
+}
+
 // An MTLHeap's arena: host pages imported and bound at a VA reserved for them (arena.cpp bindArena)
 TEST_F(GM20BKernelMemory, AnImportBoundInAReservationLeasesItsBytesToTheCpuAndLeavesItsVa)
 {

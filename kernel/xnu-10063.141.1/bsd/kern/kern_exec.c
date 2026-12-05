@@ -418,6 +418,7 @@ static errno_t exec_handle_exception_port_actions(const struct image_params *img
 extern int switch_boot_band_classify(const char *path);
 extern void switch_boot_band_spawned(task_t task, int band_class);
 extern void switch_task_mark_ui_critical(task_t task);
+extern void switch_ui_exec_note(const char *path);
 extern void switch_task_isolate_thread_group(task_t task, const char *name);
 #include <switch/connectivity_tg.h>
 #include <switch/ui_critical_tg.h>
@@ -2438,6 +2439,7 @@ encapsulated_binary:
 		 */
 		imgp->ip_switch_band = switch_boot_band_classify(imgp->ip_strings + strlen(EXECUTABLE_KEY));
 		imgp->ip_switch_ui_critical = switch_ui_critical_exec_path(imgp->ip_strings + strlen(EXECUTABLE_KEY));
+		switch_ui_exec_note(imgp->ip_strings + strlen(EXECUTABLE_KEY));
 		imgp->ip_switch_connectivity_tg = switch_connectivity_tg_exec_name(imgp->ip_strings + strlen(EXECUTABLE_KEY));
 
 		/*
@@ -2450,6 +2452,9 @@ encapsulated_binary:
 			const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
 			if (strnstr(path, ".app/", strlen(path)) != NULL) {
 				switch_perf_hint(3);
+			}
+			if (switch_ui_shell_exec_path(path)) {
+				switch_perf_hint(6); /* SWITCH_PERF_HINT_SHELL */
 			}
 		}
 	}
@@ -8897,6 +8902,83 @@ native_switch_release_panic(void *context, int error)
 	switch_panic_save_done(error, ((const struct native_switch_finish_data *)context)->panic_path);
 }
 
+/* Preserve launchd's own overrides in disabled.plist (e.g. bootpd, dhcp6d): leave the file alone when our required
+ * jobs are disabled and none of our enabled conditional jobs are; if an enabled job is still disabled (e.g.
+ * switch-no-bt turned off), drop the enabled keys in place before falling back to replacing with `policy`. */
+static int
+native_switch_disabled_plist(proc_t p, user_addr_t scratch, const char *path, const char *policy, int policy_size,
+    const char *const *enabled, size_t enabled_count, mount_t data_mount)
+{
+	vfs_context_t context = vfs_context_current();
+	vnode_t vp = NULLVP;
+	struct vnode_attr attributes;
+	const char *why = "absent";
+	char *existing = NULL;
+	int size = 0;
+
+	if (policy_size <= 0 || policy_size > 64 * 1024) return EINVAL;
+	if (!vnode_open(path, FREAD | O_NOFOLLOW_ANY, 0, 0, &vp, context)) {
+		VATTR_INIT(&attributes);
+		VATTR_WANTED(&attributes, va_uid);
+		VATTR_WANTED(&attributes, va_gid);
+		VATTR_WANTED(&attributes, va_mode);
+		VATTR_WANTED(&attributes, va_data_size);
+		if (vnode_mount(vp) != data_mount || !vnode_isreg(vp) || VNOP_GETATTR(vp, &attributes, context) ||
+		    !VATTR_IS_SUPPORTED(&attributes, va_uid) || !VATTR_IS_SUPPORTED(&attributes, va_gid) ||
+		    !VATTR_IS_SUPPORTED(&attributes, va_mode) || !VATTR_IS_SUPPORTED(&attributes, va_data_size)) {
+			why = "not a regular Data file";
+		} else if (attributes.va_uid != 0 || attributes.va_gid != 0 || (attributes.va_mode & 07777) != 0644) {
+			why = "owner or mode";
+		} else if (attributes.va_data_size == 0 || attributes.va_data_size > 64 * 1024) {
+			why = "size";
+		} else {
+			size = (int)attributes.va_data_size;
+			existing = kalloc_data((vm_size_t)size, Z_WAITOK);
+			int residual = size;
+			why = "read";
+			if (existing && !vn_rdwr(UIO_READ, vp, existing, size, 0, UIO_SYSSPACE, 0,
+			    vfs_context_ucred(context), &residual, p) && residual == 0) {
+				if (switch_prefs_policy_holds((const uint8_t *)existing, (size_t)size, policy,
+				    (size_t)policy_size, enabled, enabled_count)) {
+					why = NULL;
+				} else {
+					why = "policy";
+				}
+			} else if (existing) {
+				kfree_data(existing, (vm_size_t)size);
+				existing = NULL;
+			}
+		}
+		(void)vnode_close(vp, FREAD, context);
+	}
+	if (!why) {
+		if (existing) kfree_data(existing, (vm_size_t)size);
+		NATIVE_SWITCH_COUNT(native_switch_policy_unchanged);
+		return 0;
+	}
+	const char *write_bytes = policy;
+	int write_size = policy_size;
+	if (existing && enabled_count) {
+		size_t edited = (size_t)size;
+		if (switch_prefs_drop_keys((uint8_t *)existing, &edited, enabled, enabled_count) == SWITCH_PREFS_DROPPED &&
+		    switch_prefs_policy_holds((const uint8_t *)existing, edited, policy, (size_t)policy_size, enabled,
+		    enabled_count)) {
+			write_bytes = existing;
+			write_size = (int)edited;
+#if DEVELOPMENT || DEBUG
+			why = "enabled keys dropped";
+#endif
+		}
+	}
+#if DEVELOPMENT || DEBUG
+	printf("SwitchRawBoot: %s written: %s\n", path, why);
+#endif
+	int error = native_switch_replace_file(p, scratch, path, write_bytes, write_size, data_mount, 0, 0, 0644,
+	    SWITCH_BOOT_DURABLE);
+	if (existing) kfree_data(existing, (vm_size_t)size);
+	return error;
+}
+
 static int
 native_switch_watchdog_policy(proc_t p, user_addr_t scratch)
 {
@@ -8955,6 +9037,8 @@ native_switch_watchdog_policy(proc_t p, user_addr_t scratch)
 #undef NATIVE_SWITCH_POLICY_AUDIO
 #undef NATIVE_SWITCH_POLICY_TAIL
 	const int with_bluetooth = !native_switch_disabled("switch-no-bt");
+	const char *enabled[3] = {NULL};
+	size_t enabled_count = 0;
 	int policy_size = 0;
 	static const char *const paths[] = {
 	    "/private/var/db/com.apple.xpc.launchd/disabled.plist",
@@ -8979,8 +9063,11 @@ native_switch_watchdog_policy(proc_t p, user_addr_t scratch)
 		const int with_watchdog = switch_watchdog_ready();
 		strlcpy(policy, head, sizeof(policy));
 		if (!with_bluetooth) strlcat(policy, bluetooth_off, sizeof(policy));
+		else enabled[enabled_count++] = "com.apple.bluetoothd";
 		if (!with_audio) strlcat(policy, audio_off, sizeof(policy));
+		else enabled[enabled_count++] = "com.apple.audiomxd";
 		if (!with_watchdog) strlcat(policy, watchdogd_off, sizeof(policy));
+		else enabled[enabled_count++] = "com.apple.watchdogd";
 		policy_size = (int)strlcat(policy, tail, sizeof(policy));
 		if (!with_audio) printf("SwitchRawBoot: audiomxd stays disabled: no Bluetooth (switch-no-bt)\n");
 		if (!with_watchdog) printf("SwitchRawBoot: watchdogd stays disabled: NativeSwitchWatchdog not published\n");
@@ -8988,7 +9075,10 @@ native_switch_watchdog_policy(proc_t p, user_addr_t scratch)
 	if (!error) error = native_switch_watchdog_directory(p, scratch, "/private/var/db", data_mount);
 	if (!error) error = native_switch_watchdog_directory(p, scratch,
 	    "/private/var/db/com.apple.xpc.launchd", data_mount);
-	if (!error) error = native_switch_watchdog_file(p, scratch, paths[0], policy, policy_size, data_mount, 0, 0, 0644);
+	if (!error) {
+		error = native_switch_disabled_plist(p, scratch, paths[0], policy, policy_size, enabled, enabled_count,
+		    data_mount);
+	}
 	/* Persist the policy name before allowing launchd's migration marker. */
 	if (!error) error = native_switch_watchdog_directory(p, scratch,
 	    "/private/var/db/com.apple.xpc.launchd", data_mount);
@@ -9193,9 +9283,6 @@ load_init_program(proc_t p)
 	int watchdog_error = native_switch_watchdog_policy(p, (user_addr_t)scratch_addr);
 	if (watchdog_error) printf("SwitchRawBoot: watchdogd launchd policy not written: %d (continuing)\n", watchdog_error);
 	switch_boot_steps_mark(&steps, "watchdog policy");
-	if (native_owner_data_mount != NULL && rootvnode != NULLVP && switch_prefetch_volumes_mounted != NULL) {
-		switch_prefetch_volumes_mounted(vnode_mount(rootvnode), native_owner_data_mount);
-	}
 	/* The NVRAM saved on Data (drivers/SwitchNVRAM, /private/var/Switch/nvram.bin): restored now, so that userland
 	 * sees it from its first read, and saved there from now on. */
 	extern uint32_t switch_nvram_data_mounted(void);
@@ -9213,6 +9300,12 @@ load_init_program(proc_t p)
 	}
 	switch_bootstrap_capture();
 	switch_boot_steps_mark(&steps, "bootstrap");
+	/* The replay starts after the steps above. Started ahead of them, the 17 overlay unions took 528 to 834 ms
+	 * where 13 cryptex unions before it took 41 ms: their lookups on Data most likely waited behind its bulk
+	 * card reads. */
+	if (native_owner_data_mount != NULL && rootvnode != NULLVP && switch_prefetch_volumes_mounted != NULL) {
+		switch_prefetch_volumes_mounted(vnode_mount(rootvnode), native_owner_data_mount);
+	}
 #endif
 #endif
 	switch_boot_steps_log(&steps, "before launchd");

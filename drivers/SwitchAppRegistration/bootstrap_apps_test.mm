@@ -434,6 +434,7 @@ int main()
         assert(mkdtemp(temporary));
         switch_test_root = temporary;
         switch_apps_root = @(temporary);
+        switch_apps_state_path = [switch_apps_root stringByAppendingPathComponent:@"bootstrap-apps.state.plist"];
         switch_test_installed = [NSMutableDictionary new];
         NSString *app = [switch_apps_root stringByAppendingPathComponent:@"Applications/Sileo.app"];
         NSString *other = [switch_apps_root stringByAppendingPathComponent:@"Applications/PreferenceApp.app"];
@@ -445,7 +446,10 @@ int main()
         assert(!switch_registration_apps(@[ @"-p", @"/var/jb/Applications/Sileo.app" ], &output));
         assert(switch_test_calls == 3);
         assert(!switch_registration_apps(@[ @"--register-sileo" ], &output));
+        assert(switch_test_calls == 4);
+        // Unchanged already-registered bootstrap apps skip lsd.modifydb during --finish-migration.
         assert(!switch_registration_apps(@[ @"--finish-migration" ], &output));
+        assert(switch_test_calls == 4);
         assert([switch_test_installed[app] isEqual:@"org.coolstar.SileoStore"]);
         assert([switch_test_installed[other] isEqual:@"example.preferences"]);
         switch_test_installed[@"/Applications/Unrelated.app"] = @"example.unrelated";
@@ -453,8 +457,32 @@ int main()
         [switch_test_installed removeObjectForKey:other];
         assert(!switch_registration_apps(@[ @"--finish-migration" ], &output));
         assert([switch_test_installed isEqualToDictionary:complete]);
+        assert(switch_test_calls == 5);  // repaired only the missing app, not unchanged Sileo
+        // Modifying Sileo's executable invalidates its saved fingerprint and forces re-registration.
+        NSString *sileoExec = [app stringByAppendingPathComponent:@"App"];
+        assert([@"updated" writeToFile:sileoExec atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        assert(!chmod(sileoExec.fileSystemRepresentation, 0755));
+        assert(!switch_registration_apps(@[ @"--finish-migration" ], &output));
+        assert(switch_test_calls == 6);
+        assert(!switch_registration_apps(@[ @"--finish-migration" ], &output));
+        assert(switch_test_calls == 6);
+        // Adding or removing a PlugIns/*.appex invalidates the saved fingerprint too.
+        NSString *tempPlugin = [app stringByAppendingPathComponent:@"PlugIns/Temp.appex"];
+        switch_test_bundle(tempPlugin, @"org.coolstar.SileoStore.Temp");
+        assert(!switch_registration_apps(@[ @"--finish-migration" ], &output));
+        assert(switch_test_calls == 7);
+        assert(!switch_registration_apps(@[ @"--finish-migration" ], &output));
+        assert(switch_test_calls == 7);
+        assert([NSFileManager.defaultManager removeItemAtPath:[app stringByAppendingPathComponent:@"PlugIns"]
+                                                        error:nil]);
+        assert(!switch_registration_apps(@[ @"--finish-migration" ], &output));
+        assert(switch_test_calls == 8);
+        // Explicit uicache -a still forces refresh even when unchanged.
+        assert(!switch_registration_apps(@[ @"-a" ], &output));
+        assert(switch_test_calls == 10);
         switch_test_placeholder = YES;
         assert(switch_registration_apps(@[ @"--finish-migration" ], &output) == EX_TEMPFAIL);
+        assert(switch_test_calls == 12);  // placeholder record was not skipped
         switch_test_placeholder = NO;
         switch_test_result = EX_TEMPFAIL;
         assert(switch_registration_apps(@[ @"--register-sileo" ], &output) == EX_TEMPFAIL);

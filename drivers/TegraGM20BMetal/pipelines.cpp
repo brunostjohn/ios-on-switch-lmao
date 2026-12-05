@@ -72,24 +72,52 @@ static uint8_t heapCbufSlot(const PackProgram &prog)
     return 0;
 }
 
-// lock_ held: m2v's handle tables and roots, made at their first use (most processes name no object an argument buffer holds).
-// A new binding's first submission invalidates the L2 for it (TegraGM20BTlb.h), after this fill.
+// lock_ held (released across BoAlloc/SetRegister): m2v's handle tables and roots, made at their first use.
 bool Device::heapMemory()
 {
     if (heapTables_.attached())
         return true;
-    if (!k_.allocControl(HeapTables::tablesBytes(kTicCount, kTscCount), handleTables_, ControlUse::HandleTables))
+    waitUnderLock(lock_, heapReady_, heapWaiters_, [&] {
+        return !heapMemoryGrowing_;
+    });
+    if (heapTables_.attached())
+        return true;
+    if (closing_)
         return false;
-    if (!k_.allocControl(HeapTables::kRootsBytes, argumentRoots_, ControlUse::ArgumentRoots)) {
-        k_.free(handleTables_);
-        handleTables_ = {};
-        return false;
+    heapMemoryGrowing_ = true;
+    ++offLockChunkOps_;
+    Bo tables, roots;
+    bool ok = false;
+    {
+        ScopedUnlock ul(lock_);
+        if (k_.allocControl(HeapTables::tablesBytes(kTicCount, kTscCount), tables, ControlUse::HandleTables)) {
+            if (k_.allocControl(HeapTables::kRootsBytes, roots, ControlUse::ArgumentRoots)) {
+                set_.add(k_, {{&tables, TegraGM20BSurfaceRead}, {&roots, TegraGM20BSurfaceWrite}});
+                ok = true;
+            } else {
+                k_.free(tables);
+            }
+        }
     }
-    heapTables_.attach({handleTables_.cpu, handleTables_.va, handleTables_.bytes},
-                       {argumentRoots_.cpu, argumentRoots_.va, argumentRoots_.bytes}, kTicCount, kTscCount,
-                       k_.info().va_start, k_.info().va_end, heapHolds_);
-    set_.add(k_, {{&handleTables_, TegraGM20BSurfaceRead}, {&argumentRoots_, TegraGM20BSurfaceWrite}});
-    return true;
+    if (ok && closing_) {
+        ScopedUnlock ul(lock_);
+        k_.free(roots);
+        k_.free(tables);
+        ok = false;
+    }
+    if (ok) {
+        handleTables_ = tables;
+        argumentRoots_ = roots;
+        heapTables_.attach({handleTables_.cpu, handleTables_.va, handleTables_.bytes},
+                           {argumentRoots_.cpu, argumentRoots_.va, argumentRoots_.bytes}, kTicCount, kTscCount,
+                           k_.info().va_start, k_.info().va_end, heapHolds_);
+    }
+    heapMemoryGrowing_ = false;
+    if (heapWaiters_)
+        heapReady_.notify_all();
+    if (--offLockChunkOps_ == 0)
+        chunkReady_.notify_all();
+    return ok;
 }
 
 // lock_ held: the CPU wrote the handle tables or a heap set, write-combined: drained here, on the writing core, before the
@@ -102,21 +130,43 @@ void Device::tablesWritten()
     tablesWritten_.fetch_add(1, std::memory_order_release);
 }
 
-// lock_ held: the set 1 of a record's arrays, shared by every record of the same arrays
+// lock_ held (released across BoAlloc/SetRegister): the set 1 of a record's arrays, shared by every record of the same arrays
 const HeapSet *Device::heapSet(const HeapLayout &layout)
 {
     if (!heapMemory())
         return nullptr;
     if (const HeapSet *set = heapTables_.find(layout))
         return set;
-    Bo bo;
-    if (!layout.bytes || !k_.allocControl(layout.bytes, bo, ControlUse::HandleTables))
+    if (!layout.bytes || closing_)
         return nullptr;
-    heapSets_.push_back(bo);
-    set_.add(k_, bo, TegraGM20BSurfaceRead);
-    const HeapSet *set = heapTables_.add(layout, {bo.cpu, bo.va, bo.bytes});
-    tablesWritten();
-    return set;
+    ++offLockChunkOps_;
+    Bo bo;
+    bool ok = false;
+    {
+        ScopedUnlock ul(lock_);
+        ok = k_.allocControl(layout.bytes, bo, ControlUse::HandleTables);
+        if (ok)
+            set_.add(k_, bo, TegraGM20BSurfaceRead);
+    }
+    if (!ok) {
+        if (--offLockChunkOps_ == 0)
+            chunkReady_.notify_all();
+        return nullptr;
+    }
+    const HeapSet *existing = closing_ ? nullptr : heapTables_.find(layout);
+    if (closing_ || existing) {
+        ScopedUnlock ul(lock_);
+        if (!closing_)
+            set_.remove(k_, {bo.handle});
+        k_.free(bo);
+    } else {
+        heapSets_.push_back(bo);
+        existing = heapTables_.add(layout, {bo.cpu, bo.va, bo.bytes});
+        tablesWritten();
+    }
+    if (--offLockChunkOps_ == 0)
+        chunkReady_.notify_all();
+    return closing_ ? nullptr : existing;
 }
 
 bool Device::heapTexture(uint32_t tic, const HeapTexture *texture)
@@ -486,21 +536,28 @@ Pipeline *Device::publishTier0(uint32_t idx, std::unique_ptr<Pipeline> built)
 Pipeline *Device::variantPipelineLockFree(const PackRun &run, const std::string &name, bool caTransform)
 {
     ensurePackWindow();
+    if (!run.records)
+        return nullptr;
     const PackPipeline *pipelines = pack_.section<PackPipeline>(PackPipelines);
-    if (!run.records || uint64_t(run.first - pipelines) >= tier0Pipelines_.count)
-        return nullptr;
     const PackPipeline *rec = pack_.variantRecord(run, name, PackForm::Default);
-    const uint32_t idx = rec ? uint32_t(rec - pipelines) : UINT32_MAX;
-    if (idx >= tier0Pipelines_.count)
+    if (!rec)
         return nullptr;
-    Pipeline *pl = tier0Pipelines_.slots[idx].load(std::memory_order_acquire);
-    if (!pl) {
-        std::unique_ptr<Pipeline> built = tryBuildTier0LockFree(*rec, idx, caTransform);
-        if (!built)
-            return nullptr;
-        pl = publishTier0(idx, std::move(built));
+    const uint32_t idx = uint32_t(rec - pipelines);
+    if (idx < tier0Pipelines_.count) {
+        Pipeline *pl = tier0Pipelines_.slots[idx].load(std::memory_order_acquire);
+        if (!pl) {
+            std::unique_ptr<Pipeline> built = tryBuildTier0LockFree(*rec, idx, caTransform);
+            if (!built)
+                return nullptr;
+            pl = publishTier0(idx, std::move(built));
+        }
+        return pl->storageBits ? nullptr : pl;
     }
-    return pl->storageBits ? nullptr : pl;
+    std::lock_guard<gm20b::UnfairMutex> plLock(pipelineLock_);
+    const auto it = pipelines_.find(idx);
+    if (it == pipelines_.end() || !it->second || !it->second->rec)
+        return nullptr;
+    return it->second->storageBits ? nullptr : it->second.get();
 }
 
 Pipeline *Device::placePackedRecord(const PackPipeline &pp, bool caTransform)
@@ -513,6 +570,11 @@ Pipeline *Device::placePackedRecord(const PackPipeline &pp, bool caTransform)
         if (std::unique_ptr<Pipeline> built = tryBuildTier0LockFree(pp, idx, caTransform))
             return publishTier0(idx, std::move(built));
     } else {
+        {
+            std::lock_guard<gm20b::UnfairMutex> plLock(pipelineLock_);
+            if (const auto it = pipelines_.find(idx); it != pipelines_.end() && it->second && it->second->rec)
+                return it->second.get();
+        }
         prereadPackRecord(pack_, pp, uint64_t(vm_page_size));
     }
     std::lock_guard<gm20b::Mutex> l(lock_);
@@ -526,8 +588,10 @@ Pipeline *Device::placeRecord(const PackPipeline &pp, bool caTransform)
     if (tier0) {
         if (Pipeline *existing = tier0Pipelines_.slots[idx].load(std::memory_order_acquire))
             return existing;
-    } else if (const auto it = pipelines_.find(idx); it != pipelines_.end() && it->second && it->second->rec) {
-        return it->second.get();
+    } else {
+        std::lock_guard<gm20b::UnfairMutex> plLock(pipelineLock_);
+        if (const auto it = pipelines_.find(idx); it != pipelines_.end() && it->second && it->second->rec)
+            return it->second.get();
     }
     const bool tess = tessellates(pp);
     PlacedProgram vs, fs = noPixelProgram(), tessPlaced[2];
@@ -551,8 +615,10 @@ Pipeline *Device::placeRecord(const PackPipeline &pp, bool caTransform)
     if (tier0) {
         if (Pipeline *existing = tier0Pipelines_.slots[idx].load(std::memory_order_acquire))
             return existing;
-    } else if (const auto it = pipelines_.find(idx); it != pipelines_.end() && it->second && it->second->rec) {
-        return it->second.get();
+    } else {
+        std::lock_guard<gm20b::UnfairMutex> plLock(pipelineLock_);
+        if (const auto it = pipelines_.find(idx); it != pipelines_.end() && it->second && it->second->rec)
+            return it->second.get();
     }
     auto owned = std::make_unique<Pipeline>();
     Pipeline &pl = *owned;
@@ -590,6 +656,7 @@ Pipeline *Device::placeRecord(const PackPipeline &pp, bool caTransform)
         }
         return expected;
     }
+    std::lock_guard<gm20b::UnfairMutex> plLock(pipelineLock_);
     const auto [it, inserted] = pipelines_.emplace(idx, std::move(owned));
     (void)inserted;
     return it->second.get();
@@ -834,8 +901,50 @@ void Device::build(Pipeline &pl, const PackPipeline &pp, const PlacedProgram &vs
         }
     }
     pl.turnRefused = pp.flags & PipelineTurnRefused;
+    pl.singleColorFormat = (!pl.turnRefused && pl.samples == 1 && pl.samplePasses <= 1 && pl.colorFormats[0] != 0 &&
+                            !pl.colorFormats[1] && !pl.colorFormats[2] && !pl.colorFormats[3] && !pl.colorFormats[4] &&
+                            !pl.colorFormats[5] && !pl.colorFormats[6] && !pl.colorFormats[7])
+                               ? pl.colorFormats[0]
+                               : 0u;
     pl.xrSlots = pp.xrSlots;
     pl.writtenSlots = writtenSlots(pp);
+    {
+        bool exact = pl.writtenSlots == 0 && (pp.rootSlots[0] | pp.rootSlots[1]) < (1u << 31);
+        for (uint32_t k = 0; k < pl.entries.size(); ++k) {
+            const PackEntry &e = pl.entries[k];
+            if (e.kind == EntryUbo) {
+                if (e.stage >= 1 && e.stage <= 2 && e.slot < 31) {
+                    const uint32_t st = e.stage - 1;
+                    pl.useBufRead[st] |= 1u << e.slot;
+                    if (bufferStorage(e))
+                        pl.useBufWrite[st] |= 1u << e.slot;
+                }
+            } else {
+                if (e.kind == EntryTexture || e.kind == EntryTexture3d) {
+                    if (e.slot < 32)
+                        pl.useTexLo[handleStage(e)] |= 1u << e.slot;
+                    else if (e.slot < kStageTextures)
+                        exact = false;
+                }
+                if ((e.kind == EntryTexture || e.kind == EntryTexture3d || e.kind == EntrySamplerOnly) &&
+                    e.samplerKind == SamplerSlot && e.sampler < kStageSamplers) {
+                    if (e.sampler < 16)
+                        pl.useSamp[handleStage(e)] |= uint16_t(1u << e.sampler);
+                    else
+                        exact = false;
+                }
+            }
+        }
+        if (pp.vertexSlot < 31 && pp.vertexStride)
+            pl.useBufRead[0] |= 1u << pp.vertexSlot;
+        for (uint32_t st = 0; st < 2; ++st) {
+            const uint32_t rs = pp.rootSlots[st] & ((1u << 31) - 1u);
+            pl.useBufRead[st] |= rs;
+            if (pl.writesMemory[st])
+                pl.useBufWrite[st] |= rs;
+        }
+        pl.useMasksExact = exact;
+    }
     pl.own = isOwnState(pp.keyHash);
     pl.genericState = caCatchAllKey(keyString);
     pl.rec = &pp;

@@ -255,7 +255,7 @@ def alu(name: str, w: int, lane: Lane, inputs: Inputs) -> None:  # noqa: C901, P
         lane.w(d, 0)
     elif base == 'PIXLD':
         lane.w(d, inputs.pixel(bits(w, 31, 3)))
-    elif base in ('SULD', 'SUST', 'LDG', 'ATOM', 'RED', 'MEMBAR'):
+    elif base in ('SULD', 'SUST', 'LDG', 'ATOM', 'RED', 'MEMBAR', 'CCTL'):
         memory(base, w, lane, inputs, d)
     else:
         raise UnsupportedError(name)
@@ -288,7 +288,7 @@ LDG_CG = 1
 
 
 def memory(base: str, w: int, lane: Lane, inputs: Inputs, d: int) -> None:
-    if base in {'MEMBAR', 'RED'}:
+    if base in {'MEMBAR', 'RED', 'CCTL'}:
         return
     if base == 'ATOM' or (base == 'LDG' and bits(w, 46, 2) == LDG_CG):
         lane.w(d, 0)

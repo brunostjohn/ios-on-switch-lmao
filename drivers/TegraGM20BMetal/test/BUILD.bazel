@@ -483,6 +483,58 @@ device_test(
     ),
 ]]
 
+# resource_set.h while another thread registers the set (resource_set_join_test.cpp), plain and thread-sanitized: an add
+# waits for no one and every job names it until the owner's one last round; a free, a remove and a member's left() of
+# what joined; a promotion waits on the owner's lock
+[host_test(
+    name = "resource_set_join" + suffix + "_test",
+    srcs = [
+        "kernel_model.h",
+        "resource_set_join_test.cpp",
+        "//drivers/TegraGM20B:TegraGM20BABI.h",
+        "//drivers/TegraGM20B:TegraGM20BCompilerABI.h",
+        "//drivers/TegraGM20B:TegraGM20BClockABI.h",
+        "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
+        "//drivers/TegraGM20B:TegraGM20BJobABI.h",
+        "//drivers/TegraGM20B:TegraGM20BLayout.h",
+        "//drivers/TegraGM20B:TegraGM20BSchedABI.h",
+        "//drivers/TegraGM20B:TegraGM20BVolatileABI.h",
+        "//drivers/TegraGM20BMetal:batch.h",
+        "//drivers/TegraGM20BMetal:control_memory.h",
+        "//drivers/TegraGM20BMetal:cpu_completion.h",
+        "//drivers/TegraGM20BMetal:encode_profile.h",
+        "//drivers/TegraGM20BMetal:follow.h",
+        "//drivers/TegraGM20BMetal:kernel.cpp",
+        "//drivers/TegraGM20BMetal:kernel.h",
+        "//drivers/TegraGM20BMetal:lock.h",
+        "//drivers/TegraGM20BMetal:kernel_job.cpp",
+        "//drivers/TegraGM20BMetal:resource_set.cpp",
+        "//drivers/TegraGM20BMetal:resource_set.h",
+        "//drivers/TegraGM20BMetal:shared_events.cpp",
+        "//drivers/TegraGM20BMetal:shared_events.h",
+        "//drivers/TegraGM20BMetal:surfaces.h",
+    ],
+    copts = ["-Idrivers/TegraGM20B"] + tsan,
+    cxx_std = "c++17",
+    env = {"TSAN_OPTIONS": "halt_on_error=1"},
+    linkopts = [
+        "-framework",
+        "IOKit",
+        "-framework",
+        "CoreFoundation",
+    ] + tsan,
+    sanitize = not tsan,
+) for suffix, tsan in [
+    (
+        "",
+        [],
+    ),
+    (
+        "_tsan",
+        ["-fsanitize=thread"],
+    ),
+]]
+
 # gm20b::Device itself over the kernel model (device_harness.h): a kill fails what it took and the next command buffer
 # gets a new channel, a reopen the kernel refuses, rings outgrown before a kill freed once the channel is made again (its
 # slot's fence behind their seqnos), and an event job checked against a channel the kill replaced ordered again
@@ -1085,6 +1137,12 @@ device_test(
     deps = [":mme_simulator"],
 )
 
+device_test(
+    name = "device_level_views_test",
+    srcs = ["device_level_views_test.cpp"],
+    deps = [":mme_simulator"],
+)
+
 host_test(
     name = "shared_events_test",
     srcs = [
@@ -1302,6 +1360,63 @@ host_test(
     srcs = [
         "scrub_fate_test.cpp",
         "//drivers/TegraGM20BMetal:scrub.h",
+    ],
+    cxx_std = "c++17",
+)
+
+# made_ahead.h's release epoch: a product made ahead and a release, in either order and racing (made_ahead_test.cpp),
+# plain and thread-sanitized
+[host_test(
+    name = "made_ahead" + suffix + "_test",
+    srcs = [
+        "made_ahead_test.cpp",
+        "//drivers/TegraGM20BMetal:made_ahead.h",
+    ],
+    copts = tsan,
+    cxx_std = "c++17",
+    env = {"TSAN_OPTIONS": "halt_on_error=1"},
+    linkopts = tsan,
+    sanitize = False,
+) for suffix, tsan in [
+    (
+        "",
+        [],
+    ),
+    (
+        "_tsan",
+        ["-fsanitize=thread"],
+    ),
+]]
+
+[host_test(
+    name = "heap_texture_pool" + suffix + "_test",
+    srcs = [
+        "heap_texture_pool_test.cpp",
+        "//drivers/TegraGM20BMetal:heap_texture_pool.h",
+        "//drivers/TegraGM20BMetal:lock.h",
+        "//drivers/TegraGM20BMetal:made_ahead.h",
+    ],
+    copts = tsan,
+    cxx_std = "c++17",
+    env = {"TSAN_OPTIONS": "halt_on_error=1"},
+    linkopts = tsan,
+    sanitize = False,
+) for suffix, tsan in [
+    (
+        "",
+        [],
+    ),
+    (
+        "_tsan",
+        ["-fsanitize=thread"],
+    ),
+]]
+
+host_test(
+    name = "recent_peak_test",
+    srcs = [
+        "recent_peak_test.cpp",
+        "//drivers/TegraGM20BMetal:recent_peak.h",
     ],
     cxx_std = "c++17",
 )
@@ -1932,6 +2047,26 @@ host_test(
 )
 
 host_test(
+    name = "facade_hot_path_source_test",
+    srcs = ["facade_hot_path_source_test.cpp"],
+    data = [
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalCommandBuffer.mm",
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalDevice.mm",
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalRangeSeal.mm",
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalRenderEncoder.mm",
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalSplitPlan.h",
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalStandIns.h",
+    ],
+)
+
+# Every wait with no owner the kernel can see in the plugin, listed with its reason (frame_waits_source_test.cpp)
+host_test(
+    name = "frame_waits_source_test",
+    srcs = ["frame_waits_source_test.cpp"],
+    data = ["//drivers/TegraGM20BMetal:plugin_sources"],
+)
+
+host_test(
     name = "cbuf_test",
     srcs = [
         "cbuf_test.cpp",
@@ -1971,6 +2106,7 @@ host_test(
         "//drivers/TegraGM20BMetal:TegraGM20BMetalLibrary.mm",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalStates.mm",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalPipelineKey.h",
+        "//drivers/TegraGM20BMetal:pipeline_key.h",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalRenderKey.mm",
         "//drivers/TegraGM20BMetal:render_key.h",
     ],
@@ -2119,6 +2255,7 @@ host_test(
         "//drivers/TegraGM20B:TegraGM20BLayout.h",
         "//drivers/TegraGM20BMetal:pack/nvdec_comp.h",
         "//drivers/TegraGM20BMetal:comp.h",
+        "//drivers/TegraGM20BMetal:comp_pool.h",
         "//drivers/TegraGM20BMetal:control_memory.h",
         "//drivers/TegraGM20BMetal:zbc.h",
         "//drivers/TegraGM20BMetal:lock.h",
@@ -2136,6 +2273,9 @@ host_test(
         "//drivers/TegraGM20B:nouveau/nvkm/subdev/mmu/gm200.c",
         "//drivers/TegraGM20BMetal:comp.cpp",
         "//drivers/TegraGM20BMetal:comp.h",
+        "//drivers/TegraGM20BMetal:comp_pool.h",
+        "//drivers/TegraGM20BMetal:pass_backings.cpp",
+        "//drivers/TegraGM20BMetal:private_comp.cpp",
     ],
     defines = ['GM200_C=\\"$(rootpath //drivers/TegraGM20B:nouveau/nvkm/subdev/mmu/gm200.c)\\"'],
 )
@@ -2804,6 +2944,16 @@ host_test(
         "//drivers/TegraGM20BMetal:pass_end.cpp",
     ],
     deps = ["//kits/SwitchGM20B:classes"],
+)
+
+# ca_pass_log.h: Core Animation's per-pass log options, found by name and switched together
+host_test(
+    name = "ca_pass_log_test",
+    srcs = [
+        "ca_pass_log_test.cpp",
+        "//drivers/TegraGM20BMetal:ca_pass_log.h",
+    ],
+    cxx_std = "c++17",
 )
 
 # draw_times.h and draw_capture.h: a frame-weights mark's words, its read-back as each draw's time and fragment
@@ -3590,6 +3740,7 @@ host_test(
         "//drivers/TegraGM20B:TegraGM20BABI.h",
         "//drivers/TegraGM20B:TegraGM20BLayout.h",
         "//drivers/TegraGM20BMetal:comp.h",
+        "//drivers/TegraGM20BMetal:comp_pool.h",
         "//drivers/TegraGM20BMetal:control_memory.h",
         "//drivers/TegraGM20BMetal:cpu_completion.h",
         "//drivers/TegraGM20BMetal:fetch_order.h",
@@ -3739,6 +3890,17 @@ device_test(
     srcs = [
         "device_private_comp.h",
         "device_private_comp_test.cpp",
+        "//drivers/TegraGM20BMetal:surface_image.cpp",
+    ],
+)
+
+# The render thread's allocation and command buffer while the pool's grower or the compressed-memory thread is held in its
+# resource set registration (device_set_registration_test.cpp)
+device_test(
+    name = "device_set_registration_test",
+    srcs = [
+        "device_private_comp.h",
+        "device_set_registration_test.cpp",
         "//drivers/TegraGM20BMetal:surface_image.cpp",
     ],
 )
@@ -3896,6 +4058,34 @@ host_test(
     data = ["//gpu/seed:pack"],
     gtest_main = False,
     tags = ["pack"],
+)
+
+# The build's own pack through the device as the render server opens it: what each launch-set state's first placement
+# costs the thread that asks (device_real_pack_test.cpp)
+host_test(
+    name = "device_real_pack_test",
+    size = "medium",
+    srcs = [
+        "device_real_pack_test.cpp",
+        "kernel_model.h",
+        "translate_absent.cpp",
+    ] + METAL_HOST_HEADERS,
+    args = ["$(rootpath //gpu/seed:pack)/pack.bin"],
+    copts = [
+        "-x",
+        "objective-c++",
+        "-fobjc-arc",
+    ] + METAL_HOST_COPTS,
+    cxx_std = "c++17",
+    data = ["//gpu/seed:pack"],
+    gtest_main = False,
+    linkopts = FACADE_LINKOPTS,
+    sanitize = False,
+    tags = ["pack"],
+    deps = [
+        ":runtime_plugin_host",
+        "//kits/SwitchRefusal:switch_refusal",
+    ] + METAL_HOST_DEPS,
 )
 
 host_test(
@@ -4282,11 +4472,16 @@ host_test(
     name = "pack_test",
     srcs = [
         "pack_test.cpp",
+        "//drivers/TegraGM20B:TegraGM20BABI.h",
         "//drivers/TegraGM20BMetal:pack.cpp",
         "//drivers/TegraGM20BMetal:pack.h",
+        "//drivers/TegraGM20BMetal:pack_preread.h",
+        "//drivers/TegraGM20BMetal:pack_window.h",
+        "//drivers/TegraGM20BMetal:program_pages.h",
         "//drivers/TegraGM20BMetal:set_entries.h",
         "//drivers/TegraGM20BMetal:variants.h",
     ],
+    copts = ["-Idrivers/TegraGM20B"],
     cxx_std = "c++17",
     data = [":wide_index"],
     deps = ["//kits/SwitchGM20BEmit:context_h"],
@@ -4623,6 +4818,12 @@ host_test(
         "//drivers/TegraGM20BMetal:compiler/compiler_client_libraries.h",
         "//drivers/TegraGM20BMetal:compiler/compiler_request.h",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalDirect.h",
+        "//drivers/TegraGM20BMetal:descriptors.h",
+        "//drivers/TegraGM20BMetal:direct_compute.h",
+        "//drivers/TegraGM20BMetal:direct_core.h",
+        "//drivers/TegraGM20BMetal:record_parts.h",
+        "//drivers/TegraGM20BMetal:spill_table.h",
+        "//drivers/TegraGM20BMetal:stage_textures.h",
         "//drivers/TegraGM20BMetal:direct.h",
         "//drivers/TegraGM20BMetal:render_variant.h",
         "//drivers/TegraGM20BMetal:written_textures.h",
@@ -4631,6 +4832,7 @@ host_test(
         "//drivers/TegraGM20BMetal:codegen_request.h",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalCompileRequest.h",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalPipelineKey.h",
+        "//drivers/TegraGM20BMetal:pipeline_key.h",
         "//drivers/TegraGM20BMetal:compute_key.h",
         "//drivers/TegraGM20BMetal:argument_layout.h",
         "//drivers/TegraGM20BMetal:buffer_encoders.h",
@@ -4688,6 +4890,12 @@ host_test(
     srcs = [
         "//drivers/TegraGM20BMetal:compiler/compiler_key_difference.h",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalDirect.h",
+        "//drivers/TegraGM20BMetal:descriptors.h",
+        "//drivers/TegraGM20BMetal:direct_compute.h",
+        "//drivers/TegraGM20BMetal:direct_core.h",
+        "//drivers/TegraGM20BMetal:record_parts.h",
+        "//drivers/TegraGM20BMetal:spill_table.h",
+        "//drivers/TegraGM20BMetal:stage_textures.h",
         "//drivers/TegraGM20BMetal:direct.h",
         "//drivers/TegraGM20BMetal:render_variant.h",
         "//drivers/TegraGM20BMetal:written_textures.h",
@@ -4702,6 +4910,7 @@ host_test(
         "//drivers/TegraGM20BMetal:codegen_request.h",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalCompileRequest.h",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalPipelineKey.h",
+        "//drivers/TegraGM20BMetal:pipeline_key.h",
         "//drivers/TegraGM20BMetal:compute_key.h",
         "//drivers/TegraGM20BMetal:argument_layout.h",
         "//drivers/TegraGM20BMetal:buffer_encoders.h",
@@ -4767,6 +4976,12 @@ host_test(
         "//drivers/TegraGM20BMetal:compiler/compiler_client_libraries.h",
         "//drivers/TegraGM20BMetal:compiler/compiler_request.h",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalDirect.h",
+        "//drivers/TegraGM20BMetal:descriptors.h",
+        "//drivers/TegraGM20BMetal:direct_compute.h",
+        "//drivers/TegraGM20BMetal:direct_core.h",
+        "//drivers/TegraGM20BMetal:record_parts.h",
+        "//drivers/TegraGM20BMetal:spill_table.h",
+        "//drivers/TegraGM20BMetal:stage_textures.h",
         "//drivers/TegraGM20BMetal:direct.h",
         "//drivers/TegraGM20BMetal:render_variant.h",
         "//drivers/TegraGM20BMetal:written_textures.h",
@@ -4775,6 +4990,7 @@ host_test(
         "//drivers/TegraGM20BMetal:codegen_request.h",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalCompileRequest.h",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalPipelineKey.h",
+        "//drivers/TegraGM20BMetal:pipeline_key.h",
         "//drivers/TegraGM20BMetal:compute_key.h",
         "//drivers/TegraGM20BMetal:argument_layout.h",
         "//drivers/TegraGM20BMetal:buffer_encoders.h",
@@ -4843,6 +5059,12 @@ host_test(
         "//drivers/TegraGM20BMetal:compiler/compiler_client_libraries.h",
         "//drivers/TegraGM20BMetal:compiler/compiler_request.h",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalDirect.h",
+        "//drivers/TegraGM20BMetal:descriptors.h",
+        "//drivers/TegraGM20BMetal:direct_compute.h",
+        "//drivers/TegraGM20BMetal:direct_core.h",
+        "//drivers/TegraGM20BMetal:record_parts.h",
+        "//drivers/TegraGM20BMetal:spill_table.h",
+        "//drivers/TegraGM20BMetal:stage_textures.h",
         "//drivers/TegraGM20BMetal:direct.h",
         "//drivers/TegraGM20BMetal:render_variant.h",
         "//drivers/TegraGM20BMetal:written_textures.h",
@@ -4851,6 +5073,7 @@ host_test(
         "//drivers/TegraGM20BMetal:codegen_request.h",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalCompileRequest.h",
         "//drivers/TegraGM20BMetal:TegraGM20BMetalPipelineKey.h",
+        "//drivers/TegraGM20BMetal:pipeline_key.h",
         "//drivers/TegraGM20BMetal:compute_key.h",
         "//drivers/TegraGM20BMetal:plugin/StageInText.h",
         "//drivers/TegraGM20BMetal:plugin/MetallibSlice.h",
@@ -4916,6 +5139,66 @@ host_test(
         "//drivers/TegraGM20BMetal:compiler/compiler_store.cpp",
         "//drivers/TegraGM20BMetal:compiler/compiler_store.h",
         "//drivers/TegraGM20BMetal:compiler/compiler_warm.h",
+        "//drivers/TegraGM20BMetal:plugin/MetallibSlice.h",
+        "//drivers/TegraGM20BMetal:direct_abi.h",
+        "//drivers/TegraGM20BMetal:pack/probe_bind.h",
+        "//drivers/TegraGM20BMetal:pack/probe_record.h",
+        "//drivers/TegraGM20BMetal:gm20b_cache.cpp",
+        "//drivers/TegraGM20BMetal:gm20b_cache.h",
+        "//drivers/TegraGM20BMetal:cache_io.h",
+        "//drivers/TegraGM20BMetal:capture.h",
+        "//drivers/TegraGM20BMetal:compile_request.cpp",
+        "//drivers/TegraGM20BMetal:store_key.cpp",
+        "//drivers/TegraGM20BMetal:store_key.h",
+        "//drivers/TegraGM20BMetal:function_tags.h",
+        "//drivers/TegraGM20BMetal:compile_request.h",
+        "//drivers/TegraGM20BMetal:compute_record.h",
+        "//drivers/TegraGM20BMetal:compute_slot.h",
+        "//drivers/TegraGM20BMetal:cubic.h",
+        "//drivers/TegraGM20BMetal:render_variant.h",
+        "//drivers/TegraGM20BMetal:written_textures.h",
+        "//drivers/TegraGM20BMetal:xr.h",
+        "//drivers/TegraGM20BMetal:xr_pass.h",
+        "//drivers/TegraGM20BMetal:descriptors.h",
+        "//drivers/TegraGM20BMetal:kernel_cache.cpp",
+        "//drivers/TegraGM20BMetal:metallib.cpp",
+        "//drivers/TegraGM20BMetal:metallib.h",
+        "//drivers/TegraGM20BMetal:pack.cpp",
+        "//drivers/TegraGM20BMetal:pack.h",
+        "//drivers/TegraGM20BMetal:pipeline_fields.h",
+        "//drivers/TegraGM20BMetal:owned.h",
+        "//drivers/TegraGM20BMetal:program_pages.h",
+        "//drivers/TegraGM20BMetal:record.h",
+        "//drivers/TegraGM20BMetal:own_states.h",
+        "//drivers/TegraGM20BMetal:record_parts.cpp",
+        "//drivers/TegraGM20BMetal:record_parts.h",
+        "//drivers/TegraGM20BMetal:render_key.h",
+        "//drivers/TegraGM20BMetal:set_entries.h",
+        "//drivers/TegraGM20BMetal:program_stores.h",
+        "//drivers/TegraGM20BMetal:program_facts.h",
+        "//drivers/TegraGM20BMetal:viewports.h",
+        "//drivers/TegraGM20BMetal:set_reads.h",
+        "//drivers/TegraGM20BMetal:stats.h",
+        "//kits/SwitchSeedPack:SwitchSeedPack.h",
+        "//kits/SwitchSeedPack:SwitchSeedStore.h",
+        "//drivers/TegraGM20BMetal:spill_table.h",
+        "//drivers/TegraGM20BMetal:slot_mask.h",
+    ],
+    copts = ["-Idrivers/TegraGM20BMetal/plugin"],
+    cxx_std = "c++17",
+    deps = ["//drivers/TegraGM20BMetal/abi:metal_abi"],
+)
+
+host_test(
+    name = "shader_compiler_intake_publish_test",
+    srcs = [
+        "shader_compiler_intake_publish_test.cpp",
+        "//drivers/TegraGM20BMetal:compiler/compiler_intake.h",
+        "//drivers/TegraGM20BMetal:compiler/compiler_pool.cpp",
+        "//drivers/TegraGM20BMetal:compiler/compiler_pool.h",
+        "//drivers/TegraGM20BMetal:compiler/compiler_publish.h",
+        "//drivers/TegraGM20BMetal:compiler/compiler_store.cpp",
+        "//drivers/TegraGM20BMetal:compiler/compiler_store.h",
         "//drivers/TegraGM20BMetal:plugin/MetallibSlice.h",
         "//drivers/TegraGM20BMetal:direct_abi.h",
         "//drivers/TegraGM20BMetal:pack/probe_bind.h",
@@ -5326,6 +5609,44 @@ host_library(
     deps = METAL_HOST_DEPS + ["//kits/SwitchGM20BEmit:emit_ndebug"],
 )
 
+# A frame that allocates while the setBytes grow is held inside its resource set registration completes without it
+# (facade_set_registration_test.cpp)
+facade_test(
+    name = "facade_set_registration_test",
+    srcs = ["facade_set_registration_test.cpp"],
+)
+
+# The setBytes pool: a command buffer takes a chunk that holds what its kind needs (facade_bytes_pool_test.cpp)
+facade_test(
+    name = "facade_bytes_pool_test",
+    srcs = ["facade_bytes_pool_test.cpp"],
+)
+
+# What opening the device, a first state, six icons and the release a daemon's going-clean warning runs cost a small
+# process, and work made ahead racing that release (facade_small_process_test.cpp), plain and thread-sanitized
+[facade_test(
+    name = "facade_small_process" + suffix + "_test",
+    srcs = [
+        "facade_small_process_test.cpp",
+        "footprint_breakdown.h",
+    ],
+    copts = tsan,
+    env = {"TSAN_OPTIONS": "halt_on_error=1:report_signal_unsafe=0"},
+    linkopts = tsan,
+    plugin = plugin,
+) for suffix, plugin, tsan in [
+    (
+        "",
+        "_host",
+        [],
+    ),
+    (
+        "_tsan",
+        "_tsan",
+        ["-fsanitize=thread"],
+    ),
+]]
+
 facade_test(
     name = "facade_lazy_test",
     srcs = [
@@ -5467,6 +5788,51 @@ facade_test(
     ],
 )
 
+# A Control Center shaped frame of the render server's (glass_frame.h): what stops its encode ahead, how its early
+# schedule comes out and what its commit costs, a row per thing such frames add (outputs/glass_frame.txt), and events
+# the worker and the commit judge apart; plain and thread-sanitized
+[facade_test(
+    name = "facade_glass_frame" + suffix + "_test",
+    size = "medium",
+    srcs = [
+        "facade_compute.h",
+        "facade_glass_frame_test.cpp",
+        "glass_frame.h",
+        "kernel_event_signals.h",
+        "scale_frames.h",
+    ],
+    copts = tsan,
+    env = {"TSAN_OPTIONS": "halt_on_error=1:report_signal_unsafe=0"},
+    linkopts = tsan,
+    plugin = plugin,
+) for suffix, plugin, tsan in [
+    (
+        "",
+        "_host",
+        [],
+    ),
+    (
+        "_tsan",
+        "_tsan",
+        ["-fsanitize=thread"],
+    ),
+]]
+
+# Runs of shared events the submit worker encodes ahead across, on a kernel whose jobs deliver their signals
+# (kernel_event_signals.h): each crossed run completes with its draws once and its signal's value seen
+facade_test(
+    name = "facade_events_ahead_test",
+    size = "medium",
+    srcs = [
+        "facade_compute.h",
+        "facade_events_ahead_test.cpp",
+        "glass_frame.h",
+        "kernel_event_signals.h",
+        "scale_frames.h",
+    ],
+    plugin = "_host",
+)
+
 # Core Animation's catch-all state named by its label and its draws counted in the rates line (ca_catch_all.h)
 facade_test(
     name = "facade_ca_catch_all_test",
@@ -5484,6 +5850,14 @@ facade_test(
     srcs = [
         "facade_compressed_move_test.cpp",
         "scale_frames.h",
+    ],
+)
+
+facade_test(
+    name = "facade_heap_pool_test",
+    srcs = [
+        "facade_drawn.h",
+        "facade_heap_pool_test.cpp",
     ],
 )
 
@@ -5723,6 +6097,21 @@ RECORD_COST_BUILDS = [
     ),
 ]
 
+# And as the console runs a debug build by default: its diagnostics, none of the opt-in stats or profile
+# (--//bazel:stats_gpu), which every other host build of the plugin has on
+BUDGET_BUILDS = RECORD_COST_BUILDS + [
+    (
+        "_o2_console",
+        [
+            "-O2",
+            "-DSWITCH_STATS_GPU=0",
+            "-DSWITCH_PROF_GPU=0",
+            "-Wno-macro-redefined",
+            "-Wno-error",
+        ],
+    ),
+]
+
 # The facade and runtime at the plugin's -O2 (gpu/defs.bzl _PLUGIN_CFLAGS), as debug builds have them and with
 # SWITCH_DEBUG=0 as release builds do: what record_cost_test times the recording thread over
 [host_library(
@@ -5742,7 +6131,7 @@ RECORD_COST_BUILDS = [
     cxx_std = "c++17",
     sanitize = False,
     deps = METAL_HOST_DEPS,
-) for suffix, extra in RECORD_COST_BUILDS]
+) for suffix, extra in BUDGET_BUILDS]
 
 [host_library(
     name = "runtime_plugin_host" + suffix,
@@ -5751,7 +6140,7 @@ RECORD_COST_BUILDS = [
     cxx_std = "c++17",
     sanitize = False,
     deps = METAL_HOST_DEPS + ["//kits/SwitchGM20BEmit:emit_ndebug"],
-) for suffix, extra in RECORD_COST_BUILDS]
+) for suffix, extra in BUDGET_BUILDS]
 
 # What recording a compositor scale frame costs the recording thread through the facade over the kernel model
 # (record_cost_test.cpp): with the plugin's debug diagnostics, and without them
@@ -5765,6 +6154,89 @@ RECORD_COST_BUILDS = [
     copts = extra,
     plugin = "_host" + suffix,
 ) for suffix, extra in RECORD_COST_BUILDS]
+
+# The frame path's budget (frame_budget_test.cpp): instructions a call on the recording thread, the submit worker's a
+# pass and a draw, and a frame's kernel calls, each under a ceiling; with every diagnostic on, as release has the plugin
+# and as the console's default debug build has it. The last two differ by what exists only because of SWITCH_DEBUG.
+[facade_test(
+    name = "frame_budget" + suffix.replace("_o2", "") + "_test",
+    srcs = [
+        "frame_budget.h",
+        "frame_budget_test.cpp",
+    ],
+    copts = extra,
+    data = [
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalBindings.mm",
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalRenderEncoder.mm",
+    ],
+    plugin = "_host" + suffix,
+) for suffix, extra in BUDGET_BUILDS]
+
+# The budget of a compute dispatch beside a render pass (frame_budget_compute_test.cpp), in the same three builds
+[facade_test(
+    name = "frame_budget_compute" + suffix.replace("_o2", "") + "_test",
+    srcs = [
+        "facade_compute.h",
+        "frame_budget.h",
+        "frame_budget_compute_test.cpp",
+    ],
+    copts = extra,
+    plugin = "_host" + suffix,
+    deps = ["//kits/SwitchGM20B:classes"],
+) for suffix, extra in BUDGET_BUILDS]
+
+# What a capture of Core Animation's passes keeps of the fresh queue at each raw submission, and the frame line's count
+# (facade_fresh_count_test.cpp)
+facade_test(
+    name = "facade_fresh_count_test",
+    srcs = [
+        "facade_compute.h",
+        "facade_fresh_count_test.cpp",
+        "glass_frame.h",
+        "scale_frames.h",
+    ],
+)
+
+# What a glass frame costs the submit worker encoded ahead of its commit against encoded whole at the commit, and
+# with Private textures the process holds that no frame names (frame_ahead_cost_test.cpp), in the same three builds
+[facade_test(
+    name = "frame_ahead_cost" + suffix.replace("_o2", "") + "_test",
+    size = "medium",
+    srcs = [
+        "frame_ahead_cost_test.cpp",
+        "frame_budget.h",
+        "scale_frames.h",
+    ],
+    copts = extra,
+    plugin = "_host" + suffix,
+) for suffix, extra in BUDGET_BUILDS]
+
+# The budget of a render state's first use (frame_budget_states_test.cpp), in the same three builds: a test of its own
+# because the kernel model's header defines its calls, so one test holds it in one source file
+[facade_test(
+    name = "frame_budget_states" + suffix.replace("_o2", "") + "_test",
+    srcs = [
+        "frame_budget.h",
+        "frame_budget_states_test.cpp",
+        "pack_fixture_facade.h",
+        "pack_fixture_image.h",
+    ],
+    copts = extra,
+    data = [":pack_v34_fixture"],
+    plugin = "_host" + suffix,
+) for suffix, extra in BUDGET_BUILDS]
+
+# Core Animation's transform as the pack's linker marks it and as the facade reads it off the state's functions, agreeing
+# and not (facade_transform_guard_test.cpp)
+facade_test(
+    name = "facade_transform_guard_test",
+    srcs = [
+        "facade_transform_guard_test.cpp",
+        "pack_fixture_facade.h",
+        "pack_fixture_image.h",
+    ],
+    data = [":pack_v34_fixture"],
+)
 
 facade_test(
     name = "facade_open_test",
@@ -6527,6 +6999,7 @@ facade_test(
     srcs = [
         "facade_blit_engines.h",
         "facade_ended_encoder_test.cpp",
+        "kernel_event_signals.h",
         "scale_frames.h",
         "//drivers/TegraGM20B/test:gm20b_ce_model.h",
         "//drivers/TegraGM20B/test:gm20b_gpu_memory.h",
@@ -6747,6 +7220,30 @@ facade_test(
     srcs = [
         "facade_compute.h",
         "facade_kernel_refusal_test.cpp",
+    ],
+    deps = ["//kits/SwitchGM20B:classes"],
+)
+
+# A compute encoder's imageblock size (setImageblockWidth:height:) is part of which kernel its dispatches run
+facade_test(
+    name = "facade_imageblock_test",
+    srcs = [
+        "model_gpu.h",
+        "predication_model.h",
+        "facade_compute.h",
+        "facade_imageblock_test.cpp",
+    ],
+    deps = ["//kits/SwitchGM20B:classes"],
+)
+
+# Core Animation's variable blur pyramid, call for call: one mipmapped texture read and stored a level at a time
+facade_test(
+    name = "facade_pyramid_test",
+    srcs = [
+        "NativeMetalComputeArtifact.h",
+        "facade_compute.h",
+        "facade_pyramid_test.cpp",
+        "reflection_blob_writer.h",
     ],
     deps = ["//kits/SwitchGM20B:classes"],
 )
@@ -7003,6 +7500,26 @@ objcxx_units(
     ),
 ]]
 
+# The backdrop capture's kernel in every state a capture asks for under the layer states this device is known to draw
+# (pack/ca/cacapture.py), at the shape its line of the corpus has: what compiler_ca_compute_test gives the engine.
+genrule(
+    name = "ca_capture_kernels",
+    testonly = True,
+    srcs = [
+        "testdata/ca_compute_24B119.corpus",
+        "//drivers/TegraGM20BMetal:pack/ca/drawn-24B119.txt",
+        "//drivers/TegraGM20BMetal:pack/ca/qc-24B119.json",
+        "//drivers/TegraGM20BMetal:precompile/ca-names/24B119.txt",
+    ],
+    outs = ["ca_capture_24B119.corpus"],
+    cmd = "$(execpath //drivers/TegraGM20BMetal:cacapture) " +
+          "$(execpath //drivers/TegraGM20BMetal:pack/ca/qc-24B119.json) " +
+          "$(execpath testdata/ca_compute_24B119.corpus) $@ " +
+          "$(execpath //drivers/TegraGM20BMetal:precompile/ca-names/24B119.txt) " +
+          "$(execpath //drivers/TegraGM20BMetal:pack/ca/drawn-24B119.txt)",
+    tools = ["//drivers/TegraGM20BMetal:cacapture"],
+)
+
 # The engine as the plugin's units link it, each run a process of its own:
 #   compiler_compile_only_test  a record of every kind a sample of the corpus's states asks, and each sampled kernel's
 #                               and render state's reflection as this Mac's Metal gives it
@@ -7074,6 +7591,33 @@ objcxx_units(
         [],
         [],
         {},
+    ),
+    (
+        "compiler_ca_compute_test",
+        "medium",
+        ["pack"],
+        [],
+        select({
+            # the kernels are QuartzCore 24B119's: 21H461's library has its own
+            "//ipsw:24B119": ["-DSWITCH_CA_COMPUTE_KERNELS=1"],
+            "//conditions:default": ["-DSWITCH_CA_COMPUTE_KERNELS=0"],
+        }),
+        [
+            "testdata/ca_compute_24B119.corpus",
+            ":ca_capture_kernels",
+            ":hwtest_metallib",
+            "//drivers/TegraGM20BMetal:precompile/archives/24B119.tsv",
+            "//drivers/TegraGM20BMetal:precompile/corpus.log",
+            "//gpu/seed:pack",
+        ],
+        {
+            "SWITCH_ARCHIVES": "$(rootpath //drivers/TegraGM20BMetal:precompile/archives/24B119.tsv)",
+            "SWITCH_CA_CAPTURE": "$(rootpath :ca_capture_kernels)",
+            "SWITCH_CA_COMPUTE": "$(rootpath testdata/ca_compute_24B119.corpus)",
+            "SWITCH_HWTEST": "$(rootpath :hwtest_metallib)",
+            "SWITCH_CORPUS": "$(rootpath //drivers/TegraGM20BMetal:precompile/corpus.log)",
+            "SWITCH_PACK": "$(rootpath //gpu/seed:pack)/pack.bin",
+        },
     ),
     (
         "compiler_transient_test",
@@ -7192,6 +7736,26 @@ work="$$(/usr/bin/mktemp -d)"
 export HOME="$$work" TMPDIR="$$work"
 /usr/bin/xcrun -sdk iphoneos metal -c $(execpath testdata/compiler_stages/stages.metal) -o "$$work/stages.air"
 /usr/bin/xcrun -sdk iphoneos metallib "$$work/stages.air" -o $@
+""",
+    tags = ["requires-darwin"],
+)
+
+# HW Test's own functions (apps/hwtest/shaders/HWTest.metal), compiled from source as the app's default library is:
+# compiler_ca_compute_test gives the translator the kernel of the app's probe of level stores
+genrule(
+    name = "hwtest_metallib",
+    testonly = True,
+    srcs = [
+        "//apps/hwtest:shaders/HWTest.metal",
+        "@xcode//:xcode.env",
+    ],
+    outs = ["hwtest.metallib"],
+    cmd = """
+export DEVELOPER_DIR="$$(/usr/bin/sed -n 's/^DEVELOPER_DIR=//p' $(execpath @xcode//:xcode.env))"
+work="$$(/usr/bin/mktemp -d)"
+export HOME="$$work" TMPDIR="$$work"
+/usr/bin/xcrun -sdk iphoneos metal -c $(execpath //apps/hwtest:shaders/HWTest.metal) -o "$$work/hwtest.air"
+/usr/bin/xcrun -sdk iphoneos metallib "$$work/hwtest.air" -o $@
 """,
     tags = ["requires-darwin"],
 )
@@ -7547,6 +8111,7 @@ device_test(
     srcs = [
         "device_pack_hit_test.cpp",
         "empty_pack.h",
+        "pack_fixture_facade.h",
         "pack_fixture_image.h",
         "facade_harness.h",
         "job_methods.h",

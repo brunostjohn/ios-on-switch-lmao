@@ -886,6 +886,18 @@ static unsigned iinlim()
     return charge::bq::decodeInputLimit(gCharger.reg[0]);
 }
 
+// [IOS-TIER]: PowerLog on 24B119 logs an error for an AdapterDetails without AdapterPowerTier; 21H461's is unchanged.
+static bool adapterTier(long long want)
+{
+    const auto &numbers = battery()->adapter.numbers;
+#if SWITCH_IPSW_KIND_24B119
+    return numbers.count("AdapterPowerTier") && numbers.at("AdapterPowerTier") == want;
+#else
+    (void)want;
+    return !numbers.count("AdapterPowerTier");
+#endif
+}
+
 static void nintendoBoot()
 {
     bootWithNintendoCharger();
@@ -905,6 +917,7 @@ static void nintendoBoot()
           "RDO: PDO 2, 1.2 A op, 2.6 A max, USB comms, no suspend");
     check(!logHas("SwitchPD: contract"), "not published before 2 s");
     check(iinlim() == 500, "input limit as detected until the contract is published");
+    check(adapterTier(charge::kAdapterTierNone), "a USB-PD source is no slow charger while its contract is pending");
     const size_t mark = gLog.size();
     const uint64_t slept = gSleptMS, delayed = gDelayedUS;
     advance(2300);
@@ -922,6 +935,7 @@ static void nintendoBoot()
               ps->adapter.numbers["AdapterVoltage"] == 15000 && ps->adapter.numbers["Current"] == 1200 &&
               ps->adapter.numbers["Watts"] == 18,
           "adapter details 15 V 1.2 A 18 W");
+    check(adapterTier(charge::kAdapterTierFull), "18 W feeds the full charge rate");
     {
         // 17 characters of Apple's serial alphabet from the digest's first 17 bytes, digit or letter but I and O.
         static const char kAlphabet[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -1009,6 +1023,9 @@ static void hotplug()
     gCharger.unplug();
     gPd.unplug();
     advance(500);
+    check(battery()->adapter.numbers["FamilyCode"] == kIOPSFamilyCodeDisconnected &&
+              adapterTier(charge::kAdapterTierNone),
+          "no adapter: family disconnected, tier none");
     gCharger.plug(3000, 2);
     gPd.sink({}, 0, 0x8);
     advance(500);
@@ -1024,6 +1041,7 @@ static void hotplug()
     advance(500);
     check(iinlim() == 500 && !(gCharger.reg[0] & 0x80), "USB host: 500 mA, Hi-Z off: " + hex(gCharger.reg[0]));
     check(battery()->adapter.numbers["FamilyCode"] == kIOPSFamilyCodeUSBHost, "family USB host");
+    check(adapterTier(charge::kAdapterTierSlow), "a 500 mA host port is a slow charger");
     // A Mac: PD 5 V 3 A.
     gCharger.unplug();
     gPd.unplug();
@@ -2019,6 +2037,7 @@ static void zeroBudgetPowerdHold()
               battery()->adapter.numbers.count(kIOPMPSAdapterDetailsWattsKey) &&
               battery()->adapter.numbers[kIOPMPSAdapterDetailsWattsKey] == 0,
           "powerd-held input also publishes zero usable power while retaining raw attachment");
+    check(adapterTier(charge::kAdapterTierNone), "an isolated input is no slow charger");
     check(setProperty("ExternalConnected", true) == kIOReturnSuccess, "powerd DisableInflow released");
     advance(300);
     check((gCharger.reg[0] & charge::bq::kHiZ) == 0 && iinlim() == 1500,

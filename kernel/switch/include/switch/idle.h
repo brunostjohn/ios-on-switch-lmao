@@ -28,6 +28,7 @@ void switch_idle_wfi(struct cpu_data *cdp);
 void switch_idle_resumed(struct cpu_data *cdp);
 
 void switch_idle_set_c7_paused(bool paused);
+void switch_idle_set_interactive(bool active);
 
 __END_DECLS
 

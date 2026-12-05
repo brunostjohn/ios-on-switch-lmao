@@ -505,6 +505,19 @@ void nvxnu_pass_barrier(void)
 {
 }
 
+void *switch_linux_call_alloc(void (*fn)(void *), void *arg)
+{
+	(void)fn;
+	(void)arg;
+	return NULL;
+}
+
+bool switch_linux_call_cancel_wait(void *call)
+{
+	(void)call;
+	return false;
+}
+
 void nvxnu_wword_wake(struct switch_gpu_wake_word *word, int pass)
 {
 }

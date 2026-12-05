@@ -76,7 +76,10 @@ public:
         if (same && !moved)
             return &value_;
         if (!same) {
-            memset(value_.words.data(), 0, bytes);
+            if (lastLayoutPipeline_ != pipeline || lastLayoutBytes_ < bytes) {
+                memset(value_.words.data(), 0, std::max(bytes, lastLayoutBytes_));
+                lastLayoutBytes_ = bytes;
+            }
             value_.residualMask = 0;
             value_.spilled[0].mask = 0;
             value_.spilled[1].mask = 0;
@@ -86,18 +89,21 @@ public:
         bool memoryChanged = !same;
         if (!build(value_, same ? moved : ~0u, memoryChanged)) {
             value_.address = 0;
+            lastLayoutPipeline_ = nullptr;
             return nullptr;
         }
         if (!same || ((moved & memory) && memoryChanged)) {
             const uint64_t address = upload(value_.words);
             if (!address) {
                 value_.address = 0;
+                lastLayoutPipeline_ = nullptr;
                 return nullptr;
             }
             value_.address = address;
             bytes_ = bytes;
         }
         pipeline_ = pipeline;
+        lastLayoutPipeline_ = pipeline;
         return &value_;
     }
 
@@ -131,7 +137,9 @@ public:
     {
         value_ = {};
         pipeline_ = nullptr;
+        lastLayoutPipeline_ = nullptr;
         bytes_ = 0;
+        lastLayoutBytes_ = 0;
     }
 
     void resetLight()
@@ -144,7 +152,9 @@ public:
 private:
     PreparedDescriptorWords value_;
     const void *pipeline_ = nullptr;
+    const void *lastLayoutPipeline_ = nullptr;
     uint32_t bytes_ = 0;
+    uint32_t lastLayoutBytes_ = 0;
 };
 
 struct WideDescriptorWords : SetResiduals {
@@ -246,6 +256,8 @@ public:
 
     void reset()
     {
+        if (!pipeline_ && !heapBound_)
+            return;
         pipeline_ = nullptr;
         address_ = 0;
         heapBound_ = false;

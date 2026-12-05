@@ -357,7 +357,7 @@ static void wroteRangeThroughLayout(const void *memory, uint64_t minOff, uint64_
     }
     SwitchMetalNoCopyTexture *t = [SwitchMetalNoCopyTexture new];
     t->_device = self;
-    t->_descriptor = [d copy];
+    gm20bInitTextureDesc(t, d);
     t->_kind = SwitchMetalTexturePool;
     t->_layout = layout;
     t->_format = f;

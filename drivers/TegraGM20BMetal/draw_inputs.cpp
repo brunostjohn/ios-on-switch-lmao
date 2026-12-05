@@ -135,15 +135,20 @@ bool RenderEncoder::matrixConstants(const Pipeline &pl, const char **why)
 // of one instance, with its matrix, positions and indices where the CPU maps them; anything else is its scissor alone
 bool RenderEncoder::entryMoved(const PackEntry &e) const
 {
-    const bool buffer =
-        e.kind == EntryUbo && e.stage >= 1 && e.stage <= 2 && (moved_.buffers[e.stage - 1] >> e.slot & 1);
-    const bool texture = (e.kind == EntryTexture || e.kind == EntryTexture3d) && e.slot < kStageTextures &&
-                         hasSlot(moved_.textures[handleStage(e)], e.slot);
-    const bool sampler =
-        e.kind != EntryUbo && e.samplerKind == SamplerSlot && (moved_.samplers[handleStage(e)] >> e.sampler & 1);
-    const bool spill = e.kind == EntrySpillTable && e.stage >= 1 && e.stage <= 2 &&
-                       (moved_.buffers[e.stage - 1] || (e.stage == 2 && spillDirty_));
-    return buffer || texture || sampler || spill;
+    switch (e.kind) {
+    case EntryUbo:
+        return e.stage >= 1 && e.stage <= 2 && (moved_.buffers[e.stage - 1] >> e.slot & 1);
+    case EntryTexture:
+    case EntryTexture3d: {
+        const uint32_t st = handleStage(e);
+        return (e.slot < kStageTextures && hasSlot(moved_.textures[st], e.slot)) ||
+               (e.samplerKind == SamplerSlot && (moved_.samplers[st] >> e.sampler & 1));
+    }
+    case EntrySpillTable:
+        return e.stage >= 1 && e.stage <= 2 && (moved_.buffers[e.stage - 1] || (e.stage == 2 && spillDirty_));
+    default:
+        return e.samplerKind == SamplerSlot && (moved_.samplers[handleStage(e)] >> e.sampler & 1);
+    }
 }
 
 // The entries of a set of kPackEntries or fewer whose bindings moved since the last draw, bit k entry k
@@ -151,6 +156,9 @@ uint32_t RenderEncoder::movedEntries(const SetEntries &entries) const
 {
     if (moved_.all)
         return ~0u;
+    if (!(moved_.buffers[0] | moved_.buffers[1] | moved_.samplers[0] | moved_.samplers[1]) && !spillDirty_ &&
+        !anySlot(moved_.textures[0]) && !anySlot(moved_.textures[1]))
+        return 0;
     uint32_t moved = 0;
     for (uint32_t i = 0; i < entries.size(); i++)
         moved |= uint32_t(entryMoved(entries[i])) << i;
@@ -161,6 +169,9 @@ bool RenderEncoder::anyEntryMoved(const SetEntries &entries) const
 {
     if (moved_.all)
         return true;
+    if (!(moved_.buffers[0] | moved_.buffers[1] | moved_.samplers[0] | moved_.samplers[1]) && !spillDirty_ &&
+        !anySlot(moved_.textures[0]) && !anySlot(moved_.textures[1]))
+        return false;
     for (uint32_t i = 0; i < entries.size(); i++)
         if (entryMoved(entries[i]))
             return true;

@@ -132,11 +132,27 @@ extern "C" void switch_gpu_smmu_release_ram(const uint64_t *pages, uint32_t npag
 		return;
 	uint64_t unheld = 0;
 	gRam.locked([&](auto &core) {
-		for (uint32_t i = 0; i < npages; ++i) {
-			const uint64_t pa = pages[i] & ~SWITCH_GPU_SMMU_BIT;
-			if (switch_gpu_smmu_is_ram_pa(pages[i]) &&
-			    !core.release(pa, TegraSMMUDomain::kPage) && !unheld)
-				unheld = pa;
+		for (uint32_t i = 0; i < npages;) {
+			if (!switch_gpu_smmu_is_ram_pa(pages[i])) {
+				++i;
+				continue;
+			}
+			const uint64_t start = pages[i] & ~SWITCH_GPU_SMMU_BIT;
+			uint32_t run = 1;
+			while (i + run < npages && switch_gpu_smmu_is_ram_pa(pages[i + run]) &&
+			       (pages[i + run] & ~SWITCH_GPU_SMMU_BIT) ==
+				       start + static_cast<uint64_t>(run) * TegraSMMUDomain::kPage)
+				++run;
+			if (!core.release(start,
+					  static_cast<uint64_t>(run) * TegraSMMUDomain::kPage)) {
+				for (uint32_t j = 0; j < run; ++j) {
+					const uint64_t pa = start + static_cast<uint64_t>(j) *
+									    TegraSMMUDomain::kPage;
+					if (!core.release(pa, TegraSMMUDomain::kPage) && !unheld)
+						unheld = pa;
+				}
+			}
+			i += run;
 		}
 		core.commit();
 	});
