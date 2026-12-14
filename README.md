@@ -11,14 +11,14 @@
   <p align="center">
     iPadOS natively on a Nintendo Switch OLED.
     <br />
-    <a href="https://ios-on-switch-lmao.brunostjohn.com"><strong>Read the docs »</strong></a>
+    <a href="https://ios-on-switch.brunostjohn.com"><strong>Read the docs »</strong></a>
     <br />
     <br />
-    <a href="https://ios-on-switch-lmao.brunostjohn.com/installation">Installation</a>
+    <a href="https://ios-on-switch.brunostjohn.com/installation">Installation</a>
     &middot;
-    <a href="https://ios-on-switch-lmao.brunostjohn.com/what-works">What works</a>
+    <a href="https://ios-on-switch.brunostjohn.com/what-works">What works</a>
     &middot;
-    <a href="https://ios-on-switch-lmao.brunostjohn.com/how-it-works">How it works</a>
+    <a href="https://ios-on-switch.brunostjohn.com/how-it-works">How it works</a>
   </p>
 </div>
 
@@ -56,8 +56,8 @@ iPadOS running directly on the Switch. The kernel is Apple's XNU, built from the
 for the Switch's hardware. Everything else is generated from the iPadOS IPSW downloaded during the installation process.
 You boot it the same way people boot Android/Linux from Hekate.
 
-The docs list [what works and what doesn't](https://ios-on-switch-lmao.brunostjohn.com/what-works) and explain
-[how it works](https://ios-on-switch-lmao.brunostjohn.com/how-it-works).
+The docs list [what works and what doesn't](https://ios-on-switch.brunostjohn.com/what-works) and explain
+[how it works](https://ios-on-switch.brunostjohn.com/how-it-works).
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -65,7 +65,7 @@ The docs list [what works and what doesn't](https://ios-on-switch-lmao.brunostjo
 
 You need a Switch OLED that already boots hekate, a microSD card, and a Mac with
 [Bazelisk](https://github.com/bazelbuild/bazelisk) installed. The
-[installation guide](https://ios-on-switch-lmao.brunostjohn.com/installation) will explain how to sort out everything
+[installation guide](https://ios-on-switch.brunostjohn.com/installation) will explain how to sort out everything
 else.
 
 Support questions are answered in the docs. Please do **NOT** DM me on twitter or e-mail me about help with
@@ -76,7 +76,7 @@ installing/using this.
 ## Contributing
 
 Pull requests are the only contributions accepted. Fill in every section of the PR template, because I likely won't look
-at your PR otherwise. [Contributing](https://ios-on-switch-lmao.brunostjohn.com/contributing) covers building and
+at your PR otherwise. [Contributing](https://ios-on-switch.brunostjohn.com/contributing) covers building and
 testing.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
