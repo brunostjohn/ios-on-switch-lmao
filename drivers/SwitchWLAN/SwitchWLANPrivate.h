@@ -192,6 +192,7 @@ private:
         kPhaseLinkDlActive,
         kPhaseLinkRetryRst,
         kPhaseGen2Retrain,
+        kPhaseLinkSettle,
     };
 
     Mmio pmc_, gpio_, pinmux_, padctl_, pcie_, cs_, mselect_;

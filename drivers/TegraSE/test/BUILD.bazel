@@ -43,6 +43,7 @@ _MODEL_SRCS = [
     "//drivers/TegraSE:TegraSERsa.h",
     "//drivers/TegraSE:TegraSESmmu.h",
     "//drivers/TegraSMMU:TegraSMMU.h",
+    "//kits/SwitchBoard:SwitchBoard.h",
     "//kits/SwitchCAR:SwitchCAR.h",
     "//kits/SwitchDMA:SwitchDMABuffer.h",
     "//kits/SwitchDMA:SwitchDcache.h",
@@ -65,6 +66,18 @@ host_test(
     srcs = ["tegra_se_bringup_test.cpp"] + _MODEL_SRCS,
     additional_compiler_inputs = _MODEL_INPUTS,
     defines = ["SWITCH_MMIO_HOST_MODEL=1"],
+    deps = [":kernel"],
+)
+
+# The same on the Switch v1 (//bazel:board=icosa): SE1 only, nothing reaches SE2's address.
+host_test(
+    name = "tegra_se_bringup_icosa_test",
+    srcs = ["tegra_se_bringup_test.cpp"] + _MODEL_SRCS,
+    additional_compiler_inputs = _MODEL_INPUTS,
+    defines = [
+        "SWITCH_BOARD_ICOSA=1",
+        "SWITCH_MMIO_HOST_MODEL=1",
+    ],
     deps = [":kernel"],
 )
 

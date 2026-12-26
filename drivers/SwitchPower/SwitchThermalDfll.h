@@ -7,6 +7,10 @@
 // raise: the CPU stays on PLLX at the inherited clock and the next raise (the next evaluation that wants the CPU up)
 // runs this same path. A rate the DFLL refuses under the governor fails that request alone (dfllRefused).
 
+#ifndef perfJournal
+#define perfJournal(...) ((void)0)
+#endif
+
 // After SC7 (switch_thermal_resume): the DFLL's own registers, which enable needs. A failure is one line; the next raise
 // restores them before it enables.
 void SwitchThermal::resumeDfll()
@@ -49,6 +53,7 @@ bool SwitchThermal::raiseDfll(int soc)
     if (err == -ENODEV) {
         dfllMode = governed = false;
         IOLog("SwitchPerf: the DFLL does not fit this chip (%s); PLL mode for this boot\n", why);
+        perfJournal("SwitchPerf: the DFLL does not fit this chip (%s)", why);
         return false;
     }
     if (!err) {
@@ -60,6 +65,7 @@ bool SwitchThermal::raiseDfll(int soc)
     if (err) {
         IOLog("SwitchPerf: DFLL not raised (%d: %s); the CPU stays at the inherited clock until the next raise\n", err,
               why);
+        perfJournal("SwitchPerf: DFLL not raised (%d: %s)", err, why);
         return false;
     }
     perfRaised = true;
@@ -78,6 +84,16 @@ bool SwitchThermal::raiseDfll(int soc)
     publish("CPURaises", perfRaises);
     IOLog("SwitchPerf: CPU on the DFLL at %lu MHz%s (raise %u; SoC %d.%d C): %s\n", kDfllRateHz / 1000000,
           governed ? ", on demand from here" : "", perfRaises, soc / 1000, soc % 1000 / 100, state);
+#if SWITCH_BOARD_ICOSA
+    {
+        unsigned long target = 0, measured = 0;
+        unsigned vdd = 0;
+        tegra_dfll_cpu_status(&target, &measured, &vdd);
+        perfJournal("SwitchPerf: CPU on the DFLL (raise %u, SoC %d.%d C): target %lu MHz, measured %lu MHz, "
+                    "VDD_CPU %u mV",
+                    perfRaises, soc / 1000, soc % 1000 / 100, target / 1000000, measured / 1000000, vdd);
+    }
+#endif
     if (governed)
         IOLog("SwitchPerf: %s\n", why);  // the governor's table and tunables
     return true;

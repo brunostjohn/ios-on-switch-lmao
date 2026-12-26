@@ -186,8 +186,17 @@ struct FamilyInfo {
     uint32_t accelSettleMS, gyroSettleMS;
 };
 
+// The Switch v1 (Icosa) carries an ST part, and with the DT's ST matrix its portrait orientations came out upside down
+// while landscape was right (1 December 2026): console X has the wrong sign. Flipping X alone would make the matrix a
+// reflection, so Z flips with it, which gives the ICM parts' confirmed matrix (X = -y, Y = +x, Z = +z): the same
+// mounting. switchroot's tegra210-nx-sensor.dtsi gives every board the same ST matrix; it is kept for the OLED's ST
+// parts, which this project has not run.
 const FamilyInfo kST = {
+#if SWITCH_BOARD_ICOSA
+    {{1, -1}, {0, +1}, {2, +1}},
+#else
     {{1, +1}, {0, +1}, {2, -1}},
+#endif
     {{12500, 0x1, 0}, {26000, 0x2, 0}, {52000, 0x3, 0}, {104000, 0x4, 0}, {208000, 0x5, 0}},
     244,
     1,

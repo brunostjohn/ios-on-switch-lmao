@@ -50,6 +50,7 @@
 #include <soc/tegra/fuse.h>
 #include "linux/drivers/soc/tegra/fuse/fuse.h"
 #include "../TegraI2C/TegraI2C.h"
+#include "../../kits/SwitchBoard/SwitchBoard.h"
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchMMIO/SwitchMMIO.h"
 
@@ -112,9 +113,24 @@
 #define I2C_CNFG_MULTI_MASTER_MODE BIT(17)
 
 #define PMIC_BUS 5
+#if SWITCH_BOARD_ICOSA
+/*
+ * The Switch v1 (//bazel:board=icosa, T210): VDD_CPU is a MAX77621 at I2C5 0x1B (DT-nx icosa max77621@1b), and the
+ * DFLL node is /clock@70110000 of the pinned icosa-sku0.dtb (nx-plat.dtimg entry 0): compatible "nvidia,tegra210-dfll",
+ * align-step-uv 6250, sample-rate 25000, the rest as the OLED's. The regulator is L4T max8973-regulator.c's MAX77621:
+ * 606250 + 6250 uV * code, 0x80 selectors, mask 0x7F, and with maxim,dvs-default-state = 1 its voltage register is
+ * VOUT_DVS (0x01), the one the DFLL writes (clk-dfll.c takes the PMIC register from the regulator). The output enable
+ * is VOUT (0x00) bit 7 only, which nothing here writes. Constraints 618750..1400000 uV (DT regulator-min/max).
+ */
+#define VDD_CPU_PMIC "MAX77621"
+#define VDD_CPU_ADDRESS 0x1B
+#define VDD_CPU_VSEL 0x01
+#else
+#define VDD_CPU_PMIC "MAX77812"
 #define MAX77812_PHASE31 0x31
 #define MAX77812_PHASE211 0x33
-#define MAX77812_M4_VOUT 0x26
+#define VDD_CPU_VSEL 0x26 /* M4_VOUT */
+#endif
 
 #define DFLL_CTRL 0x000
 #define DFLL_CTRL_OPEN_LOOP 1u
@@ -148,11 +164,19 @@ static int fail(char *why, size_t len, int err, const char *fmt, ...)
 	return err;
 }
 
-static struct device_node max77812_m4 = {
+#if SWITCH_BOARD_ICOSA
+static struct device_node vdd_cpu_node = {
+	.name = "max77621",
+	.full_name = "/i2c@7000d000/max77621@1b",
+};
+static const char *const dfll_compatible[] = {"nvidia,tegra210-dfll"};
+#else
+static struct device_node vdd_cpu_node = {
 	.name = "m4vout",
 	.full_name = "/i2c@7000d000/max77812@33/regulators/m4vout",
 };
 static const char *const dfll_compatible[] = {"nvidia,tegra210b01-dfll", "nvidia,tegra210-dfll"};
+#endif
 static const char *const dfll_clock_names[] = {"soc", "ref", "i2c"};
 /* <&tegra_car TEGRA210_CLK_DFLL_SOC>, <... DFLL_REF>, <... I2C5> as the names this shim registers them under */
 static const char *const dfll_clocks[] = {"dfll_soc", "dfll_ref", "i2c5"};
@@ -160,8 +184,13 @@ static const char *const dfll_reset_names[] = {"dvco"};
 static const char *const dfll_output_names[] = {"dfllCPU_out"};
 static const char *const dfll_out_clock_name[] = {"dfll_cpu"};
 static const char *const dfll_status[] = {"okay"};
+#if SWITCH_BOARD_ICOSA
+static const u32 v_align_step_uv[] = {6250};
+static const u32 v_sample_rate[] = {25000};
+#else
 static const u32 v_align_step_uv[] = {5000};
 static const u32 v_sample_rate[] = {12500};
+#endif
 static const u32 v_droop_ctrl[] = {0x00000f00};
 static const u32 v_force_mode[] = {1};
 static const u32 v_cf[] = {6};
@@ -178,7 +207,9 @@ static const u32 v_pmic_undershoot_gb[] = {0};
  * With the loop's integral term off (ci 0), a landing rests within one step of its target, so the step is the landing
  * error: cpu.dfll_landing saw 1581 MHz land 2.3 % under at output 13.
  */
+#if !SWITCH_BOARD_ICOSA
 static const u32 v_dfll_max_freq_khz[] = {1963500};
+#endif
 #define PROP_U32(n, v) {.name = (n), .cells = (v), .ncells = ARRAY_SIZE(v)}
 #define PROP_STR(n, v) {.name = (n), .strings = (v), .nstrings = ARRAY_SIZE(v)}
 static const struct tdfll_property dfll_props[] = {
@@ -189,7 +220,7 @@ static const struct tdfll_property dfll_props[] = {
 	PROP_STR("clock-output-names", dfll_output_names),
 	PROP_STR("out-clock-name", dfll_out_clock_name),
 	PROP_STR("status", dfll_status),
-	{.name = "vdd-cpu-supply", .phandle = &max77812_m4},
+	{.name = "vdd-cpu-supply", .phandle = &vdd_cpu_node},
 	PROP_U32("nvidia,align-step-uv", v_align_step_uv),
 	PROP_U32("nvidia,sample-rate", v_sample_rate),
 	PROP_U32("nvidia,droop-ctrl", v_droop_ctrl),
@@ -199,7 +230,9 @@ static const struct tdfll_property dfll_props[] = {
 	PROP_U32("nvidia,cg", v_cg),
 	PROP_U32("nvidia,i2c-fs-rate", v_i2c_fs_rate),
 	PROP_U32("nvidia,pmic-undershoot-gb", v_pmic_undershoot_gb),
+#if !SWITCH_BOARD_ICOSA
 	PROP_U32("nvidia,dfll-max-freq-khz", v_dfll_max_freq_khz),
+#endif
 	{.name = NULL},
 };
 static struct device_node dfll_node = {
@@ -245,6 +278,20 @@ struct device *get_cpu_device(unsigned cpu)
 	return cpu == 0 ? &cpu0 : NULL;
 }
 
+#if SWITCH_BOARD_ICOSA
+static struct regulator vdd_cpu = {
+	.supply = "vdd-cpu",
+	.min_uV = 606250,
+	.uV_step = 6250,
+	.n_voltages = 0x80,
+	.constraint_min_uV = 618750,
+	.constraint_max_uV = 1400000,
+	.vsel_reg = VDD_CPU_VSEL,
+	.vsel_mask = 0x7f,
+	.client = {.name = "max77621", .addr = VDD_CPU_ADDRESS, .dev = {.init_name = "max77621"}},
+	.regmap = {.dev = &vdd_cpu.client.dev},
+};
+#else
 static struct regulator vdd_cpu = {
 	.supply = "vdd-cpu",
 	.min_uV = 250000,
@@ -252,16 +299,17 @@ static struct regulator vdd_cpu = {
 	.n_voltages = 0xff,
 	.constraint_min_uV = 250000,
 	.constraint_max_uV = 1525000,
-	.vsel_reg = MAX77812_M4_VOUT,
+	.vsel_reg = VDD_CPU_VSEL,
 	.vsel_mask = 0xff,
 	.client = {.name = "max77812", .dev = {.init_name = "max77812"}},
 	.regmap = {.dev = &vdd_cpu.client.dev},
 };
+#endif
 
 struct regulator *tdfll_platform_regulator(struct device *dev, const char *id)
 {
 	if (!id || strcmp(id, "vdd-cpu") || !dev ||
-	    of_parse_phandle(dev->of_node, "vdd-cpu-supply", 0) != &max77812_m4)
+	    of_parse_phandle(dev->of_node, "vdd-cpu-supply", 0) != &vdd_cpu_node)
 		return NULL;
 	return &vdd_cpu;
 }
@@ -276,14 +324,14 @@ int tdfll_platform_vout_read(u8 *code)
 	int err = tegra_i2c_init(PMIC_BUS);
 
 	if (!err)
-		err = tegra_i2c_read(PMIC_BUS, (u8)vdd_cpu.client.addr, MAX77812_M4_VOUT, code, 1);
+		err = tegra_i2c_read(PMIC_BUS, (u8)vdd_cpu.client.addr, VDD_CPU_VSEL, code, 1);
 	return err;
 }
 
 int tdfll_platform_vout_write(u8 code)
 {
 	u8 check = 0;
-	int err = tegra_i2c_write(PMIC_BUS, (u8)vdd_cpu.client.addr, MAX77812_M4_VOUT, &code, 1);
+	int err = tegra_i2c_write(PMIC_BUS, (u8)vdd_cpu.client.addr, VDD_CPU_VSEL, &code, 1);
 
 	if (!err)
 		err = tdfll_platform_vout_read(&check);
@@ -397,13 +445,28 @@ static void init_revision(void)
 	tegra_sku_info.sku_id = (int)tegra_fuse_read_early(FUSE_SKU_INFO);
 }
 
+#if SWITCH_BOARD_ICOSA
+static const char board_chip_name[] = " T210";
+/* Every T210 revision init_revision knows: the test console is an A02. */
+static bool board_chip(const struct tegra_sku_info *s)
+{
+	return s->id_and_rev == TEGRA210_REVISION_A01 || s->id_and_rev == TEGRA210_REVISION_A01q ||
+	       s->id_and_rev == TEGRA210_REVISION_A02;
+}
+#else
+static const char board_chip_name[] = " T210B01 A01";
+static bool board_chip(const struct tegra_sku_info *s)
+{
+	return s->id_and_rev == TEGRA210B01_REVISION_A01;
+}
+#endif
+
 void tdfll_platform_describe_chip(char *buf, size_t len)
 {
 	const struct tegra_sku_info *s = &tegra_sku_info;
 
-	snprintf(buf, len, "SKU %#x%s, CPU speedo %d/%d process %d (fuse rev %d, IDDQ %d)",
-		 s->sku_id,
-		 s->id_and_rev == TEGRA210B01_REVISION_A01 ? " T210B01 A01" : " not T210B01",
+	snprintf(buf, len, "SKU %#x%s%s, CPU speedo %d/%d process %d (fuse rev %d, IDDQ %d)",
+		 s->sku_id, board_chip(s) ? "" : " not", board_chip_name,
 		 s->cpu_speedo_id, s->cpu_speedo_value, s->cpu_process_id, s->speedo_rev,
 		 s->cpu_iddq_value);
 }
@@ -803,15 +866,17 @@ static int platform_init(char *why, size_t len)
 	/* fuses: identity, speedo (vendored speedo-tegra210.c, as fuse-tegra30.c tegra30_fuse_init runs it) */
 	switch_car_fuse_readable();
 	init_revision();
-	if (tegra_sku_info.id_and_rev != TEGRA210B01_REVISION_A01)
-		return fail(why, len, -ENODEV, "not a T210B01 A01 (HIDREV %#x)", hidrev);
+	if (!board_chip(&tegra_sku_info))
+		return fail(why, len, -ENODEV, "not a%s (HIDREV %#x)", board_chip_name, hidrev);
 	tegra210_init_speedo_data(&tegra_sku_info);
 	if (tegra_sku_info.cpu_speedo_value <= 0 || tegra_sku_info.cpu_process_id < 0) {
 		return fail(why, len, -ENODEV, "CPU speedo not fused (value %d, process %d)",
 			    tegra_sku_info.cpu_speedo_value, tegra_sku_info.cpu_process_id);
 	}
+#if !SWITCH_BOARD_ICOSA
 	vdd_cpu.client.addr = (switch_mmio_read32(fuse, FUSE_ODM28_B01) & 1) ? MAX77812_PHASE211
 									     : MAX77812_PHASE31;
+#endif
 
 	/* L4T init table: dfll_soc and dfll_ref from PLL_P at 51 MHz, enabled for good, before the first I2C5 transfer
 	 * here (TRM 35.4). The table's reference is taken once; the module is brought up on every call, as an SC7 since the
@@ -827,7 +892,7 @@ static int platform_init(char *why, size_t len)
 	 * changed any state the next call does not set again. */
 	err = tdfll_platform_vout_read(&vout);
 	if (err) {
-		return fail(why, len, -EAGAIN, "MAX77812 at I2C5 %#x does not answer (TegraI2C %d)",
+		return fail(why, len, -EAGAIN, VDD_CPU_PMIC " at I2C5 %#x does not answer (TegraI2C %d)",
 			    vdd_cpu.client.addr, err);
 	}
 
@@ -891,6 +956,15 @@ int tdfll_platform_init(char *why, size_t len)
 	return err;
 }
 
+#if SWITCH_BOARD_ICOSA
+int tdfll_platform_sc7_arm(char *why, size_t len)
+{
+	/* The T210 has no BPMP firmware to read the DFLL block on the way into SC7. */
+	if (why && len)
+		snprintf(why, len, "T210: nothing to arm");
+	return 0;
+}
+#else
 /* bpmpfw_b01's cpu_pmic_ops_up() returns early whenever DFLL_CTRL == 0, leaving MAX77812 EN_M4 set
  * so VDD_CPU stays driven into VDD_CORE = 0 V in SC7. Arm OPEN_LOOP with I2C output inhibited and
  * the board's MAX77812 address / M4_VOUT so BPMP clears EN_M4 and writes PMC_SCRATCH201 for
@@ -930,7 +1004,7 @@ int tdfll_platform_sc7_arm(char *why, size_t len)
 	i2c_cfg = ((u32)addr << DFLL_I2C_CFG_SLAVE_ADDR_SHIFT_7BIT) | DFLL_I2C_CFG_SIZE_MASK |
 		  DFLL_I2C_CFG_ARB_ENABLE;
 	switch_mmio_write32(dfll, DFLL_I2C_CFG, i2c_cfg);
-	switch_mmio_write32(dfll, DFLL_I2C_VDD_REG_ADDR, MAX77812_M4_VOUT);
+	switch_mmio_write32(dfll, DFLL_I2C_VDD_REG_ADDR, VDD_CPU_VSEL);
 	(void)switch_mmio_read32(dfll, DFLL_I2C_CFG);
 	switch_mmio_write32(dfll, DFLL_CTRL, DFLL_CTRL_OPEN_LOOP);
 	ctrl = switch_mmio_read32(dfll, DFLL_CTRL);
@@ -940,7 +1014,7 @@ int tdfll_platform_sc7_arm(char *why, size_t len)
 	vdd_reg = switch_mmio_read32(dfll, DFLL_I2C_VDD_REG_ADDR);
 	if ((ctrl & 3u) != DFLL_CTRL_OPEN_LOOP || (out_cfg & DFLL_OUTPUT_CFG_I2C_ENABLE) ||
 	    ((i2c_cfg >> DFLL_I2C_CFG_SLAVE_ADDR_SHIFT_7BIT) & 0x7fu) != addr ||
-	    (vdd_reg & 0xffu) != MAX77812_M4_VOUT) {
+	    (vdd_reg & 0xffu) != VDD_CPU_VSEL) {
 		switch_mmio_write32(dfll, DFLL_CTRL, 0);
 		(void)switch_mmio_read32(dfll, DFLL_CTRL);
 		return fail(why, len, -EIO,
@@ -953,6 +1027,7 @@ int tdfll_platform_sc7_arm(char *why, size_t len)
 	}
 	return 0;
 }
+#endif
 
 void tdfll_platform_sc7_disarm(void)
 {

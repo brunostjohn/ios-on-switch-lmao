@@ -256,6 +256,21 @@ TEST(Gm20bNapll, CvbVoltageSelectionAdmits921_6MHzUnder800mVCeiling)
 		  0u);
 }
 
+TEST(Gm20bNapll, FixedFrequencyMarginTakesTheRowItsMarginedRateFits)
+{
+	uint32_t best = 0;
+	/* 768 MHz + 20 % = 921.6 MHz, which fits 800 mV on the B01 rows */
+	EXPECT_EQ(tgm_fixed_select_rate_khz(768000u, 800000, 20, b01RowKhz, b01RowNaUv, 1673, &best), 768000u);
+	EXPECT_EQ(best, 768000u);
+	/* 690 mV fits up to 844.8 MHz with no margin: 691.2 MHz + 20 % = 829.4 MHz (row 844.8) fits, 768 MHz does not */
+	EXPECT_EQ(tgm_fixed_select_rate_khz(921600u, 690000, 20, b01RowKhz, b01RowNaUv, 1673, &best), 691200u);
+	EXPECT_EQ(best, 691200u);
+	/* no margin: the same as the NA pick */
+	EXPECT_EQ(tgm_fixed_select_rate_khz(921600u, 690000, 0, b01RowKhz, b01RowNaUv, 1673, &best),
+		  tgm_napll_select_rate_khz(921600u, 690000, 0, b01RowKhz, b01RowNaUv, 1673, nullptr));
+	EXPECT_EQ(tgm_fixed_select_rate_khz(921600u, 800000, 20, b01RowKhz, b01RowNaUv, 0, &best), 0u);
+}
+
 TEST(Gm20bNapll, StartProgramsFusedC1To921_6MHzAndSuspendsCleanly)
 {
 	MockPll hw;

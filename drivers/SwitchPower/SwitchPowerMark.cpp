@@ -16,6 +16,7 @@
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include "../../diagnostics/switch/SwitchPowerTrail.h"
+#include "../SwitchSuspend/SwitchWake.h"
 #include "../../kits/SwitchMMIO/SwitchKernelContext.h"
 #include "SwitchMAX77620.h"
 #include "SwitchThermalRecord.h"
@@ -215,6 +216,11 @@ extern "C" void switch_pmic_mark_start(void)
         return;
     }
     switch_power_trail_durable(last, count, flags);
+#if DEVELOPMENT || DEBUG
+    // Also in Switch/power.log: the unified log has not reliably reached the card (1 December 2026).
+    switch_power_journal("SwitchPowerTrail: last boot's durable mark %#04x (count %u, flags %#x)", last < 0 ? 0 : last,
+                         count, flags);
+#endif
     gCall = thread_call_allocate_with_options(writerCall, nullptr, THREAD_CALL_PRIORITY_KERNEL_HIGH,
                                               THREAD_CALL_OPTIONS_ONCE);
     if (!gCall) {

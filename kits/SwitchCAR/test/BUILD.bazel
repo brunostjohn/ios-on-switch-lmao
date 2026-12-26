@@ -19,6 +19,7 @@ host_shims(
 host_library(
     name = "car",
     srcs = [
+        "//kits/SwitchBoard:SwitchBoard.h",
         "//kits/SwitchCAR:SwitchCAR.cpp",
         "//kits/SwitchCAR:SwitchCAR.h",
         "//kits/SwitchCAR:SwitchPMC.h",
@@ -58,6 +59,7 @@ host_test(
 host_library(
     name = "engine_clock",
     srcs = [
+        "//kits/SwitchBoard:SwitchBoard.h",
         "//kits/SwitchCAR:SwitchCAR.cpp",
         "//kits/SwitchCAR:SwitchCAR.h",
         "//kits/SwitchCAR:SwitchEngineClock.cpp",
@@ -102,6 +104,7 @@ host_shims(
 host_library(
     name = "owner_car",
     srcs = [
+        "//kits/SwitchBoard:SwitchBoard.h",
         "//kits/SwitchCAR:SwitchCAR.cpp",
         "//kits/SwitchCAR:SwitchCAR.h",
         "//kits/SwitchCAR:SwitchPMC.h",

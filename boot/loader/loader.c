@@ -280,7 +280,8 @@ void loader_after_transition(void)
     if (r[R_EL1_EL] != 4 || (r[R_EL1_SCTLR] & 0x1005) || (r[R_EL1_DAIF] & 0x3c0) != 0x3c0 ||
         r[R_EL1_CNTFRQ] != 19200000 || r[R_HCR_AFTER] != 0x80000000 || r[R_CNTHCTL_AFTER] != 3 || r[R_CNTVOFF_AFTER])
         refuse(0x301);
-#if LOAD_EMC_KHZ
+/* The T210 has no BPMP firmware to ask, and hekate's Minerva leaves its DRAM trained at 800 MHz (ERISTA.md). */
+#if LOAD_EMC_KHZ && !SWITCH_BOARD_ICOSA
     {
         /* DRAM from hekate's 204 MHz to the kernel's EMC rate (emc.h) first: every check below reads RAM
          * uncached, one access at a time, and runs that much faster. It needs none of them (it touches only BPMP

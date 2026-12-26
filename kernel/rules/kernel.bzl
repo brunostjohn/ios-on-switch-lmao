@@ -142,6 +142,11 @@ _HEADER_TELEMETRY = {
     "kits/SwitchEngineGate": ("io",),
 }
 
+_BOARD_FLAGS = {
+    "//bazel:board_icosa": ["-DSWITCH_BOARD_ICOSA=1"],
+    "//conditions:default": [],
+}
+
 def _telemetry_selects(own, hdr_deps):
     cats = {}
     for cat in _PACKAGE_TELEMETRY.get(own, ()):
@@ -332,8 +337,8 @@ def kernel_driver(
                 name = lib,
                 srcs = group,
                 hdrs = hdrs,
-                cxxopts = _expand(cxx_flags + extra) + select(_DIAGNOSTICS_OFF_FLAGS) + group_telemetry,
-                conlyopts = _expand(c_copts + extra) + select(_DIAGNOSTICS_OFF_FLAGS) + group_telemetry,
+                cxxopts = _expand(cxx_flags + extra) + select(_DIAGNOSTICS_OFF_FLAGS) + select(_BOARD_FLAGS) + group_telemetry,
+                conlyopts = _expand(c_copts + extra) + select(_DIAGNOSTICS_OFF_FLAGS) + select(_BOARD_FLAGS) + group_telemetry,
                 features = lib_features,
                 deps = header_deps + _generated(flags),
                 toolchains = [KERNEL_SDK],

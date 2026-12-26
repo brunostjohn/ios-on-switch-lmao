@@ -1,0 +1,39 @@
+// Excerpt of CTCaer/switch-l4t-kernel-4.9 2d0059fd drivers/soc/tegra/tegra210-dvfs.c (GPL-2.0), verbatim: the
+// table the Switch v1's GPU takes (CONFIG_TEGRA_USE_NA_GPCPLL=y) and its gpu_cvb_dvfs_table row (speedo ID 3).
+// //drivers/TegraGM20B/test:icosa_gpu_table_test reads rail_icosa.c's copy against it.
+
+#define NA_FREQ_CVB_TABLE	\
+	.freqs_mult = KHZ,	\
+	.speedo_scale = 100,	\
+	.thermal_scale = 10,	\
+	.voltage_scale = 1000,	\
+	.cvb_table = {		\
+		/* f	   dfll pll:    c0,       c1,       c2,       c3,       c4,       c5 */    \
+		{   76800, { }, {   814294,     8144,     -940,      808,   -21583,      226 }, }, \
+		{  153600, { }, {   856185,     8144,     -940,      808,   -21583,      226 }, }, \
+		{  230400, { }, {   898077,     8144,     -940,      808,   -21583,      226 }, }, \
+		{  307200, { }, {   939968,     8144,     -940,      808,   -21583,      226 }, }, \
+		{  384000, { }, {   981860,     8144,     -940,      808,   -21583,      226 }, }, \
+		{  460800, { }, {  1023751,     8144,     -940,      808,   -21583,      226 }, }, \
+		{  537600, { }, {  1065642,     8144,     -940,      808,   -21583,      226 }, }, \
+		{  614400, { }, {  1107534,     8144,     -940,      808,   -21583,      226 }, }, \
+		{  691200, { }, {  1149425,     8144,     -940,      808,   -21583,      226 }, }, \
+		{  768000, { }, {  1191317,     8144,     -940,      808,   -21583,      226 }, }, \
+		{  844800, { }, {  1233208,     8144,     -940,      808,   -21583,      226 }, }, \
+		{  921600, { }, {  1275100,     8144,     -940,      808,   -21583,      226 }, }, \
+		{  998400, { }, {  1316991,     8144,     -940,      808,   -21583,      226 }, }, \
+		{ 0,	   { }, { }, }, \
+	}
+
+	{
+		.speedo_id = 3,
+		.process_id = -1,
+		.pll_min_millivolts = 810,
+		.max_mv = 1150,
+		.max_freq = 921600,
+#ifdef CONFIG_TEGRA_USE_NA_GPCPLL
+		NA_FREQ_CVB_TABLE,
+#else
+		FIXED_FREQ_CVB_TABLE,
+#endif
+	},

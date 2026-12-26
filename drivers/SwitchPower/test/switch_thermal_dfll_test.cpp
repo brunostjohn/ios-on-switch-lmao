@@ -280,12 +280,12 @@ TEST_F(ThermalDfll, ARefusedRateFailsThatRequestAloneWithOneLine)
 }
 
 // SwitchThermal.cpp's own steps: nothing settles the CPU for the boot but shutting down, a CVB that rules every rung
-// out, and the perfSteps test stop; no DFLL failure leaves the DFLL mode or waits.
+// out, the perfSteps test stop, and a Switch v1 the DFLL does not fit (it has no ladder); no DFLL failure leaves the DFLL mode or waits.
 TEST(ThermalDfllSource, SwitchThermalFailsOneStepAndNeverLatches)
 {
     const std::string source = switch_ios::test::SourceText("../SwitchThermal.cpp");
     const std::regex settled(R"(perfSettled = true;)");
-    EXPECT_EQ(std::distance(std::sregex_iterator(source.begin(), source.end(), settled), std::sregex_iterator()), 3);
+    EXPECT_EQ(std::distance(std::sregex_iterator(source.begin(), source.end(), settled), std::sregex_iterator()), 4);
     const std::string down = switch_ios::test::Body(source, "void SwitchThermal::restoreCpu(");
     EXPECT_NE(down.find("if (down == CpuDown::ForGood)\n        perfSettled = true;"), std::string::npos);
     EXPECT_EQ(down.find("dfllMode ="), std::string::npos);

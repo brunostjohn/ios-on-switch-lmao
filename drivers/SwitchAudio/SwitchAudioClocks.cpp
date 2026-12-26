@@ -69,7 +69,11 @@ void SwitchAudio::startPlla(const switch_audio_clock *clock)
     if (!running) {
         switch_car_rmw(PLLA_OUT, 3u, 0);
         switch_car_write(PLLA_BASE, (base & ~PLL_ENABLE) | PLLA_IDDQ);
+#if SWITCH_BOARD_ICOSA
+        switch_car_write(PLLA_MISC0, PLLA_MISC0_T210_DEFAULT);
+#else
         switch_car_write(PLLA_MISC0, PLLA_LOCK_ENABLE);
+#endif
         switch_car_write(PLLA_MISC2, 0);
         switch_car_rmw(PLLA_BASE, PLL_BYPASS | PLLA_MNP_MASK, mnp);
         // Full 32-bit write clears stale bootloader setup bits in upper 16 bits of PLLA_MISC1.

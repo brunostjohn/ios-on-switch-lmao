@@ -30,11 +30,31 @@ def sign_file(path: Path, identifier: str | None = None, entitlements: Path | No
         args += ['--identifier', identifier]
     if entitlements:
         args += ['--entitlements', str(entitlements)]
-    subprocess.run([*args, str(path)], check=True, capture_output=True)
+    run([*args, str(path)])
+
+
+def run(command: list[str]) -> None:
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode:
+        raise SystemExit(f'{command[0]} failed on {command[-1]} ({result.returncode}):\n{result.stderr.strip()}')
+
+
+def copy_bundle(source: Path, destination: Path) -> None:
+    """The bundle's own relative links stay links; absolute ones (a sandbox's inputs) become the files they name."""
+    shutil.copytree(source, destination, symlinks=True)
+    for path in sorted(destination.rglob('*'), key=lambda p: len(p.parts)):
+        if not path.is_symlink() or not Path(path.readlink()).is_absolute():
+            continue
+        target = path.resolve(strict=True)
+        path.unlink()
+        if target.is_dir():
+            copy_bundle(target, path)
+        else:
+            shutil.copy(target, path)  # not copy2: codesign refuses a bundle carrying extended attributes
 
 
 def sign_bundle(source: Path, destination: Path, entitlements: Path) -> Path:
-    shutil.copytree(source, destination, symlinks=True)
+    copy_bundle(source, destination)
     for path in [destination, *destination.rglob('*')]:
         if not path.is_symlink():
             path.chmod(path.stat().st_mode | 0o200)
@@ -60,9 +80,7 @@ def sign_bundle(source: Path, destination: Path, entitlements: Path) -> Path:
     info = plistlib.loads((destination / 'Info.plist').read_bytes())
     data = (destination / info['CFBundleExecutable']).read_bytes()
     check_signature(data, macho.macho(data), info['CFBundleIdentifier'])
-    subprocess.run(
-        ['/usr/bin/codesign', '--verify', '--deep', '--strict', str(destination)], check=True, capture_output=True
-    )
+    run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(destination)])
     return destination
 
 
@@ -94,7 +112,7 @@ def _sign_one(
         target.write_bytes(thin)
         merged = merged_entitlements(target, added, entitlements_path) if added else None
         sign_file(target, entitlements=merged)
-        subprocess.run(['/usr/bin/codesign', '--verify', '--strict', str(target)], check=True, capture_output=True)
+        run(['/usr/bin/codesign', '--verify', '--strict', str(target)])
         updated = target.read_bytes()
     finally:
         target.unlink(missing_ok=True)

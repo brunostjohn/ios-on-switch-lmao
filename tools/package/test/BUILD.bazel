@@ -6,6 +6,14 @@ load("//bazel/lint:defs.bzl", "lint_files")
 
 lint_files()
 
+# dtimg.py's table walk and DTB checks on a synthetic image.
+py_test(
+    name = "dtimg_test",
+    size = "small",
+    srcs = ["dtimg_test.py"],
+    deps = ["//tools/package:dtimg"],
+)
+
 # native_xnu_layout.py (the kernel window's Mach-O segment layout) against independently encoded binary fixtures.
 py_test(
     name = "native_xnu_layout_test",

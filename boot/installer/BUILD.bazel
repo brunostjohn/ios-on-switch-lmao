@@ -64,6 +64,7 @@ hekate_payload(
         "bootfiles.c",
         "card.c",
         "catalog.c",
+        "hekate.c",
         "images.c",
         "main.c",
         "manifest.c",

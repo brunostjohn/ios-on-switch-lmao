@@ -46,6 +46,15 @@
 // A power-off or restart that does not happen panics with one line, the panel lit again first so that it is seen: a
 // console left dark and running would pass for off and drain the battery.
 //
+// Switch v1 (Icosa): Shut Down ends at hekate's menu, not power-off (boot-arg switch-halt-off keeps the power-off).
+// hekate's L4T launch parks a copy of itself at R2P_PAYLOAD_BASE (0xFFE40000) on the T210 and hands it to bl31, and
+// switchroot ATF's tegra_soc_prepare_system_reset() runs r2p_reboot_to_payload() for any PSCI SYSTEM_RESET unless
+// PMC_SCRATCH0 asks for RCM (plat/nvidia/tegra/soc/t210/plat_psci_handlers.c, plat_sip_calls.c): hekate copied to
+// IRAM with the boot configuration TEGRA_SIP_R2P_SET_CFG left (zeroes here: no autoboot, so hekate shows its menu), a
+// warm reset, the boot ROM's SDRAM init patched to jump to it. That is how L4T Linux and Android go back to hekate on an
+// unpatched v1. Should SYSTEM_RESET
+// return, the PMIC power-off below runs.
+//
 // Panics keep their screen: PE_halt_restart is also handed the panic callouts and, from halt_all_cpus(TRUE) at the
 // end of a panic, kPERestartCPU; with a panic in progress it returns -1 and XNU spins with the panic on the display,
 // as it did with PE_halt_restart unset (SwitchPanicSave.c decides about a reset there).
@@ -75,11 +84,13 @@
 #include "../../diagnostics/switch/SwitchPowerTrail.h"
 #include "../../kernel/switch/include/switch/heartbeat.h"
 #include "../../kernel/switch/include/switch/idle.h"
+#include "../../kits/SwitchBoard/SwitchBoard.h"
 #include "../../kits/SwitchTime/SwitchTime.h"
 #include "../SwitchBrightness/TegraPanel.h"
 #include "../TegraBPMP/TegraBPMP.h"
 #include "../TegraI2C/TegraI2C.h"
 #include "SwitchClocks.h"
+#include "SwitchMax77621.h"
 #include "SwitchEMC.h"
 #include "SwitchEMCGovernor.h"
 #include "SwitchMAX77620.h"
@@ -87,6 +98,7 @@
 #include "SwitchPmicSleep.h"
 #include "SwitchPower.h"
 #include "SwitchRtcWake.h"
+#include "../SwitchSuspend/SwitchWake.h"
 #include "../../kits/SwitchMMIO/SwitchKernelContext.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 
@@ -163,6 +175,20 @@ int moduleClockOn()
                "SwitchPMIC: Wi-Fi/Bluetooth 32 kHz clock on (CNFG1_32K %#04x -> %#04x, AME_GPIO %#04x -> %#04x)", cnfg,
                cnfgOn, ame, ameOn);
     }
+#if SWITCH_BOARD_ICOSA && (DEVELOPMENT || DEBUG)
+    // Every MAX77620 register as this boot found them (0x00..0x5f; only the 32 kHz bits above are ours by now), for a diff
+    // against switchroot Linux's i2cdump: the v1's Wi-Fi came up after a Linux session but not from a cold boot after
+    // iOS (2 December). Logged every boot to power.log.
+    for (uint8_t row = 0; row < 0x60; row += 0x10) {
+        uint8_t v[16] = {};
+        for (uint8_t i = 0; i < 16; ++i)
+            (void)readByte(kPmic, static_cast<uint8_t>(row + i), &v[i]);
+        switch_power_journal("SwitchPMIC: at boot %02x: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x "
+                             "%02x %02x %02x",
+                             row, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13],
+                             v[14], v[15]);
+    }
+#endif
     return err;
 }
 
@@ -377,6 +403,13 @@ int haltRestart(unsigned int type)
     if ((type != kPEHaltCPU && type != kPERestartCPU) || panic_active())
         return -1;
     const bool restart = type == kPERestartCPU;
+#if SWITCH_BOARD_ICOSA
+    unsigned haltOff = 0;
+    const bool toHekate =
+        !restart && (!PE_parse_boot_argn("switch-halt-off", &haltOff, sizeof(haltOff)) || haltOff == 0u);
+#else
+    const bool toHekate = false;
+#endif
     switch_heartbeat_hold(SWITCH_HEARTBEAT_HOLD_POWER);
     switch_idle_set_c7_paused(true);
     switch_power_trail("PE_halt_restart(%u)", type);
@@ -389,7 +422,7 @@ int haltRestart(unsigned int type)
         switch_power_trail_mark(SWITCH_MARK_HALT_PLATFORM);
         switch_power_trail_mark_flush();
         switch_shutdown_paging_off();
-        dark = switch_shutdown_devices(restart);
+        dark = switch_shutdown_devices(restart);  // its restart flag is unused: the same steps either way
         switch_thermal_cpu_quiesce();  // fallback if SwitchThermal was not already shut down above
         switch_power_trail_mark(SWITCH_MARK_HALT_CPU);
         switch_power_trail_mark_flush();
@@ -399,6 +432,11 @@ int haltRestart(unsigned int type)
 #if DEVELOPMENT || DEBUG
         switch_pmic_mark_suspend();
 #endif
+    }
+    if (toHekate) {
+        switch_power_trail("Shut Down to hekate: PSCI SYSTEM_RESET (ATF reboot to payload)");
+        psciSystemReset();
+        switch_power_trail("SYSTEM_RESET returned: powering off");
     }
     const int err = pmicSoftReset(restart);
     switch_power_trail("MAX77620 soft reset written: %d", err);
@@ -826,10 +864,22 @@ void reportClocks(const char *when)
     char cpuRate[16];
     char pllRate[16];
     char emcRate[16];
-    char rail[48];
+    char rail[256];
     formatMHz(cpuRate, sizeof(cpuRate), cpu.kHz);
     formatMHz(pllRate, sizeof(pllRate), pllKHz(cpu.pllx, ref, 8, false));
     formatMHz(emcRate, sizeof(emcRate), emc.kHz);
+#if SWITCH_BOARD_ICOSA
+    char cpuRail[124];
+    char gpuRail[124];
+    if (tegra_i2c_init(switch_max77621::kBus) == 0) {
+        switch_max77621::describe(tegra_i2c_read, cpuRail, sizeof(cpuRail), "VDD_CPU", switch_max77621::kCpuAddress);
+        switch_max77621::describe(tegra_i2c_read, gpuRail, sizeof(gpuRail), "VDD_GPU", switch_max77621::kGpuAddress);
+    } else {
+        snprintf(cpuRail, sizeof(cpuRail), "VDD_CPU unreadable (I2C5 not up)");
+        gpuRail[0] = 0;
+    }
+    snprintf(rail, sizeof(rail), "%s; %s", cpuRail, gpuRail);
+#else
     uint8_t address = 0;
     uint8_t vout = 0;
     const int err = readCpuRail(&address, &vout);
@@ -838,6 +888,7 @@ void reportClocks(const char *when)
     } else {
         snprintf(rail, sizeof(rail), "VDD_CPU %u mV (MAX77812 0x%02x)", voutMilliVolts(vout), address);
     }
+#endif
     IOLog("SwitchClocks %s: CPU %s from %s (CCLK %#x; PLLX %s = %u.%u x %u / %u / %u), %s; EMC %s from %s"
           " (CLK_SOURCE_EMC %#x)\n",
           when, cpuRate, cpuSourceName(cpu.source), cpu.policy, pllRate, ref / 1000, ref % 1000 / 100,
@@ -1261,6 +1312,19 @@ extern "C" int switch_pmic_start(void)
     }
     (void)switch_monotonic_clock_start(rtcSecs, rtcStamp);
 
+#if SWITCH_BOARD_ICOSA
+    // No BPMP firmware on the T210 (tegra_bpmp_emc_* answer -ENODEV without touching it). With boot-arg
+    // switch-emc-khz, SwitchEMC starts on its fixed-rate path (SwitchEMCFixed.h), which first moves the EMC to that
+    // row of hekate's trained table (SwitchEMCMinerva.h); without it the DRAM stays where hekate's Minerva left it and
+    // SwitchEMC does not run (ERISTA.md, phase 7).
+    {
+        unsigned emcKhz = 0;
+        if (PE_parse_boot_argn("switch-emc-khz", &emcKhz, sizeof(emcKhz)) && emcKhz)
+            switch_emc_start();
+        else
+            IOLog("SwitchEMC: T210, EMC left at hekate's rate\n");
+    }
+#else
     {
         char line[256];
         unsigned targetKhz = SWITCH_EMC_STOCK_MAX_KHZ;
@@ -1290,6 +1354,7 @@ extern "C" int switch_pmic_start(void)
             switch_emc_start();
         }
     }
+#endif
     if (switch_thermal_start())
         IOLog("SwitchPMIC: SwitchThermal did not start, the board thread retries\n");
     return err ? -1 : 0;

@@ -9,6 +9,7 @@
 #include "bootfiles.h"
 #include "card.h"
 #include "catalog.h"
+#include "hekate.h"
 #include "images.h"
 #include "manifest.h"
 #include "source.h"
@@ -270,6 +271,32 @@ static int install_boot_files(struct switch_boot_io *io, uint8_t *buffer)
     return failed;
 }
 
+// A boot file that failed its check, chunk by chunk: whether the read failed, whether the SE hash matches, its first
+// bytes and the hash of its first 64 KiB, so a bad read and a bad hash look different on screen.
+static void explain_boot_check(const struct switch_image_boot *boot, struct source *s, uint8_t *buffer)
+{
+    uint32_t chunk = boot->first_hash;
+    for (uint64_t at = 0; at < boot->bytes; chunk++) {
+        uint64_t left = boot->bytes - at;
+        uint32_t n = left < SWITCH_IMAGE_HASH_CHUNK ? (uint32_t)left : SWITCH_IMAGE_HASH_CHUNK;
+        if (read_stream(s, boot->offset + at, buffer, n)) {
+            say(UI_RED, "chunk %u at 0x%x: read failed", chunk - boot->first_hash, (uint32_t)at);
+            return;
+        }
+        uint8_t whole[SE_SHA_256_SIZE] __attribute__((aligned(4))), head[SE_SHA_256_SIZE] __attribute__((aligned(4)));
+        const int hashed = !se_sha_hash_256_oneshot(whole, buffer, n);
+        const int matches = hashed && !memcmp(whole, image->hashes + (size_t)chunk * SWITCH_IMAGE_HASH_BYTES,
+                                              SWITCH_IMAGE_HASH_BYTES);
+        (void)se_sha_hash_256_oneshot(head, buffer, n < 0x10000 ? n : 0x10000);
+        ui_textf(MARGIN, line_y, 2, matches ? UI_WHITE : UI_RED,
+                 "c%u %s d:%02x%02x%02x%02x%02x%02x%02x%02x h:%02x%02x%02x%02x",
+                 chunk - boot->first_hash, !hashed ? "SE error" : matches ? "ok" : "hash differs", buffer[0], buffer[1],
+                 buffer[2], buffer[3], buffer[4], buffer[5], buffer[6], buffer[7], head[0], head[1], head[2], head[3]);
+        line_y += 30;
+        at += n;
+    }
+}
+
 static void install(const struct switch_target *t)
 {
     uint8_t *buffer = malloc(SWITCH_IMAGE_HASH_CHUNK), *zeros = calloc(1, ZERO_BYTES);
@@ -284,6 +311,7 @@ static void install(const struct switch_target *t)
     if (bad) {
         screen("Damaged install image");
         say(UI_WHITE, "%s does not match its manifest.", image->boot[bad - 1].name);
+        explain_boot_check(&image->boot[bad - 1], &s, buffer);
         say(UI_GREY, "Nothing was written. Copy the image from");
         say(UI_GREY, "your Mac onto the card again.");
         return;
@@ -432,11 +460,14 @@ void ipl_main(void)
     bpmp_clk_rate_set(hw_get_chip_id() == GP_HIDREV_MAJOR_T210B01 ? BPMP_CLK_DEFAULT_BOOST : BPMP_CLK_LOWER_BOOST);
     run();
     line_y += 40;
-    say(UI_WHITE, "Press POWER to restart.");
+    say(UI_WHITE, "Press POWER to return to hekate.");
     while (!(press() & BTN_POWER)) {
     }
+    hekate_return();
     sd_end();
-    power_set_state(REBOOT_BYPASS_FUSES);
+    // No hekate on the card to start: an unpatched T210 reaches it again only through RCM, where a plain reboot would
+    // start Horizon.
+    power_set_state(hw_get_chip_id() == GP_HIDREV_MAJOR_T210B01 ? REBOOT_BYPASS_FUSES : REBOOT_RCM);
     while (1) {
         bpmp_halt();
     }

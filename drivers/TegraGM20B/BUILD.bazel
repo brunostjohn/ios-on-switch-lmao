@@ -83,6 +83,7 @@ kernel_driver(
         "shim/stubs.c",
         "shim/nvif_nvkm.c",
         "platform.c",
+        "rail_icosa.c",
         "gpu_bringup.c",
         "gpu_anchor.c",
         "gpu_clock.c",

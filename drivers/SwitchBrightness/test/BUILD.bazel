@@ -6,6 +6,7 @@
 #                    reads from SwitchHIDDevice.cpp and SwitchBacklight.cpp, SwitchBacklight::start's publishing order
 #   panel_steps_test TegraPanelSteps.h: a DCS command's frame-end and step-timer order, its deferrals and its settle times
 #   panel_filter_source_test  TegraPanel.cpp's frame-end step in the DC A filter: no lock, sleep, log, allocation or RMW
+#   panel_pwm_test   TegraPanelPwm.h: the Switch v1 backlight's level, duty and PWM_CSR_0 against hekate's encoding
 #
 #   bazel test //drivers/SwitchBrightness/test:all
 load("//bazel/lint:defs.bzl", "lint_files")
@@ -99,4 +100,12 @@ host_test(
     name = "panel_filter_source_test",
     srcs = ["panel_filter_source_test.cpp"],
     data = ["//drivers/SwitchBrightness:TegraPanel.cpp"],
+)
+
+host_test(
+    name = "panel_pwm_test",
+    srcs = [
+        "panel_pwm_test.cpp",
+        "//drivers/SwitchBrightness:TegraPanelPwm.h",
+    ],
 )

@@ -170,6 +170,14 @@ py_library(
     ],
 )
 
+# One DTB out of switchroot's nx-plat.dtimg, for bazel/pinned/firmware (ERISTA.md):
+#   bazel run //tools/package:dtimg -- list <nx-plat.dtimg>
+#   bazel run //tools/package:dtimg -- extract <nx-plat.dtimg> <index> <out.dtb>
+py_binary(
+    name = "dtimg",
+    srcs = ["dtimg.py"],
+)
+
 py_binary(
     name = "bl33",
     srcs = ["bl33.py"],

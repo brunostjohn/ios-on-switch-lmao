@@ -46,6 +46,7 @@ kernel_driver(
     ],
     hdr_deps = [
         "drivers/TegraSE",
+        "kits/SwitchBoard",
         "kits/SwitchCAR",
         "kits/SwitchDMA",
         "kits/SwitchMMIO",

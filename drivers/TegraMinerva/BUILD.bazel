@@ -1,0 +1,51 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//kernel/rules:kernel.bzl", "kernel_driver", "kernel_headers")
+
+package(default_visibility = ["//visibility:public"])
+
+# hekate/ is hekate's Minerva cell, vendored (hekate/README.md).
+lint_files(exclude = ["**/hekate/**"])
+
+exports_files(glob(
+    ["**"],
+    exclude = ["BUILD.bazel"],
+))
+
+filegroup(
+    name = "all_files",
+    srcs = glob(
+        ["**"],
+        exclude = ["BUILD.bazel"],
+    ),
+)
+
+# This package's headers (kernel_headers): what other drivers' hdr_deps name.
+kernel_headers()
+
+# TegraMinerva: the Switch v1's DRAM clock (TegraMinerva.h), hekate's Minerva cell run on the CPU. The cell is
+# hekate's code, built as hekate builds it: no warnings asked of it (-w), its own types (hekate/types.h).
+kernel_driver(
+    name = "TegraMinerva",
+    srcs = [
+        "hekate/sys_sdrammtc.c",
+        "TegraMinervaCell.c",
+        "TegraMinerva.cpp",
+    ],
+    c_copts = [
+        "-mgeneral-regs-only",
+        "-mstrict-align",
+        "-fno-stack-protector",
+        "-std=gnu11",
+        "-w",
+        "-I",
+        "{tree}/drivers/TegraMinerva/shim/include",
+        "-I",
+        "{tree}/drivers/TegraMinerva/hekate",
+    ],
+    c_recipe = ":freestanding_c",
+    hdr_deps = [
+        "drivers/TegraI2C",
+        "kits/SwitchMMIO",
+    ],
+    object_names = "path",
+)

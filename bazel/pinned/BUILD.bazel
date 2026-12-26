@@ -16,6 +16,11 @@
 #   firmware/bl31.bin, bl33.bin, oled-sku3.dtb
 #       switchroot's ATF and U-Boot (Ubuntu Noble 5.1.2 entry; U-Boot 2024.NX02 @ 722e2b86) and the OLED device tree
 #       (nx-plat.dtimg entry 3), as the boot entry chains them.
+#   firmware/icosa-sku0.dtb
+#       The Switch v1's device tree for --config=icosa (//tools/package:dtimg, ERISTA.md): nx-plat.dtimg entry 0
+#       (ODIN rev 0) of a later switchroot Noble build (DTB built 4 May 2026) with the same bl31.bin and bl33.bin.
+#       Its FRIG entry differs from oled-sku3.dtb only in the IMU mount matrices and DC out-rotation, which nothing
+#       here reads.
 #   firmware/exporter.uimg
 #       The RAM metadata exporter (bazel run //boot:firmware_export rebuilds it).
 #   firmware/BCM4356A3.hcd

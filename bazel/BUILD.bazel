@@ -33,6 +33,30 @@ config_setting(
     flag_values = {":profile": "release"},
 )
 
+# The console the build is for (--config=icosa in .bazelrc sets it):
+#   aula   (default) Switch OLED, T210B01
+#   icosa  Switch v1 (HAC-001, unpatched), T210; ERISTA.md has what works there
+# Drivers see SWITCH_BOARD_ICOSA (kits/SwitchBoard), the loader the same; aula adds no flag, so its outputs are unchanged.
+string_flag(
+    name = "board",
+    build_setting_default = "aula",
+    scope = "target",
+    values = [
+        "aula",
+        "icosa",
+    ],
+)
+
+config_setting(
+    name = "board_aula",
+    flag_values = {":board": "aula"},
+)
+
+config_setting(
+    name = "board_icosa",
+    flag_values = {":board": "icosa"},
+)
+
 # --//bazel:diagnostics=false compiles our debug-only code out (SWITCH_DEBUG=0 in user space, no DEVELOPMENT in kernel
 # drivers) and changes nothing else: the profile's optimisation and XNU's DEVELOPMENT recipes and SDK stay. A compile
 # check of the release shape of our code, not a build to run: no kernel archive takes such drivers (kernel/rules).

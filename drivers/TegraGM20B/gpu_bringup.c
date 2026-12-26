@@ -145,8 +145,7 @@ static int m1(char *line, unsigned int len)
 		scnprintf(line, len, "M1 FAIL map CAR/PMC/FUSE/MC %d", ret);
 		return ret;
 	}
-	/* T210B01 fuses the GPU speedo value in CPU_SPEEDO_2 (L4T speedo-tegra210.c:286-294) */
-	tegra_sku_info.gpu_speedo_value = (int)tegra_gm20b_fuse_read(0x030);
+	tegra_sku_info.gpu_speedo_value = tegra_gm20b_gpu_speedo();
 	tegra_sku_info.gpu_speedo_id = 0;
 	nvxnu_step("tegra-gm20b: M1 step: CAR/PMC/FUSE/MC mapped, GPU speedo %d; pool\n",
 		   tegra_sku_info.gpu_speedo_value);

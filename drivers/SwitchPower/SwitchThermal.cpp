@@ -168,10 +168,12 @@
 #include "SwitchEMCGovernor.h"
 #include "SwitchPowerStats.h"
 #include "SwitchMAX77620.h"
+#include "SwitchMax77621.h"
 #include "SwitchSocTherm.h"
 #include "SwitchThermalCurve.h"
 #include "SwitchThermalLimits.h"
 #include <os/log.h>
+#include "../../kits/SwitchBoard/SwitchBoard.h"
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchCAR/SwitchPMC.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
@@ -314,7 +316,11 @@ using switch_thermal::window;
 constexpr unsigned kPerfMilliVolts = 1120;  // L4T's T210B01 CPU max_millivolts
 constexpr uint8_t kPerfVout = (kPerfMilliVolts - 250) / 5;
 constexpr unsigned kPllMarginPct = 20;  // over the per-chip DFLL CVB voltage, for a fixed clock
+#if SWITCH_BOARD_ICOSA
+constexpr int kPerfTripMilliC = 66000;  // TEGRA210_DFLL_THERMAL_CAP_0 (the T210's, icosa-sku0.dtb dfll-cap-trip0)
+#else
 constexpr int kPerfTripMilliC = 64000;
+#endif
 constexpr int kPerfHysteresisMilliC = 1000;               // L4T dfll-cap-trip0 hysteresis = <1000>
 constexpr uint32_t kPerfHoldMS = 5000;                    // shortest time from a drop to the next raise
 constexpr uint32_t kRailSettleMS = 1;                     // 520 mV at the slowest MAX77812 slew, 1.25 mV/us, is 416 us
@@ -345,16 +351,28 @@ constexpr uint32_t FUSE_CACHE = 0x100, FUSE_SKU_INFO = 0x010, FUSE_CPU_SPEEDO_0 
 constexpr unsigned kB01ProcessSpeedo = 1650;  // speedo-tegra210.c:52
 
 // MAX77812 (L4T max77812-regulator.c:28-101).
-constexpr uint8_t kMax77812Version = 0x14, kMax77812M4Cfg = 0x32, kMax77812GlbCfg2 = 0x34;
-constexpr uint8_t kPeakCurrentMask = 0x70, kPeakCurrent7200mA = 7u << 4, kVersionEs2 = 4;
+constexpr uint8_t kMax77812M4Cfg = 0x32;
+constexpr uint8_t kPeakCurrentMask = 0x70, kPeakCurrent7200mA = 7u << 4;
+#if !SWITCH_BOARD_ICOSA
+constexpr uint8_t kMax77812Version = 0x14, kMax77812GlbCfg2 = 0x34, kVersionEs2 = 4;
+#endif
 
 // DFLL mode: the 1785 MHz CVB row (an exact multiple of the DFLL's 25.5 MHz step) and L4T's
 // T210B01 thermal boundaries for the DFLL's floor and cap indices (dt-bindings/thermal/tegra210b01-trips.h
 // TEGRA210B01_DFLL_THERMAL_FLOOR_0 / _CAP_0 / _CAP_1; 1 C hysteresis as the DT trips), read here on the TMP451's remote
 // diode.
+#if SWITCH_BOARD_ICOSA
+// The Switch v1 enters at its cap (TegraDFLL.h) and takes L4T's T210 boundaries (dt-bindings/thermal/
+// tegra210-dfll-trips.h FLOOR_0 / CAP_0 / CAP_1, the trips of icosa-sku0.dtb's CPU-therm zone).
+constexpr unsigned long kDfllRateHz = TEGRA_DFLL_CPU_MAX_HZ;
+constexpr int kDiodeFloorWarmMilliC = 15000, kDiodeCap1MilliC = 66000, kDiodeCap2MilliC = 86000;
+constexpr const char *kDfllCap1Name = "1170 mV", *kDfllCap2Name = "1132 mV";
+#else
 constexpr unsigned long kDfllRateHz = 1785000000UL;
-static_assert(kDfllRateHz <= TEGRA_DFLL_CPU_MAX_HZ, "a DFLL rate");
 constexpr int kDiodeFloorWarmMilliC = 20000, kDiodeCap1MilliC = 64000, kDiodeCap2MilliC = 84000;
+constexpr const char *kDfllCap1Name = "1060 mV", *kDfllCap2Name = "1010 mV";
+#endif
+static_assert(kDfllRateHz <= TEGRA_DFLL_CPU_MAX_HZ, "a DFLL rate");
 constexpr int kDiodeBoundaries[] = {kDiodeFloorWarmMilliC, kDiodeCap1MilliC, kDiodeCap2MilliC};
 
 volatile uint8_t *mapThermalMmio(volatile uint8_t **cache, uint64_t pa, size_t size)
@@ -855,9 +873,91 @@ bool SwitchThermal::armAlert(int soc, int pcb)
     return true;
 }
 
+// The Switch v1 has no way to pull the unified log off it yet: its CPU raise outcomes also go to power.log.
+#if SWITCH_BOARD_ICOSA
+#define perfJournal(...) switch_power_journal(__VA_ARGS__)
+#else
+#define perfJournal(...) ((void)0)
+#endif
+
+#if SWITCH_BOARD_ICOSA
+namespace {
+// CONTROL1 as hekate's HOS configuration leaves it (bdk/power/max7762x.h MAX77621_CPU_CTRL1_HOS_DEFAULT): remote
+// sense, NFSR, active discharge, 12 mV/us.
+constexpr uint8_t kMax77621Control1 = 0xb0;
+// L4T's speedo ID 3 rows (clk-tegra124-dfll-fcpu.c CPU_CVB_TABLE_ODN): min_millivolts, max_millivolts.
+constexpr unsigned kOdnMinMicroVolts = 825000, kOdnMaxMicroVolts = 1257000;
+
+// VDD_CPU's MAX77621 as the DFLL will find it: output on, CONTROL1 as above, its VOUT_DVS code (the register the
+// DFLL writes, TegraDFLL platform.c) inside the ODN range. 0, else an I2C error or -1, with `why` set.
+int readT210CpuRail(uint8_t *keptVout, const char **why)
+{
+    namespace rail = switch_max77621;
+    rail::Rail r{};
+    int err = tegra_i2c_init(rail::kBus);
+    if (!err)
+        err = rail::readRail(tegra_i2c_read, rail::kCpuAddress, &r);
+    if (err) {
+        *why = "VDD_CPU (MAX77621 0x1b) does not answer on I2C5";
+        return err;
+    }
+    if (!(r.vout & rail::kEnable)) {
+        *why = "VDD_CPU's MAX77621 output is off";
+        return -1;
+    }
+    if (r.control1 != kMax77621Control1) {
+        *why = "VDD_CPU's MAX77621 CONTROL1 is not L4T's 0xb0";
+        return -1;
+    }
+    const unsigned uv = rail::microVolts(r.voutDvs);
+    if (uv < kOdnMinMicroVolts || uv > kOdnMaxMicroVolts) {
+        *why = "VDD_CPU is outside L4T's 825..1257 mV for this chip";
+        return -1;
+    }
+    *keptVout = r.voutDvs;
+    return 0;
+}
+}  // namespace
+#endif
+
+#if SWITCH_BOARD_ICOSA && (DEVELOPMENT || DEBUG)
+namespace {
+// The Switch v1's CPU and GPU rails as the boot chain left them, into power.log. The journal reaches Data only from a
+// running system (shutdown writes it after the file systems are unmounted) and, with switch-no-sleep, no display off
+// flushes it, so it is written here at 90, 180 and 270 s of uptime, by when Data is mounted. Its -v console scrolls
+// past the boot report and nothing pulls the unified log off this console yet.
+void journalRails()
+{
+    static bool journaled;
+    static unsigned flushes;
+    if (!journaled) {
+        journaled = true;
+        namespace rail = switch_max77621;
+        char cpuRail[124] = "VDD_CPU unreadable (I2C5 not up)";
+        char gpuRail[124] = "";
+        if (tegra_i2c_init(rail::kBus) == 0) {
+            rail::describe(tegra_i2c_read, cpuRail, sizeof(cpuRail), "VDD_CPU", rail::kCpuAddress);
+            rail::describe(tegra_i2c_read, gpuRail, sizeof(gpuRail), "VDD_GPU", rail::kGpuAddress);
+        }
+        switch_power_journal("SwitchClocks: %s", cpuRail);  // one line each: SWITCH_POWER_LINE is 192 bytes
+        switch_power_journal("SwitchClocks: %s", gpuRail);
+    }
+    uint64_t uptimeNS = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &uptimeNS);
+    if (flushes < 3 && uptimeNS >= (flushes + 1) * 90ull * NSEC_PER_SEC) {
+        ++flushes;
+        switch_power_journal_flush(false);
+    }
+}
+}  // namespace
+#endif
+
 // One evaluation of the fan curve over the asynchronously read TMP451 sample; false if the reading is invalid.
 bool SwitchThermal::evaluate()
 {
+#if SWITCH_BOARD_ICOSA && (DEVELOPMENT || DEBUG)
+    journalRails();
+#endif
     if (tmpConfig & kConfigShutdown) {
         failSafe("TMP451 found in shutdown", tmpConfig);
         return false;
@@ -999,6 +1099,18 @@ bool SwitchThermal::preparePerf()
             fact = true;
         } else if ((outb & kOut4Running) != kOut4Running) {
             refusal = "PLLP_OUT4, the cluster's backup clock, is off";
+#if SWITCH_BOARD_ICOSA
+        } else if (!switch_board_soc_matches(hidrev)) {
+            refusal = "not a T210 (HIDREV)";
+            fact = true;
+        } else if (!dfllMode) {
+            // The PLL ladder is the T210B01's (its rungs, its MAX77812): the T210 raises on the DFLL or not at all.
+            refusal = "the T210 has no PLL ladder here (switch-no-dfll keeps the CPU at the inherited clock)";
+            fact = true;
+        } else if ((err = readT210CpuRail(&keptVout, &refusal))) {
+            // readT210CpuRail named it; the next raise reads the rail again
+        }
+#else
         } else if (((hidrev >> 8) & 0xff) != 0x21 || ((hidrev >> 4) & 0xf) != 2) {
             refusal = "not a T210B01 (HIDREV)";
             fact = true;
@@ -1017,6 +1129,7 @@ bool SwitchThermal::preparePerf()
             refusal = "the MAX77812 is ES2 silicon, which L4T trims first";
             fact = true;
         }
+#endif
         // NOLINTEND(bugprone-assignment-in-if-condition,bugprone-assignment-in-selection-statement)
     }
     if (refusal) {
@@ -1025,6 +1138,7 @@ bool SwitchThermal::preparePerf()
         IOLog("SwitchPerf: CPU raise not applied%s: %s (CCLK %#x, PLLX %#x, CPU speedo %d, I2C5 %d; %s)\n",
               fact ? " for this boot" : ", the next raise checks again", refusal, cpu.policy, cpu.pllx, cpuSpeedo, err,
               clockState);
+        perfJournal("SwitchPerf: CPU raise not applied: %s (I2C5 %d; CPU %u kHz)", refusal, err, cpu.kHz);
         return false;
     }
     if (!m4CfgKept) {
@@ -1136,8 +1250,11 @@ bool SwitchThermal::raiseCpu(int soc)
         }
     }
     if (dfllMode) {
+#if !SWITCH_BOARD_ICOSA
+        // The MAX77812's M4 limit; the T210's MAX77621 has L4T's configuration already (readT210CpuRail).
         if (!perfLimited && perfSteps >= kStepCurrentLimit && !setCurrentLimit())
             return false;
+#endif
         if (raiseDfll(soc)) {
             __atomic_thread_fence(__ATOMIC_RELEASE);
             return true;
@@ -1145,6 +1262,13 @@ bool SwitchThermal::raiseCpu(int soc)
         if (dfllMode)
             return false;  // that raise failed (one line); a chip the DFLL does not fit goes on up the ladder
     }
+#if SWITCH_BOARD_ICOSA
+    // The ladder below is the T210B01's: a T210 the DFLL does not fit stays at the inherited clock for the boot.
+    perfSettled = true;
+    IOLog("SwitchPerf: CPU raise not applied for this boot: the DFLL does not fit this T210, which has no PLL "
+          "ladder\n");
+    return false;
+#endif
     const unsigned bootKHz = readCpu(car).kHz;
     const unsigned last = kStepFirstRung - 1 + perfTop;
     const unsigned stop = perfSteps < last ? perfSteps : last;
@@ -1248,11 +1372,11 @@ void SwitchThermal::updateDfllThermal(int soc)
         return;
     const int err = tegra_dfll_cpu_set_thermal(floorIndex, capIndex);
     if (capIndex != dfllCap) {
-        const char *cap = "1010 mV";
+        const char *cap = kDfllCap2Name;
         if (capIndex == TEGRA_DFLL_CAP_NONE) {
             cap = "off";
         } else if (capIndex == TEGRA_DFLL_CAP_1060MV) {
-            cap = "1060 mV";
+            cap = kDfllCap1Name;
         }
         IOLog("SwitchPerf: SoC %d.%d C: DFLL voltage cap %s (%d)\n", soc / 1000, soc % 1000 / 100, cap, err);
     }

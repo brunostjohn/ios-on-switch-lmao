@@ -1,0 +1,24 @@
+# kits/SwitchBoard on the host, for both boards.
+#
+#   bazel test //kits/SwitchBoard/test:all
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_test")
+
+lint_files()
+
+host_test(
+    name = "switch_board_aula_test",
+    srcs = [
+        "switch_board_test.cpp",
+        "//kits/SwitchBoard:SwitchBoard.h",
+    ],
+)
+
+host_test(
+    name = "switch_board_icosa_test",
+    srcs = [
+        "switch_board_test.cpp",
+        "//kits/SwitchBoard:SwitchBoard.h",
+    ],
+    defines = ["SWITCH_BOARD_ICOSA=1"],
+)

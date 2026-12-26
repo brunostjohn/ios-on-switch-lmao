@@ -99,11 +99,13 @@ kernel_driver(
         "$(GENDIR)/drivers/SwitchWLAN",
     ] + IPSW_KIND_FLAGS,
     hdr_deps = [
+        "diagnostics/switch",
         "drivers/ArmGIC",
         "drivers/SwitchBluetooth",
         "drivers/SwitchSuspend",
         "drivers/TegraSMMU",
         "drivers/TegraI2C",
+        "kits/SwitchBoard",
         "kits/SwitchBootArgs",
         "kits/SwitchCAR",
         "kits/SwitchDMA",

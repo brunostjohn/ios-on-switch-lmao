@@ -93,6 +93,10 @@ enum : uint32_t {
     PLLA_MNP_MASK = 0x01f0ffff,
     PLLA_LOCK_ENABLE = 0x10000000,
     PLLA_EN_SDM = 1u << 26,
+    // The T210's (Switch v1) PLLA_MISC0 at enable: lock enable plus the analog defaults Linux writes before every
+    // enable (drivers/clk/tegra/clk-tegra210.c tegra210_plla_set_defaults, PLLA_MISC0_DEFAULT_VALUE). Without them
+    // the v1's PLLA never locks (BASE 0x44102602 MISC0 0x10000000, 1 December 2026).
+    PLLA_MISC0_T210_DEFAULT = 0x12000020,
 };
 
 // Supported nominal client rates (advertised to CoreAudio); link clocks natively at 48 kHz or 44.1 kHz,

@@ -35,7 +35,8 @@ kernel_driver(
         "SwitchUPHY.cpp",
     ],
     hdr_deps = [
-        "kits/SwitchMMIO",
+        "kits/SwitchBoard",
         "kits/SwitchLock",
+        "kits/SwitchMMIO",
     ],
 )

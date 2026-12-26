@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// The Switch v1 build (//bazel:board=icosa) has an LCD instead: the same DCS engine sends its display and sleep
+// commands, and its level is the backlight's PWM duty (TegraPanelPwm.h) rather than DCS 0x51. The rest of this comment
+// is the OLED's.
+//
 // Brightness and power of the Switch OLED's Samsung AMS699VC01 panel (hekate panel ID 0x2050) through MIPI DCS commands
 // on DSI A, sent while the display controller scans out.
 //

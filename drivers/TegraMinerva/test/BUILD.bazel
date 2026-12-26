@@ -1,0 +1,15 @@
+# drivers/TegraMinerva on the host: TegraMinervaTable.h over rows laid out as hekate's L4T launch leaves them.
+#
+#   bazel test //drivers/TegraMinerva/test:all
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_test")
+
+lint_files()
+
+host_test(
+    name = "tegra_minerva_table_test",
+    srcs = [
+        "tegra_minerva_table_test.cpp",
+        "//drivers/TegraMinerva:TegraMinervaTable.h",
+    ],
+)

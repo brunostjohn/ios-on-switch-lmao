@@ -280,7 +280,7 @@ static void sleep_power_down(void)
 	if (drained)
 		nvxnu_log("tegra-gm20b: sleep: the MC's GPU client did not drain (%d)\n", drained);
 	if (ret)
-		nvxnu_log("tegra-gm20b: sleep: VDD_GPU may still be on (MAX77812 %d)\n", ret);
+		nvxnu_log("tegra-gm20b: sleep: VDD_GPU may still be on (PMIC %d)\n", ret);
 	tgm_journal("tegra-gm20b: sleep: interrupts off, MC client %s, clocks off, VDD_GPU %s: "
 		    "%llu us",
 		    drained ? "NOT drained" : "drained", ret ? "MAYBE STILL ON" : "off",

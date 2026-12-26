@@ -65,6 +65,9 @@ LOADER_COPTS = [
 # -v in bootargs.txt gives the text console in debug (the loader sets Video.v_display to text); release never does.
 _VERBOSE_CONSOLE = {"debug": "-DSWITCH_VERBOSE_CONSOLE=1", "release": "-DSWITCH_VERBOSE_CONSOLE=0"}
 
+# //bazel:board as the loader sees it (kits/SwitchBoard/SwitchBoard.h): the OLED adds nothing.
+_BOARD_COPTS = {"aula": [], "icosa": ["-DSWITCH_BOARD_ICOSA=1"]}
+
 def _xcode_clang(ctx, arguments, inputs, outputs, mnemonic, message):
     ctx.actions.run(
         executable = XCODE_TOOLCHAIN + "/clang",
@@ -111,7 +114,7 @@ def _one(target, what):
         fail("{} {} must be one file, not {}".format(what, target.label, len(files)))
     return files[0]
 
-def _compile_loader(ctx, out, profile, layout_h, runs_h, constants):
+def _compile_loader(ctx, out, profile, board, layout_h, runs_h, constants):
     """The loader for this window: a compile per source (only those including layout.h/runs.h see it), linked."""
     includes = []
     for marker in ctx.files.loader_include_markers:
@@ -123,7 +126,7 @@ def _compile_loader(ctx, out, profile, layout_h, runs_h, constants):
         reads_window = src.path in windowed
         _xcode_clang(
             ctx,
-            LOADER_COPTS + [_VERBOSE_CONSOLE[profile]] + (["-I", layout_h.dirname] if reads_window else []) + includes +
+            LOADER_COPTS + [_VERBOSE_CONSOLE[profile]] + _BOARD_COPTS[board] + (["-I", layout_h.dirname] if reads_window else []) + includes +
             ["-c", src.path, "-o", obj.path],
             [src] + ctx.files.loader_hdrs + ([layout_h, runs_h] if reads_window else []),
             [obj],
@@ -173,6 +176,9 @@ def _boot_package_impl(ctx):
     if prebuilt and hwtest_flag == "true":
         fail("--//bazel:hwtest=true requires --//install:prebuilt=local (release assets do not ship HW Test)")
     hwtest = (not release) if hwtest_flag == "auto" else (hwtest_flag == "true")
+    board = ctx.attr._board[BuildSettingInfo].value
+    if prebuilt and board != "aula":
+        fail("--//bazel:board={} requires --//install:prebuilt=local (release assets are built for the OLED)".format(board))
 
     # --- boot-args, overlay plan, ADT ------------------------------------------------------------------------------
     boot_args = out("boot-args.txt")
@@ -386,7 +392,7 @@ def _boot_package_impl(ctx):
     if prebuilt:
         loader, loader_constants = ctx.file.prebuilt_loader, [ctx.file.prebuilt_loader_constants]
     else:
-        loader, loader_constants = _compile_loader(ctx, out, profile, layout_h, runs_h, constants), []
+        loader, loader_constants = _compile_loader(ctx, out, profile, board, layout_h, runs_h, constants), []
 
     # --- U-Boot and its script ------------------------------------------------------------------------------------
     u_boot = out("u-boot.bin")
@@ -402,6 +408,7 @@ def _boot_package_impl(ctx):
     args.add("--loader", loader)
     args.add("--exporter", ctx.file.exporter)
     args.add("--dtb", ctx.file.dtb)
+    args.add("--board", board)
     args.add_all(loader_constants, before_each = "--loader-constants")
     args.add("--out", bl33)
     _run(ctx, ctx.executable._bl33, [args], [u_boot, window, constants, ctx.file.script_template, loader, ctx.file.exporter, ctx.file.dtb] + loader_constants, [bl33, script_text], "BootBl33", "Staging the boot files and the kernel window in bl33.bin")
@@ -551,6 +558,7 @@ boot_package = rule(
             doc = "iOS 27's pinned pretranslate run: its trust modules join the bundle, its cache list the ADT",
         ),
         "_gpu_trustcache": attr.label(default = "//boot:gpu_trustcache"),
+        "_board": attr.label(default = "//bazel:board", providers = [BuildSettingInfo]),
         "_hwtest": attr.label(default = "//bazel:hwtest", providers = [BuildSettingInfo]),
         "_kind": attr.label(default = "//ipsw:kind"),
         "_profile": attr.label(default = "//bazel:profile"),

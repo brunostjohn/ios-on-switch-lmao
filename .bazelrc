@@ -122,6 +122,8 @@ build:hwtest --//bazel:hwtest=true
 # xnu-10063, iPad7,1), ios27 is iPadOS 27.2 on xnu-12377 for iPad12,1.
 common:ios17 --//ipsw:kind=21H461
 common:ios27 --//ipsw:kind=24B119
+# The console the build is for: the OLED is the default; icosa is the Switch v1 (ERISTA.md).
+common:icosa --//bazel:board=icosa
 # agent: what an agent worktree adds on the shared machine (16 cores, many agents at once): four cores of local work.
 # --jobs bounds the actions in flight, remote ones included; local_resources alone keeps local work to four at a time.
 build:agent --jobs=32

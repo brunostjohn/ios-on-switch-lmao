@@ -41,8 +41,8 @@
 > **Read this before you do anything.**
 >
 > - There is no warranty. If you break your console, that's your fault.
-> - This port runs on the Nintendo Switch OLED and nothing else, and there are no plans to support any other Switch
->   model.
+> - Upstream runs on the Nintendo Switch OLED and nothing else. This fork also builds for the original Switch (v1,
+>   `--config=icosa`): [ERISTA.md](ERISTA.md) has what works and what doesn't.
 > - There is no support with running this, for installing it, or for anything else. Issues are disabled.
 > - Don't send me Twitter DMs or emails asking for help.
 > - PRs are accepted, but straight slop won't be merged. im not reading allat.

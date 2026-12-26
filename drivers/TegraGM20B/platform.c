@@ -74,6 +74,7 @@
 #define FUSE_CACHE 0x100
 #define FUSE_ODM28_B01 0x240
 
+#if !SWITCH_BOARD_ICOSA /* the Switch v1's MAX77621 rail and T210 table: rail_icosa.c */
 #define MAX77812_BUS 5
 #define MAX77812_PHASE211 0x33
 #define MAX77812_EN_CTRL 0x06
@@ -92,10 +93,11 @@
 /* VDD_GPU at power-up: DT tegra210b01-nx-pmic.dtsi:45 regulator-init-microvolt and nvgpu clk_gm20b.c:51 BOOT_GPU_UV_C1;
  * covers 76.8 MHz (610 mV) and L4T's 800 mV floor below 20 C */
 #define GPU_BOOT_UV 800000
+static uint8_t max77812_addr;
+#endif
 #define GPU_PWR_RATE 204000000UL
 
 static volatile uint8_t *car, *pmc, *fuse, *mc;
-static uint8_t max77812_addr;
 
 int tegra_gm20b_platform_map(void)
 {
@@ -110,7 +112,9 @@ int tegra_gm20b_platform_map(void)
 		return -12;
 	}
 	switch_car_fuse_readable();
+#if !SWITCH_BOARD_ICOSA
 	max77812_addr = (switch_mmio_read32(fuse, FUSE_ODM28_B01) & 1) ? MAX77812_PHASE211 : 0x31;
+#endif
 	return 0;
 }
 
@@ -120,6 +124,7 @@ uint32_t tegra_gm20b_fuse_read(uint32_t offset)
 	return switch_mmio_read32(fuse, FUSE_CACHE + offset);
 }
 
+#if !SWITCH_BOARD_ICOSA
 /* VDD_GPU: MAX77812 M1 on I2C5. I2C5 is shared with firmware (see TegraI2C.h): one register per transaction,
  * nothing else. */
 static int pmic_rd(uint8_t reg, uint8_t *v)
@@ -303,6 +308,18 @@ int tegra_gm20b_dvfs_na_uv(uint32_t khz, int speedo)
 	return worst;
 }
 
+int tegra_gm20b_rail_boot_uv(void)
+{
+	return GPU_BOOT_UV;
+}
+
+/* T210B01 fuses the GPU speedo value in CPU_SPEEDO_2 (L4T speedo-tegra210.c:286-294) */
+int tegra_gm20b_gpu_speedo(void)
+{
+	return (int)tegra_gm20b_fuse_read(0x030);
+}
+#endif
+
 unsigned long tegra_gm20b_clk_get_rate(int id)
 {
 	uint32_t div = 0;
@@ -356,7 +373,7 @@ static void pwr_clock(int on)
  * it in other clock domains. nvgpu's gm20b_tegra_unrailgate settle delays (platform_gk20a_tegra.c:423-432). */
 int tegra_gm20b_rail_ungate(void)
 {
-	int ret = tegra_gm20b_rail_set_uv(GPU_BOOT_UV);
+	int ret = tegra_gm20b_rail_set_uv(tegra_gm20b_rail_boot_uv());
 
 	if (!ret)
 		ret = tegra_gm20b_rail_enable(1);

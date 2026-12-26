@@ -34,6 +34,7 @@ kernel_driver(
     hdr_deps = [
         "drivers/ArmGIC",
         "drivers/TegraSMMU",
+        "kits/SwitchBoard",
         "kits/SwitchCAR",
         "kits/SwitchDMA",
         "kits/SwitchMMIO",

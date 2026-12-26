@@ -25,9 +25,13 @@ extern "C" {
 // Durable mark codes, 0x00..0x7f: the high nibble is the phase, a phase's 0x?f its normal end.
 enum {
     SWITCH_MARK_NONE = 0x00,
+    SWITCH_MARK_PCIE_STEP = 0x01,       // 0x01 + n: the Switch v1's PCIe bring-up reached step n (TegraPCIe.cpp)
+    SWITCH_MARK_DFLL_EXIT = 0x0c,       // 0x0c + n: the CPU leaving the DFLL reached step n (TegraDFLL dfll.c)
     SWITCH_MARK_BOOT_PMIC = 0x11,       // the first mark a boot can write: I2C5 and the PMIC answer
     SWITCH_MARK_BOOT_ROOT = 0x12,       // the root file system mounted
     SWITCH_MARK_BOOT_LAUNCHD = 0x13,    // launchd about to start
+    SWITCH_MARK_PCIE_ENUM = 0x14,       // 0x14 + n: inside the v1's PCIe enumerate, step n (TegraPCIe.cpp); 0x18 +
+                                        // n: SwitchWLAN.cpp after it (chip attach, firmware, rings, en0)
     SWITCH_MARK_WATCHDOG_BENCH = 0x1e,  // the SoC watchdog armed by hand and never petted (debug.switch_watchdog_bench)
     SWITCH_MARK_BOOT_DONE = 0x1f,       // IOPMrootDomain's System Boot Complete
     SWITCH_MARK_SLEEP = 0x20,           // system sleep, thread context steps (SwitchSuspend)

@@ -25,9 +25,16 @@ DRAM_SIZE = 4 << 30
 TIMEBASE_HZ = 19_200_000
 GICD_BASE, GICD_SIZE = 0x50041000, 0x1000
 GICC_BASE, GICC_SIZE = 0x50042000, 0x100
-MODEL = 'Nintendo Switch (OLED model)'
-DISPLAY_DOT_PITCH = 210  # 7.0" 1280x720 physical panel integer PPI (IOMobileFramebuffer dot-pitch).
-COMPATIBLE = ('nvidia,fric', 'nintendo,aula', 'nintendo,nx', 'nvidia,tegra210b01')
+# Each board's (//bazel:board) identity: its name, its compatible as switchroot's Linux DT has it, and its panel's
+# integer PPI (IOMobileFramebuffer dot-pitch): 1280x720 at 7.0" on the OLED, at 6.2" on the v1.
+BOARDS = {
+    'aula': (
+        'Nintendo Switch (OLED model)',
+        ('nvidia,fric', 'nintendo,aula', 'nintendo,nx', 'nvidia,tegra210b01'),
+        210,
+    ),
+    'icosa': ('Nintendo Switch', ('nvidia,odin', 'nintendo,icosa', 'nintendo,nx', 'nvidia,tegra210'), 237),
+}
 ROOT_VOLUME_UUID = '04769D26-2CA0-4825-B443-E2E5F88300F2'
 
 
@@ -170,8 +177,9 @@ def _cpus(native_smp: bool) -> bytes:
     )
 
 
-def generate_adt(seed: bytes | None, profile: Profile) -> bytes:
+def generate_adt(seed: bytes | None, profile: Profile, board: str = 'aula') -> bytes:
     """Serialize only the audited native resources; deterministic seed for tests."""
+    model, compatible, dot_pitch = BOARDS[board]
     if seed is None:
         seed = os.urandom(SEED_BYTES)
     if not isinstance(seed, bytes) or len(seed) != SEED_BYTES:
@@ -181,8 +189,8 @@ def generate_adt(seed: bytes | None, profile: Profile) -> bytes:
     return node(
         'device-tree',
         [
-            ('model', MODEL.encode('ascii') + b'\0'),
-            ('compatible', b'\0'.join(s.encode('ascii') for s in COMPATIBLE) + b'\0'),
+            ('model', model.encode('ascii') + b'\0'),
+            ('compatible', b'\0'.join(s.encode('ascii') for s in compatible) + b'\0'),
         ],
         [
             node(
@@ -220,7 +228,7 @@ def generate_adt(seed: bytes | None, profile: Profile) -> bytes:
                 [
                     node(
                         'product',
-                        [('product-name', MODEL.encode('ascii') + b'\0'), ('model', MODEL.encode('ascii') + b'\0')],
+                        [('product-name', model.encode('ascii') + b'\0'), ('model', model.encode('ascii') + b'\0')],
                     )
                 ]
                 if userspace_fixture or root_boot
@@ -229,8 +237,8 @@ def generate_adt(seed: bytes | None, profile: Profile) -> bytes:
             node(
                 'arm-io',
                 [
-                    ('device_type', b'nvidia,tegra210b01\0'),
-                    ('dot-pitch', struct.pack('<I', DISPLAY_DOT_PITCH)),
+                    ('device_type', compatible[-1].encode('ascii') + b'\0'),
+                    ('dot-pitch', struct.pack('<I', dot_pitch)),
                     # Exactly the contiguous GICD/GICC span. The driver adds bus base
                     # to these relative reg offsets; no wider Tegra bus is invented.
                     ('ranges', struct.pack('<3Q', 0, GICD_BASE, GICC_BASE + GICC_SIZE - GICD_BASE)),

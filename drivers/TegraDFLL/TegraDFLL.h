@@ -69,12 +69,21 @@ enum {
 	TEGRA_DFLL_CAP_STATES = 3,
 };
 
-// The highest CPU rate this driver will run: NVIDIA's own maximum for a speedo-0 T210B01, 1963.5 MHz (L4T r32.7.4
-// clk-tegra124-dfll-fcpu.c tegra210b01_cpu_max_freq_table[0], max_millivolts 1120; switchroot's nx-common.dtsi
-// max-safe-frequency). SwitchThermal runs it only as the governor's interaction rung; sustained load stops at
-// Horizon's boost-mode clock, 1785 MHz. CTCaer's L4T tables go on to 2397 MHz (overclocks, "Overclocked from ...",
-// max_millivolts raised to 1235 mV for them); enable and set_rate refuse anything above this instead (-EINVAL).
+// The highest CPU rate this driver will run.
+#if SWITCH_BOARD_ICOSA
+// The Switch v1: Horizon's own boost-mode clock, 1785 MHz, which is 1225 mV in L4T's CPU_CVB_TABLE_ODN (T210, CPU speedo
+// ID 3, 825..1257 mV). 1224 MHz held there first at 931 mV against the table's 1051 mV (landed 1198 MHz, 30 Nov 2026;
+// ERISTA.md, phase 6). The indices below select T210 voltages there: the floor is 950 mV below 15 C, the caps 1170 mV
+// from 66 C and 1132 mV from 86 C (tegra210_thermal_*_table, dt-bindings/thermal/tegra210-dfll-trips.h).
+#define TEGRA_DFLL_CPU_MAX_HZ 1785000000UL
+#else
+// The OLED: NVIDIA's own maximum for a speedo-0 T210B01, 1963.5 MHz (L4T r32.7.4 clk-tegra124-dfll-fcpu.c
+// tegra210b01_cpu_max_freq_table[0], max_millivolts 1120; switchroot's nx-common.dtsi max-safe-frequency). SwitchThermal
+// runs it only as the governor's interaction rung; sustained load stops at Horizon's boost-mode clock, 1785 MHz.
+// CTCaer's L4T tables go on to 2397 MHz (overclocks, "Overclocked from ...", max_millivolts raised to 1235 mV for them);
+// enable and set_rate refuse anything above this instead (-EINVAL).
 #define TEGRA_DFLL_CPU_MAX_HZ 1963500000UL
+#endif
 
 // Reads the fuses (CPU speedo/process, L4T speedo-tegra210.c), builds the CVB OPP table and the DFLL LUT, finds
 // VDD_CPU's MAX77812 and initializes the DFLL block in its disabled state with its I2C output off (L4T's probe).

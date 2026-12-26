@@ -16,7 +16,7 @@ else
 fi
 base 0
 setenv handoff_status READY
-if test "${t210b01}" != "1" -o "${sku}" != "3"; then
+if test "${t210b01}" != "@BOARD_T210B01@" -o "${sku}" != "@BOARD_SKU@"; then
     setenv handoff_status WRONG_BOARD
 fi
 

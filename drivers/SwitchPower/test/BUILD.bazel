@@ -386,3 +386,12 @@ PERF_VARIANTS = [
         ":perf_kernel",
     ],
 ) for lib, test, _, test_flags, _, args, sanitize in PERF_VARIANTS]
+
+# SwitchMax77621.h, the Switch v1's CPU and GPU rails: hekate's voltage steps and one read per register.
+host_test(
+    name = "switch_max77621_test",
+    srcs = [
+        "switch_max77621_test.cpp",
+        "//drivers/SwitchPower:SwitchMax77621.h",
+    ],
+)

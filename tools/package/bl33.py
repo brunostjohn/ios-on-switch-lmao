@@ -14,7 +14,7 @@ import json
 import struct
 from pathlib import Path
 
-from boot_script import boot_script, script_image
+from boot_script import BOARDS, boot_script, script_image
 from build_native_loader import stage_into_bl33
 from loader_abi import DTB_SLOT, EXPORTER_RUN, EXPORTER_SLOT, LOADER_SLOT, SCRIPT_SLOT, STAGE_SOURCE
 
@@ -97,6 +97,7 @@ def main() -> None:
     p = step.add_parser('stage')
     for name in ('u-boot', 'window', 'constants', 'script-template', 'script-text', 'loader', 'exporter', 'dtb', 'out'):
         p.add_argument('--' + name, required=True, type=Path)
+    p.add_argument('--board', required=True, choices=sorted(BOARDS))
     p.add_argument('--loader-constants', type=Path)
     args = parser.parse_args()
     if args.step == 'patch':
@@ -112,7 +113,7 @@ def main() -> None:
     if load != EXPORTER_RUN[0] or entry != EXPORTER_RUN[0] or data_bytes > EXPORTER_RUN[1]:
         raise SystemExit('exporter.uimg does not load and run where loader_abi.EXPORTER_RUN says')
     dtb_bytes = args.dtb.read_bytes()
-    script = boot_script(args.script_template.read_text(), constants, len(dtb_bytes))
+    script = boot_script(args.script_template.read_text(), constants, len(dtb_bytes), args.board)
     args.script_text.write_text(script)
     slots = [
         (*SCRIPT_SLOT, script_image(script)),

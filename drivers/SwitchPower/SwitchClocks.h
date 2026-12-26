@@ -100,7 +100,15 @@ inline unsigned pllKHz(uint32_t base, unsigned ref, unsigned divnShift, bool und
     const uint32_t p = qlinDivider(base);
     if (!m || !p)
         return 0;
+#if SWITCH_BOARD_ICOSA
+    // The T210's PLLM_UD/PLLMB_UD are the PLL's output, post divider included: Linux clk-tegra210.c registers pll_m_ud
+    // and pll_mb_ud as 1:1 fixed factors of pll_m and pll_mb. hekate's 800 MHz EMC is PLLM_UD with N 125, M 3 and P /2
+    // (Minerva's pllm_clk_config_table), which read as 1600 MHz without the divider (1 December 2026).
+    (void)undivided;
+    return static_cast<unsigned>(static_cast<uint64_t>(ref) * n / m / p);
+#else
     return static_cast<unsigned>(static_cast<uint64_t>(ref) * n / m / (undivided ? 1 : p));
+#endif
 }
 
 struct Cpu {

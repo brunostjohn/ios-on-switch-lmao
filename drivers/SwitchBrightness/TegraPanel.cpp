@@ -21,7 +21,9 @@ extern "C" {
 #include "../ArmGIC/SwitchInterrupts.h"
 #include "SwitchBrightness.h"
 #include "TegraPanel.h"
+#include "TegraPanelPwm.h"
 #include "TegraPanelSteps.h"
+#include "../../kits/SwitchBoard/SwitchBoard.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOWords.h"
 #include "../../kits/SwitchLock/SwitchLazyLock.h"
@@ -75,10 +77,18 @@ constexpr uint32_t kSyncptSoftReset = 1u << 0, kDsiPowerEnable = 1u << 0, kDsiVi
 constexpr uint32_t kCommandsInVideo = 1u << 0, kOnLine4 = 4u << 1;
 constexpr uint32_t kLineBufferErrors = 3u << 8;
 
-constexpr uint32_t kShortWrite = 0x05, kShortWriteParam = 0x15, kLongWrite = 0x39;
+constexpr uint32_t kShortWrite = 0x05;
 constexpr uint32_t kEnterSleep = 0x10, kExitSleep = 0x11, kDisplayOff = 0x28, kDisplayOn = 0x29;
+#if SWITCH_BOARD_ICOSA
+// The Switch v1's LCDs (hekate PANEL_AUO_A062TAN01, PANEL_INL_P062CCA_AZ1, PANEL_JDI_*) take no brightness command: the
+// level is the WLED driver's PWM duty, so there is no dimming ramp to wait for. hekate gives their sleep-in 50 ms.
+constexpr uint32_t kDarkSettleMs = 0, kSleepInSettleMs = 50;
+#else
+constexpr uint32_t kDarkSettleMs = 100, kSleepInSettleMs = 120;
+constexpr uint32_t kShortWriteParam = 0x15, kLongWrite = 0x39;
 constexpr uint32_t kSetBrightness = 0x51, kControlDisplay = 0x53;
 constexpr uint32_t kBrightnessControl = 1u << 5, kDimmingControl = 1u << 3;
+#endif
 
 constexpr unsigned kFrameTimeoutUS = 50000;
 constexpr uint32_t kShutdownTimeoutMs = 700;
@@ -101,6 +111,10 @@ struct SeqStep {
     const char *what;
     bool markControlSent;
     bool clearControlSent;
+#if SWITCH_BOARD_ICOSA
+    bool setsBacklight = false;  // written as the step starts; the step then ends at the next frame end
+    unsigned backlightLevel = 0;
+#endif
 };
 
 struct SyncWait {
@@ -187,6 +201,20 @@ SeqStep makeShortStep(uint32_t command, uint32_t delayMs, const char *what, bool
     return {{command << 8 | kShortWrite, 0}, 1, delayMs, what, false, clearControl};
 }
 
+#if SWITCH_BOARD_ICOSA
+SeqStep makeBrightnessStep(unsigned level, uint32_t delayMs)
+{
+    SeqStep step = {{0, 0}, 0, delayMs, "backlight", false, false};
+    step.setsBacklight = true;
+    step.backlightLevel = level;
+    return step;
+}
+
+unsigned addControlStep(unsigned count)
+{
+    return count;
+}
+#else
 SeqStep makeShortParamStep(uint32_t command, uint32_t parameter, uint32_t delayMs, const char *what,
                            bool markControl = false)
 {
@@ -202,6 +230,15 @@ SeqStep makeBrightnessStep(unsigned level, uint32_t delayMs)
             false,
             false};
 }
+
+// Under gSeqLock.
+unsigned addControlStep(unsigned count)
+{
+    gSeq.steps[count] =
+        makeShortParamStep(kControlDisplay, kBrightnessControl | kDimmingControl, 0, "brightness control", true);
+    return count + 1;
+}
+#endif
 
 // Primary interrupt context under gCmdLock. Publishes the step, then arms its timer so an immediate callout still sees
 // the step it is for.
@@ -247,6 +284,37 @@ bool displayRunning()
            ((gDc[DC_CMD_DISPLAY_COMMAND] & kDisplayModeMask) != 0u);
 }
 
+#if SWITCH_BOARD_ICOSA
+volatile uint8_t *gPwm = nullptr;
+
+// Under gSeqLock. An access to a gated or reset PWM block stalls the bus.
+bool pwmRunning()
+{
+    using tegra_panel_pwm::kClockL;
+    if (!displayRunning())
+        return false;
+    if (!gPwm)
+        gPwm = switch_mmio_map(tegra_panel_pwm::kPwmPA, 0x1000);
+    return gPwm && (switch_mmio_read32(gCar, CLK_OUT_ENB_L) & kClockL) &&
+           !(switch_mmio_read32(gCar, RST_DEVICES_L) & kClockL);
+}
+
+bool setBacklightLocked(unsigned level)
+{
+    using namespace tegra_panel_pwm;
+    if (!pwmRunning())
+        return false;
+    switch_mmio_write32(gPwm, kCsr0, csr(duty(level, TEGRA_PANEL_BRIGHTNESS_MAX)));
+    return true;
+}
+
+int bootLevelLocked()
+{
+    if (!pwmRunning())
+        return -1;
+    return tegra_panel_pwm::level(switch_mmio_read32(gPwm, tegra_panel_pwm::kCsr0), TEGRA_PANEL_BRIGHTNESS_MAX);
+}
+#else
 int bootLevelLocked()
 {
     if (!displayRunning())
@@ -256,6 +324,7 @@ int bootLevelLocked()
         return -1;
     return static_cast<int>(duty * TEGRA_PANEL_BRIGHTNESS_MAX / 255);
 }
+#endif
 
 [[noreturn]] void lostFrameEnd(const char *what, Step now)
 {
@@ -311,6 +380,10 @@ int startCurrentStepLocked(IOLock *seqLock)
     if (!displayRunning())
         return -1;
     const SeqStep &s = gSeq.steps[gSeq.stepIndex];
+#if SWITCH_BOARD_ICOSA
+    if (s.setsBacklight && !setBacklightLocked(s.backlightLevel))
+        return -1;
+#endif
     if (!__atomic_load_n(&gFrameEndsDriven, __ATOMIC_ACQUIRE)) {
         if (!gSeq.panicOnLoss)
             return -1;
@@ -629,8 +702,7 @@ void prepareBrightnessLocked(unsigned level)
 {
     unsigned n = 0;
     if (!gControlSent)
-        gSeq.steps[n++] =
-            makeShortParamStep(kControlDisplay, kBrightnessControl | kDimmingControl, 0, "brightness control", true);
+        n = addControlStep(n);
     gSeq.steps[n++] = makeBrightnessStep(level, 0);
     gSeq.stepCount = n;
     gSeq.panicOnLoss = true;
@@ -690,9 +762,9 @@ extern "C" int tegra_panel_power_off(void)
             if (boot >= 0)
                 publishLevel(static_cast<unsigned>(boot));
         }
-        gSeq.steps[0] = makeBrightnessStep(0, 100);
+        gSeq.steps[0] = makeBrightnessStep(0, kDarkSettleMs);
         gSeq.steps[1] = makeShortStep(kDisplayOff, 40, "display off");
-        gSeq.steps[2] = makeShortStep(kEnterSleep, 120, "sleep in", true);
+        gSeq.steps[2] = makeShortStep(kEnterSleep, kSleepInSettleMs, "sleep in", true);
         gSeq.stepCount = 3;
         gSeq.panicOnLoss = true;
         gSeq.commitLevel = false;
@@ -736,9 +808,9 @@ extern "C" int tegra_panel_shutdown_off(void)
         IOLockUnlock(seqLock);
         return -1;
     }
-    gSeq.steps[0] = makeBrightnessStep(0, 100);
+    gSeq.steps[0] = makeBrightnessStep(0, kDarkSettleMs);
     gSeq.steps[1] = makeShortStep(kDisplayOff, 40, "display off");
-    gSeq.steps[2] = makeShortStep(kEnterSleep, 120, "sleep in", true);
+    gSeq.steps[2] = makeShortStep(kEnterSleep, kSleepInSettleMs, "sleep in", true);
     gSeq.stepCount = 3;
     gSeq.panicOnLoss = false;
     gSeq.commitLevel = false;
@@ -792,11 +864,10 @@ extern "C" int tegra_panel_power_on(int level)
             target = TEGRA_PANEL_BRIGHTNESS_MAX;
         gSeq.steps[0] = {{0, 0}, 0, 0, "scanout restart", false, false};
         gSeq.steps[1] = makeShortStep(kExitSleep, 180, "sleep out");
-        gSeq.steps[2] =
-            makeShortParamStep(kControlDisplay, kBrightnessControl | kDimmingControl, 0, "brightness control", true);
-        gSeq.steps[3] = makeShortStep(kDisplayOn, 20, "display on");
-        gSeq.steps[4] = makeBrightnessStep(target, 0);
-        gSeq.stepCount = 5;
+        unsigned n = addControlStep(2);
+        gSeq.steps[n++] = makeShortStep(kDisplayOn, 20, "display on");
+        gSeq.steps[n++] = makeBrightnessStep(target, 0);
+        gSeq.stepCount = n;
         gSeq.panicOnLoss = true;
         gSeq.commitLevel = true;
         gSeq.targetLevel = target;

@@ -266,7 +266,9 @@ int tegra_gm20b_rail_enable(int on);
 int tegra_gm20b_rail_get_uv(int *uv);
 int tegra_gm20b_rail_set_uv(int uv);
 int tegra_gm20b_rail_max_uv(void);
-nvxnu_u32 tegra_gm20b_dvfs_khz(int row); /* L4T B01 GPU rate of table row, 0 past the end */
+int tegra_gm20b_rail_boot_uv(void); /* VDD_GPU set at each ungate, before the clock is raised */
+int tegra_gm20b_gpu_speedo(void);   /* the GPU speedo value as L4T derives it for this board */
+nvxnu_u32 tegra_gm20b_dvfs_khz(int row); /* the board's L4T GPU rate of table row, 0 past the end */
 int tegra_gm20b_dvfs_na_uv(
 	nvxnu_u32 khz, int speedo); /* its NAPLL voltage, worst over temperature; -22 off-table */
 unsigned long tegra_gm20b_clk_get_rate(int id);

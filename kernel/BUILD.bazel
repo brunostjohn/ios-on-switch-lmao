@@ -328,6 +328,7 @@ kernel_archive(
         "//drivers/TegraBPMP:TegraBPMP",
         "//drivers/TegraDFLL:TegraDFLL_linux",
         "//drivers/TegraDFLL:TegraDFLL",
+        "//drivers/TegraMinerva:TegraMinerva",
         "//drivers/TegraHost1x:TegraHost1x",
         "//drivers/TegraNVDEC:TegraNVDEC",
         "//drivers/TegraNVENC:TegraNVENC",

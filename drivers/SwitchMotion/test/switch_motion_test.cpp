@@ -932,9 +932,14 @@ static void decodeAndMapping()
     const int16_t g[3] = {164, -328, 16};
     check(sameReport(r(kICM42607, Gyro, g), -174532, 349065, 17027), "ICM-42607 gyro: rad/s, rotated not negated");
     check(sameReport(r(kICM40607, Accel, a), 24414, -48828, -1000000), "ICM-40607 shares the ICM mount");
-    // ST (X = +y, Y = +x, Z = -z): chip -z out of the screen.
     const int16_t s[3] = {100, -200, -4098};
+#if SWITCH_BOARD_ICOSA
+    // ST on the Switch v1 (X = -y, Y = +x, Z = +z, the ICM mount): chip +z out of the screen.
+    check(sameReport(r(kST, Accel, s), 24400, -48800, 999912), "ST accel (v1): mount and 0.244 mg/LSB");
+#else
+    // ST (X = +y, Y = +x, Z = -z): chip -z out of the screen.
     check(sameReport(r(kST, Accel, s), 24400, 48800, -999912), "ST accel: mount and 0.244 mg/LSB");
+#endif
 
     // Rates: the ICM-42607's ODR codes are one above the ICM-40607's.
     const uint8_t codes42607[5] = {12, 11, 10, 9, 8}, codes40607[5] = {11, 10, 9, 8, 7};

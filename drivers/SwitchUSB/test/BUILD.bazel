@@ -190,6 +190,7 @@ host_library(
         USB + "XusbSuperSpeed.h",
         USB + "XusbUtmiPad.cpp",
         USB + "XusbUtmiPad.h",
+        "//kits/SwitchBoard:SwitchBoard.h",
         "//kits/SwitchCAR:SwitchCAR.cpp",
         "//kits/SwitchCAR:SwitchCAR.h",
         "//kits/SwitchCAR:SwitchPadctl.cpp",

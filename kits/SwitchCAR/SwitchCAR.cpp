@@ -2,6 +2,7 @@
 #include "SwitchCAR.h"
 #include "SwitchPMC.h"
 #include <IOKit/IOLib.h>
+#include "../SwitchBoard/SwitchBoard.h"
 #include "../SwitchMMIO/SwitchMMIOKernel.h"
 
 namespace {
@@ -252,8 +253,7 @@ bool switch_car_wait(uint32_t offset, uint32_t mask, uint32_t value, uint32_t ti
 
 bool switch_car_soc_t210b01(void)
 {
-    const uint32_t hidrev = switch_mmio_read32(apbMisc(), APB_MISC_GP_HIDREV);
-    return ((hidrev >> 8) & 0xff) == 0x21 && ((hidrev >> 4) & 0xf) >= 2;
+    return switch_board_hidrev_t210b01(switch_mmio_read32(apbMisc(), APB_MISC_GP_HIDREV));
 }
 
 void switch_car_fuse_readable(void)

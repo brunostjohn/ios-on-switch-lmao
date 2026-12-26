@@ -55,7 +55,9 @@ kernel_driver(
     c_copts = DFLL_C_FLAGS,
     c_recipe = ":freestanding_c",
     hdr_deps = [
+        "diagnostics/switch",
         "drivers/TegraI2C",
+        "kits/SwitchBoard",
         "kits/SwitchCAR",
         "kits/SwitchLinux",
         "kits/SwitchMMIO",

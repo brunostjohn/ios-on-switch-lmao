@@ -192,7 +192,7 @@ class Capabilities(unittest.TestCase):
         raw_tree, _ = adt_edit.adt_parse(booted)
         self.assertEqual(
             properties(find(raw_tree, 'arm-io'))['dot-pitch'],
-            struct.pack('<I', native_oled_adt.DISPLAY_DOT_PITCH),
+            struct.pack('<I', native_oled_adt.BOARDS['aula'][2]),
         )
         tree, _ = adt_edit.adt_parse(adt_edit.with_ipad_identity(adt_edit.ipad_adt(booted), apple_tree()))
         self.assertEqual(properties(find(tree, 'arm-io'))['dot-pitch'], struct.pack('<I', 210))

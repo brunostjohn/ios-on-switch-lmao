@@ -4,6 +4,7 @@
 // is a panic. Each scenario runs in a process of its own (the driver's state is boot-wide) and is given 5 s; one still
 // waiting then is let go (callers refused as at system sleep) and fails.
 #include "tegra_se_model.h"
+#include "kits/SwitchBoard/SwitchBoard.h"
 #include "bazel/testing/fresh_process.h"
 
 namespace se_model {
@@ -126,12 +127,32 @@ void callerOperationThatNeverEnds()
     (void)tegra_se_digest(256, caller.va, kBulk, digest);
     ADD_FAILURE() << "a caller's operation that never ended returned:\n" << se_model::log();
 }
+
+void bringUpOnTheT210()
+{
+    const bool ended = se_model::finishes([] {
+        seThread(nullptr, THREAD_AWAKENED);
+    });
+    EXPECT_TRUE(ended) << se_model::log();
+    EXPECT_TRUE(gReady);
+    EXPECT_TRUE(gEngines[0].up);
+    EXPECT_FALSE(gEngines[1].up);
+    EXPECT_EQ(se_model::engines[1].started, 0u) << "an operation reached SE2, which the T210 does not have";
+    EXPECT_TRUE(se_model::engines[1].regs.empty()) << "a register was written at SE2's address on the T210";
+}
 }  // namespace
 
+#if SWITCH_BOARD_ICOSA
+TEST(TegraSEBringUp, TheT210BringsUpSe1AndNeverTouchesSe2)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(bringUpOnTheT210);
+}
+#else
 TEST(TegraSEBringUp, AnEngineThatNeverEndsAnOperationIsOffAndBringUpFinishesWithoutIt)
 {
     switch_ios::test::ExpectPassesInFreshProcess(bringUpWithSe2LostOnItsSecondOperation);
 }
+#endif
 
 TEST(TegraSEBringUp, AStateLoadCheckOfAnEngineThatWentOffEndsAtOnce)
 {
@@ -188,6 +209,8 @@ TEST(TegraSEBringUp, ChunkedInPlaceAesAndConditionWakeup)
 }
 
 namespace {
+constexpr unsigned kFittedEngines = SWITCH_BOARD_ICOSA ? 1u : kEngines;
+
 void bootPreallocatesBoundedBounceBuffersAndSkipsDigestHook()
 {
     ASSERT_TRUE(se_model::finishes([] {
@@ -195,7 +218,7 @@ void bootPreallocatesBoundedBounceBuffersAndSkipsDigestHook()
     }));
     ASSERT_TRUE(gReady);
     EXPECT_EQ(kBounceBytes, 64u * 1024u);
-    for (unsigned i = 0; i < kEngines; ++i) {
+    for (unsigned i = 0; i < kFittedEngines; ++i) {
         EXPECT_NE(gEngines[i].bounceIn.va, nullptr);
         EXPECT_NE(gEngines[i].bounceOut.va, nullptr);
         EXPECT_EQ(gEngines[i].bounceIn.buffer.size, kBounceBytes);
@@ -381,15 +404,15 @@ void suspendRefusesClaimSkipsBusyEngineIrqDisableAndIsIdempotent()
     EXPECT_FALSE(tegra_se_claim(2, 0x9999, 0));
     EXPECT_FALSE(gEngines[0].suspended);
     EXPECT_EQ(gEngines[0].owner, 0x4242u);
-    EXPECT_TRUE(gEngines[1].suspended);
-    EXPECT_EQ(gEngines[1].owner, kOwnerSleep);
+    EXPECT_EQ(gEngines[1].suspended, kFittedEngines > 1);
+    EXPECT_EQ(gEngines[1].owner == kOwnerSleep, kFittedEngines > 1);
     EXPECT_NE(se_model::log().find("leaving IRQ enabled"), std::string::npos) << se_model::log();
 
     // Repeat suspend while SE2 is already suspended must be a no-op for SE2.
     tegra_se_release(1, 0x4242);
     suspendEngines(20);
     EXPECT_TRUE(gEngines[0].suspended);
-    EXPECT_TRUE(gEngines[1].suspended);
+    EXPECT_EQ(gEngines[1].suspended, kFittedEngines > 1);
 
     tegra_se_resume();
     EXPECT_FALSE(gEngines[0].suspended);

@@ -51,6 +51,7 @@ host_library(
     srcs = [
         DP + "TegraDpaux1.cpp",
         DP + "TegraSor1.cpp",
+        "//kits/SwitchBoard:SwitchBoard.h",
         "//kits/SwitchCAR:SwitchCAR.cpp",
     ],
     hdrs = [DP + n for n in [

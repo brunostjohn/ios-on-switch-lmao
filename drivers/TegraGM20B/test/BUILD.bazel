@@ -2174,3 +2174,21 @@ gm20b_test(
     defines = ['GPU2CDE_BIN=\\"$(rootpath //drivers/TegraGM20B:firmware/nvidia/gm20b/gpu2cde.bin)\\"'],
     driver_hdrs = True,
 )
+
+# rail_icosa.c's GPU table, floor, ceiling and thermal trips against L4T's tegra210-dvfs.c (the vendored excerpt) and the
+# pinned Icosa DTB.
+py_test(
+    name = "icosa_gpu_table_test",
+    size = "small",
+    srcs = ["icosa_gpu_table_test.py"],
+    args = [
+        "$(rootpath //drivers/TegraGM20B:rail_icosa.c)",
+        "$(rootpath l4t_tegra210_gpu_dvfs.txt)",
+        "$(rootpath //bazel/pinned:firmware/icosa-sku0.dtb)",
+    ],
+    data = [
+        "l4t_tegra210_gpu_dvfs.txt",
+        "//bazel/pinned:firmware/icosa-sku0.dtb",
+        "//drivers/TegraGM20B:rail_icosa.c",
+    ],
+)

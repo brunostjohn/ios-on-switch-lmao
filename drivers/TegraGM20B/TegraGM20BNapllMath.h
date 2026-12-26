@@ -346,4 +346,45 @@ static inline uint32_t tgm_napll_select_rate_khz(uint32_t target_khz, int ceil_u
 	return selected;
 }
 
+
+/* The fixed PLL's pick as a frequency margin (the Switch v1: GM20B B1 has no NAPLL here, and its T210 NA table already
+ * needs ~950 mV near the top, so tgm_napll_select_rate_khz's voltage margin would refuse every row): row k is taken when
+ * the table's NA voltage of the first row at or above k * (100 + margin_pct) / 100 fits ceil_uv, i.e. the clock runs
+ * margin_pct below what that voltage is rated for. A row whose margin lands past the table's last row does not fit. */
+static inline uint32_t tgm_fixed_select_rate_khz(uint32_t target_khz, int ceil_uv, int margin_pct,
+						  uint32_t (*row_khz)(int),
+						  int (*row_na_uv)(uint32_t, int), int speedo,
+						  uint32_t *highest_fit_khz)
+{
+	uint32_t k = 0;
+	uint32_t best = 0;
+	uint32_t selected = 0;
+	int fits = 1;
+	int i = 0;
+
+	if (highest_fit_khz)
+		*highest_fit_khz = 0u;
+	if (!row_khz || !row_na_uv || ceil_uv <= 0 || margin_pct < 0 || speedo <= 0)
+		return 0u;
+	for (i = 0; (k = row_khz(i)) != 0u; i++) {
+		const uint64_t want = ((uint64_t)k * (uint64_t)(100 + margin_pct) + 99u) / 100u;
+		uint32_t r = 0;
+		int j = 0;
+		int v = 0;
+
+		for (j = i; (r = row_khz(j)) != 0u && (uint64_t)r < want; j++)
+			;
+		v = r ? row_na_uv(r, speedo) : 0;
+		fits = fits && v > 0 && v <= ceil_uv;
+		if (!fits)
+			break;
+		best = k;
+		if (k <= target_khz)
+			selected = k;
+	}
+	if (highest_fit_khz)
+		*highest_fit_khz = best;
+	return selected;
+}
+
 #endif
