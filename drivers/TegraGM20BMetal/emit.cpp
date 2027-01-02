@@ -22,7 +22,9 @@ constexpr uint32_t kBlendPerTarget =
     0x1e00;  // SET_BLEND_PER_TARGET_SEPARATE_FOR_ALPHA(j), then its ops and coefficients
 constexpr uint32_t kRegisterCount[2] = {0x204c, 0x214c};  // SET_PIPELINE_REGISTER_COUNT(vertex B, pixel)
 constexpr uint32_t kAttribute = 0x1160;                   // SET_VERTEX_ATTRIBUTE_A(i)
-constexpr uint32_t kStreamFormat = 0x1c00;                // SET_VERTEX_STREAM_A_FORMAT(s), 16 bytes apart
+constexpr uint32_t kStreamInstance = 0x1880;              // SET_VERTEX_STREAM_INSTANCE_A(s) .. _B, 4 bytes apart
+constexpr uint32_t kStreamFormat = 0x1c00;                // SET_VERTEX_STREAM_A_FORMAT(s) .. _B, 16 bytes apart
+constexpr uint32_t kStreamFrequency = 0x1c0c;             // SET_VERTEX_STREAM_A_FREQUENCY(s) .. _B, 16 bytes apart
 constexpr uint32_t kOpAdd = 0x8006, kZero = 0x4000;
 constexpr uint32_t kViewportClipBase = 0x181c;  // NVK's, z_clamp_zero_one in bit 0
 
@@ -96,45 +98,196 @@ struct VertexFormat {
     uint8_t widths, type, swap;
 };
 
-VertexFormat vertexFormat(unsigned format)
+VertexFormat vertexFormat(unsigned format, bool scaled)
 {
-    constexpr uint8_t kSnorm = 1, kUnorm = 2, kUint = 4, kFloat = 7;
+    constexpr uint8_t kSnorm = 1, kUnorm = 2, kSint = 3, kUint = 4, kUscaled = 5, kSscaled = 6, kFloat = 7;
     constexpr uint8_t kR32G32B32A32 = 0x01, kR32G32B32 = 0x02, kR16G16B16A16 = 0x03, kR32G32 = 0x04, kR16G16B16 = 0x05,
-                      kR8G8B8A8 = 0x0a, kR16G16 = 0x0f, kR32 = 0x12;
+                      kR8G8B8A8 = 0x0a, kR16G16 = 0x0f, kR32 = 0x12, kR8G8B8 = 0x13, kR8G8 = 0x18, kR16 = 0x1b,
+                      kR8 = 0x1d, kA2B10G10R10 = 0x30, kB10G11R11 = 0x31;
+    VertexFormat f = {0, 0, 0};
+    bool scalable = false;
     switch (format) {
+    case 1:  // UChar2
+        f = {kR8G8, kUint, 0};
+        scalable = true;
+        break;
+    case 2:  // UChar3
+        f = {kR8G8B8, kUint, 0};
+        scalable = true;
+        break;
+    case 3:  // UChar4
+        f = {kR8G8B8A8, kUint, 0};
+        scalable = true;
+        break;
+    case 4:  // Char2
+        f = {kR8G8, kSint, 0};
+        scalable = true;
+        break;
+    case 5:  // Char3
+        f = {kR8G8B8, kSint, 0};
+        scalable = true;
+        break;
+    case 6:  // Char4
+        f = {kR8G8B8A8, kSint, 0};
+        scalable = true;
+        break;
+    case 7:  // UChar2Normalized
+        f = {kR8G8, kUnorm, 0};
+        break;
+    case 8:  // UChar3Normalized
+        f = {kR8G8B8, kUnorm, 0};
+        break;
     case 9:  // UChar4Normalized
-        return {kR8G8B8A8, kUnorm, 0};
+        f = {kR8G8B8A8, kUnorm, 0};
+        break;
+    case 10:  // Char2Normalized
+        f = {kR8G8, kSnorm, 0};
+        break;
+    case 11:  // Char3Normalized
+        f = {kR8G8B8, kSnorm, 0};
+        break;
     case 12:  // Char4Normalized
-        return {kR8G8B8A8, kSnorm, 0};
+        f = {kR8G8B8A8, kSnorm, 0};
+        break;
     case 13:  // UShort2
-        return {kR16G16, kUint, 0};
+        f = {kR16G16, kUint, 0};
+        scalable = true;
+        break;
+    case 14:  // UShort3
+        f = {kR16G16B16, kUint, 0};
+        scalable = true;
+        break;
+    case 15:  // UShort4
+        f = {kR16G16B16A16, kUint, 0};
+        scalable = true;
+        break;
+    case 16:  // Short2
+        f = {kR16G16, kSint, 0};
+        scalable = true;
+        break;
+    case 17:  // Short3
+        f = {kR16G16B16, kSint, 0};
+        scalable = true;
+        break;
+    case 18:  // Short4
+        f = {kR16G16B16A16, kSint, 0};
+        scalable = true;
+        break;
     case 19:  // UShort2Normalized
-        return {kR16G16, kUnorm, 0};
+        f = {kR16G16, kUnorm, 0};
+        break;
+    case 20:  // UShort3Normalized
+        f = {kR16G16B16, kUnorm, 0};
+        break;
     case 21:  // UShort4Normalized
-        return {kR16G16B16A16, kUnorm, 0};
+        f = {kR16G16B16A16, kUnorm, 0};
+        break;
     case 22:  // Short2Normalized
-        return {kR16G16, kSnorm, 0};
+        f = {kR16G16, kSnorm, 0};
+        break;
+    case 23:  // Short3Normalized
+        f = {kR16G16B16, kSnorm, 0};
+        break;
     case 24:  // Short4Normalized
-        return {kR16G16B16A16, kSnorm, 0};
+        f = {kR16G16B16A16, kSnorm, 0};
+        break;
     case 25:  // Half2
-        return {kR16G16, kFloat, 0};
+        f = {kR16G16, kFloat, 0};
+        break;
     case 26:  // Half3
-        return {kR16G16B16, kFloat, 0};
+        f = {kR16G16B16, kFloat, 0};
+        break;
     case 27:  // Half4
-        return {kR16G16B16A16, kFloat, 0};
+        f = {kR16G16B16A16, kFloat, 0};
+        break;
     case 28:  // Float
-        return {kR32, kFloat, 0};
+        f = {kR32, kFloat, 0};
+        break;
     case 29:  // Float2
-        return {kR32G32, kFloat, 0};
+        f = {kR32G32, kFloat, 0};
+        break;
     case 30:  // Float3
-        return {kR32G32B32, kFloat, 0};
+        f = {kR32G32B32, kFloat, 0};
+        break;
     case 31:  // Float4
-        return {kR32G32B32A32, kFloat, 0};
+        f = {kR32G32B32A32, kFloat, 0};
+        break;
+    case 32:  // Int
+        f = {kR32, kSint, 0};
+        break;
+    case 33:  // Int2
+        f = {kR32G32, kSint, 0};
+        break;
+    case 34:  // Int3
+        f = {kR32G32B32, kSint, 0};
+        break;
+    case 35:  // Int4
+        f = {kR32G32B32A32, kSint, 0};
+        break;
+    case 36:  // UInt
+        f = {kR32, kUint, 0};
+        break;
+    case 37:  // UInt2
+        f = {kR32G32, kUint, 0};
+        break;
+    case 38:  // UInt3
+        f = {kR32G32B32, kUint, 0};
+        break;
+    case 39:  // UInt4
+        f = {kR32G32B32A32, kUint, 0};
+        break;
+    case 40:  // Int1010102Normalized
+        f = {kA2B10G10R10, kSnorm, 0};
+        break;
+    case 41:  // UInt1010102Normalized
+        f = {kA2B10G10R10, kUnorm, 0};
+        break;
     case 42:  // UChar4Normalized_BGRA
-        return {kR8G8B8A8, kUnorm, 1};
+        f = {kR8G8B8A8, kUnorm, 1};
+        break;
+    case 45:  // UChar
+        f = {kR8, kUint, 0};
+        scalable = true;
+        break;
+    case 46:  // Char
+        f = {kR8, kSint, 0};
+        scalable = true;
+        break;
+    case 47:  // UCharNormalized
+        f = {kR8, kUnorm, 0};
+        break;
+    case 48:  // CharNormalized
+        f = {kR8, kSnorm, 0};
+        break;
+    case 49:  // UShort
+        f = {kR16, kUint, 0};
+        scalable = true;
+        break;
+    case 50:  // Short
+        f = {kR16, kSint, 0};
+        scalable = true;
+        break;
+    case 51:  // UShortNormalized
+        f = {kR16, kUnorm, 0};
+        break;
+    case 52:  // ShortNormalized
+        f = {kR16, kSnorm, 0};
+        break;
+    case 53:  // Half
+        f = {kR16, kFloat, 0};
+        break;
+    case 54:  // FloatRG11B10
+        f = {kB10G11R11, kFloat, 0};
+        break;
     default:
         return {0, 0, 0};
     }
+    if (scaled) {
+        if (!scalable)
+            return {0, 0, 0};
+        f.type = f.type == kUint ? kUscaled : kSscaled;
+    }
+    return f;
 }
 
 // "a<i>=format:offset:buffer:stride:stepFunction:stepRate"
@@ -142,20 +295,29 @@ struct Attribute {
     unsigned format, offset, buffer, stride, step, rate;
 };
 
+struct StreamInfo {
+    unsigned stream, stride, step, rate;
+};
+
 }  // namespace
 
 bool emitVertexInput(const std::string &keyFields, const std::vector<uint32_t> &attributes,
-                     std::vector<EmitRegister> &out, std::string &why)
+                     std::vector<EmitRegister> &out, std::string &why, uint32_t scaledLocations)
 {
     std::vector<EmitStream> streams;
-    return emitVertexInput(keyFields, attributes, out, streams, why);
+    return emitVertexInput(keyFields, attributes, out, streams, why, scaledLocations);
 }
 
 bool emitVertexInput(const std::string &keyFields, const std::vector<uint32_t> &attributes,
-                     std::vector<EmitRegister> &out, std::vector<EmitStream> &laidOut, std::string &why)
+                     std::vector<EmitRegister> &out, std::vector<EmitStream> &laidOut, std::string &why,
+                     uint32_t scaledLocations)
 {
-    constexpr uint32_t kStreamEnable = 1u << 12, kStepPerVertex = 1;
+    constexpr uint32_t kStreamEnable = 1u << 12, kStepPerVertex = 1, kStepPerInstance = 2;
     constexpr uint32_t kSourceInactive = 1u << 6, kInactive = kSourceInactive | 0x01u << 21 | 7u << 27;
+    if (attributes.size() > 32) {
+        why = "more than 32 fixed-function vertex attributes";
+        return false;
+    }
     std::map<unsigned, Attribute> descriptor;
     for (size_t at = 0; at < keyFields.size();) {
         size_t end = keyFields.find(' ', at);
@@ -172,31 +334,40 @@ bool emitVertexInput(const std::string &keyFields, const std::vector<uint32_t> &
     }
     std::vector<uint32_t> sorted(attributes);
     std::sort(sorted.begin(), sorted.end());
-    std::map<unsigned, unsigned> streams;  // Metal buffer index -> its stream, densely in buffer-index order
-    for (uint32_t index : sorted) {
+    std::map<unsigned, StreamInfo> streams;  // Metal buffer index -> its stream, densely in buffer-index order
+    for (uint32_t location = 0; location < sorted.size(); location++) {
+        const uint32_t index = sorted[location];
         const auto it = descriptor.find(index);
         if (it == descriptor.end()) {
             why = "the vertex function reads attribute " + std::to_string(index) + ", which the descriptor lacks";
             return false;
         }
-        if (!vertexFormat(it->second.format).widths || it->second.step != kStepPerVertex) {
+        const Attribute &a = it->second;
+        const bool scaled = (scaledLocations >> location & 1u) != 0;
+        const bool validStep = a.step == kStepPerVertex || (a.step == kStepPerInstance && a.rate > 0);
+        if (!vertexFormat(a.format, scaled).widths || !validStep) {
             why = "attribute " + std::to_string(index) + " is fetched in the shader (its format or step)";
             return false;
         }
-        streams[it->second.buffer] = 0;
+        const auto [slot, inserted] = streams.emplace(a.buffer, StreamInfo{0, a.stride, a.step, a.rate});
+        if (!inserted &&
+            (slot->second.stride != a.stride || slot->second.step != a.step || slot->second.rate != a.rate)) {
+            why = "attributes on vertex buffer " + std::to_string(a.buffer) + " disagree on layout";
+            return false;
+        }
     }
     unsigned next = 0;
-    for (auto &[buffer, stream] : streams)
-        stream = next++;
+    for (auto &[buffer, info] : streams)
+        info.stream = next++;
     for (uint32_t location = 0; location < 32; location++) {
         if (location >= sorted.size()) {
             out.push_back({kAttribute + 4 * location, kInactive, true});
             continue;
         }
         const Attribute &a = descriptor[sorted[location]];
-        const VertexFormat f = vertexFormat(a.format);
+        const VertexFormat f = vertexFormat(a.format, (scaledLocations >> location & 1u) != 0);
         out.push_back({kAttribute + 4 * location,
-                       streams[a.buffer] | (a.offset & 0x3fff) << 7 | uint32_t(f.widths) << 21 |
+                       streams[a.buffer].stream | (a.offset & 0x3fff) << 7 | uint32_t(f.widths) << 21 |
                            uint32_t(f.type) << 27 | uint32_t(f.swap) << 31,
                        true});
     }
@@ -204,18 +375,17 @@ bool emitVertexInput(const std::string &keyFields, const std::vector<uint32_t> &
     if (streams.empty())
         out.push_back({kStreamFormat, 0, false});
     laidOut.clear();
-    for (const auto &[buffer, stream] : streams) {
-        unsigned stride = 0;
-        for (const auto &[i, a] : descriptor)
-            if (a.buffer == buffer)
-                stride = a.stride;
-        const bool bindStride = stride == UINT32_MAX;  // TegraGM20BMetalPipelineKey.h's dynamic stride: the draw's
+    for (const auto &[buffer, info] : streams) {
+        const bool bindStride = info.stride == UINT32_MAX;  // TegraGM20BMetalPipelineKey.h's dynamic stride: the draw's
         // SET_VERTEX_STREAM_A_FORMAT's STRIDE is bits 11:0; m2v pulls a layout past maxVertexInputBindingStride (2048)
-        if (!bindStride && stride > 0xfff) {
+        if (!bindStride && info.stride > 0xfff) {
             why = "vertex buffer " + std::to_string(buffer) + " fetched by fixed function at a stride past 12 bits";
             return false;
         }
-        out.push_back({kStreamFormat + 0x10 * stream, kStreamEnable | (bindStride ? 0 : stride), true});
+        const bool instanced = info.step == kStepPerInstance;
+        out.push_back({kStreamFormat + 0x10 * info.stream, kStreamEnable | (bindStride ? 0 : info.stride), true});
+        out.push_back({kStreamInstance + 4 * info.stream, instanced ? 1u : 0u, true});
+        out.push_back({kStreamFrequency + 0x10 * info.stream, instanced ? info.rate : 0u, instanced});
         laidOut.push_back({uint8_t(buffer), bindStride});
     }
     return true;
@@ -297,7 +467,7 @@ std::set<uint32_t> emittableMethods()
     for (uint32_t location = 0; location < 32; location++)
         out.insert(kAttribute + 4 * location);
     for (uint32_t stream = 0; stream < kStreams; stream++)
-        out.insert(kStreamFormat + 0x10 * stream);
+        out.insert({kStreamFormat + 0x10 * stream, kStreamFrequency + 0x10 * stream, kStreamInstance + 4 * stream});
     return out;
 }
 

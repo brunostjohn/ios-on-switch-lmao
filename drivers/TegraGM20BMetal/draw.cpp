@@ -228,7 +228,10 @@ bool RenderEncoder::draw(uint32_t primitive, uint32_t first, uint32_t count, uin
         if (!count || !instances)
             return true;
     }
-    if (!prepare(pl, primitive, first, first, count, false, why, pre.hasVp0Limit ? &pre : nullptr))
+    const uint32_t prepInstances =
+        (amplifies() && instancedAmplification(*pl)) ? instances * amplifications_ : instances;
+    if (!prepare(pl, primitive, first, first, count, false, prepInstances, baseInstance, why,
+                 pre.hasVp0Limit ? &pre : nullptr))
         return skippedDraw();
     const MixedDraw mixed = __builtin_expect(rasterSamples_ <= samples_, 1) ? MixedDraw::Whole : mixedForm(*emitted_);
     const bool split = splitsSamples(mixed);
@@ -582,7 +585,9 @@ bool RenderEncoder::drawIndexed(uint32_t primitive, uint32_t count, uint32_t ind
         readBits_ |= pl->fetchBits;
         ordered = orderedFetch(*pl, {primitive, count, instances, false, true});
     }
-    const bool prepared = prepare(pl, primitive, baseVertex, 0, 0, true, why);
+    const uint32_t prepInstances =
+        (amplifies() && instancedAmplification(*pl)) ? instances * amplifications_ : instances;
+    const bool prepared = prepare(pl, primitive, baseVertex, 0, 0, true, prepInstances, baseInstance, why);
     drawIndices_ = nullptr;
     if (!prepared)
         return skippedDraw();
@@ -672,7 +677,7 @@ bool RenderEncoder::indirect(uint32_t primitive, bool indexed, const Buffer *arg
     const uint32_t inside = argumentWordsInside(arguments->length, offset, bytes / 4);
     called_ = true;
     indirectGeometry_ = true;
-    const bool prepared = prepare(form, primitive, 0, 0, UINT32_MAX, indexed, why);
+    const bool prepared = prepare(form, primitive, 0, 0, UINT32_MAX, indexed, UINT32_MAX, 0, why);
     indirectGeometry_ = false;
     if (!prepared)
         return skippedDraw();
@@ -812,7 +817,7 @@ bool RenderEncoder::executeSlots(const IcbExecute &x, const char **why)
     }
     called_ = true;
     indirectGeometry_ = true;
-    const bool prepared = prepare(form, x.primitive, 0, 0, UINT32_MAX, x.indexed, why);
+    const bool prepared = prepare(form, x.primitive, 0, 0, UINT32_MAX, x.indexed, UINT32_MAX, 0, why);
     indirectGeometry_ = false;
     if (!prepared)
         return skippedDraw();

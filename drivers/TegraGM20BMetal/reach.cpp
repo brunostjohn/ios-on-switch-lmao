@@ -148,6 +148,8 @@ Pipeline *Device::reachTwin(Pipeline &pl, const char **why)
     memcpy(t.push, pl.push, sizeof t.push);
     t.pushMask = pl.pushMask;
     memcpy(t.streamStride, pl.streamStride, sizeof t.streamStride);
+    memcpy(t.streamDivisor, pl.streamDivisor, sizeof t.streamDivisor);
+    t.instancedStreams = pl.instancedStreams;
     for (const uint32_t k : {0u, 2u, 3u}) {
         t.setSlot[k] = pl.setSlot[k];
         t.heapSlot[k] = pl.heapSlot[k];

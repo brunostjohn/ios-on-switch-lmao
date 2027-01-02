@@ -161,6 +161,7 @@ pub struct NmbDirectDraw {
     pub array_length_word: u32,
     pub viewport_count_word: u32,
     pub pulled_attributes: u32,
+    pub scaled_attributes: u32,
     pub variant: *const c_char,
     pub spill: [*const u32; 2],
     pub spill_words: [u32; 2],

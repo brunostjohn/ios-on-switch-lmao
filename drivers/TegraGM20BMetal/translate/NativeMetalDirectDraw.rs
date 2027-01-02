@@ -140,6 +140,29 @@ pub(crate) fn settle(
     })
 }
 
+fn is_scaled_vertex_format(format: metal2vulkan::vk::Format) -> bool {
+    use metal2vulkan::vk::Format as F;
+    matches!(
+        format,
+        F::R8_USCALED
+            | F::R8G8_USCALED
+            | F::R8G8B8_USCALED
+            | F::R8G8B8A8_USCALED
+            | F::R8_SSCALED
+            | F::R8G8_SSCALED
+            | F::R8G8B8_SSCALED
+            | F::R8G8B8A8_SSCALED
+            | F::R16_USCALED
+            | F::R16G16_USCALED
+            | F::R16G16B16_USCALED
+            | F::R16G16B16A16_USCALED
+            | F::R16_SSCALED
+            | F::R16G16_SSCALED
+            | F::R16G16B16_SSCALED
+            | F::R16G16B16A16_SSCALED
+    )
+}
+
 pub(crate) fn draw_of(
     run: &Run,
     pipeline: &RenderPipeline,
@@ -187,6 +210,12 @@ pub(crate) fn draw_of(
             .iter()
             .filter(|a| a.attribute < 32)
             .fold(0, |mask, a| mask | 1 << a.attribute),
+        scaled_attributes: pipeline
+            .vertex_input
+            .attributes
+            .iter()
+            .filter(|a| a.location < 32 && is_scaled_vertex_format(a.format))
+            .fold(0, |mask, a| mask | 1 << a.location),
         variant: variant.as_ptr(),
         spill: [spills[0].as_ptr(), spills[1].as_ptr()],
         spill_words: [spills[0].len() as u32, spills[1].len() as u32],
@@ -401,10 +430,10 @@ pub(crate) fn stage_order(pipeline: &RenderPipeline) -> Result<Vec<usize>, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{GUEST_BASE_FRAGMENT, GUEST_BASES, guest_base, hole_stages};
+    use super::{GUEST_BASE_FRAGMENT, GUEST_BASES, guest_base, hole_stages, is_scaled_vertex_format};
     use metal2vulkan::bind::FieldLocation;
     use metal2vulkan::pipeline::{SlotClass, SlotRef, Stage};
-    use metal2vulkan::vk::ShaderStageFlags as S;
+    use metal2vulkan::vk::{Format as F, ShaderStageFlags as S};
 
     fn buffer(stage: Stage, index: u32) -> SlotRef {
         SlotRef {
@@ -468,5 +497,39 @@ mod tests {
         assert_eq!(hole_stages(S::VERTEX), 1);
         assert_eq!(hole_stages(S::FRAGMENT), 2);
         assert_eq!(hole_stages(S::TESSELLATION_CONTROL), 0);
+    }
+
+    #[test]
+    fn scaled_vertex_formats_are_exactly_the_eight_and_sixteen_bit_scaled_ones() {
+        for f in [
+            F::R8_USCALED,
+            F::R8G8_USCALED,
+            F::R8G8B8_USCALED,
+            F::R8G8B8A8_USCALED,
+            F::R8_SSCALED,
+            F::R8G8_SSCALED,
+            F::R8G8B8_SSCALED,
+            F::R8G8B8A8_SSCALED,
+            F::R16_USCALED,
+            F::R16G16_USCALED,
+            F::R16G16B16_USCALED,
+            F::R16G16B16A16_USCALED,
+            F::R16_SSCALED,
+            F::R16G16_SSCALED,
+            F::R16G16B16_SSCALED,
+            F::R16G16B16A16_SSCALED,
+        ] {
+            assert!(is_scaled_vertex_format(f), "{f:?}");
+        }
+        for f in [
+            F::R8_UINT,
+            F::R8G8B8A8_UNORM,
+            F::R16G16_SINT,
+            F::R32G32_SFLOAT,
+            F::R32G32_UINT,
+            F::A2B10G10R10_UNORM_PACK32,
+        ] {
+            assert!(!is_scaled_vertex_format(f), "{f:?}");
+        }
     }
 }

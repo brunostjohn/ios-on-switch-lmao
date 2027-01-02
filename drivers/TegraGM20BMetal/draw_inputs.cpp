@@ -226,8 +226,9 @@ DrawGeometry RenderEncoder::geometry(const Pipeline &pl, uint32_t primitive, int
     const Bound &m = bufs_[0][2];
     const Bound &v = pl.rec->vertexSlot < 31 ? bufs_[0][pl.rec->vertexSlot] : bufs_[0][0];
     // only what the recording copied (setBytes) is read: a transform, vertices or indices in a buffer leave it unbounded
-    g.bounded = !indirectGeometry_ && pl.caTransform && pl.positionComponents && (primitive == 3 || primitive == 4) &&
-                !m.buffer && m.cpu && m.size >= 64 && !v.buffer && v.cpu && pl.rec->vertexSlot < 31;
+    g.bounded = !indirectGeometry_ && pl.caTransform && pl.positionComponents && !(pl.instancedStreams & 1u) &&
+                (primitive == 3 || primitive == 4) && !m.buffer && m.cpu && m.size >= 64 && !v.buffer && v.cpu &&
+                pl.rec->vertexSlot < 31;
     g.bounded &= !g.indices || drawIndexCpuSafe_;
     if (g.bounded) {
         g.matrix = m.cpu;
