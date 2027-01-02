@@ -33,13 +33,19 @@ class SileoPopupTests(unittest.TestCase):
     def test_actual_queue_modes_preserve_transactions_and_legacy_layout(self):
         sileo_popup.adapt(self.root)
         source = self.path.read_text()
+        self.assertNotIn('popupLock', source)
+        state = next(line for line in source.splitlines() if 'switchPopupTransitionDepth =' in line)
         policy = method(source, '    private var switchUsesScenePopupDock: Bool')
         policy = policy.replace('if #available(iOS 27.0, *)', 'if SwitchRuntime.modern')
         popup = source[
             source.index('    func presentPopup()') : source.index('    override func traitCollectionDidChange')
         ]
+        layout = method(source, '    override func viewDidLayoutSubviews()')
         fixture = Path(__file__).with_name('sileo_popup_test.swift').read_text()
-        fixture = fixture.replace(method(fixture, '    func sourceMethods()'), policy + '\n' + popup)
+        fixture = fixture.replace(
+            method(fixture, '    func sourceMethods()'),
+            '\n'.join((state, policy, popup, layout)),
+        )
         program = self.root / 'main.swift'
         program.write_text(fixture)
         executable = str(self.root / 'popup')
@@ -101,6 +107,11 @@ class SileoPopupTests(unittest.TestCase):
         self.path.write_text(
             self.path.read_text().replace('self.view.frame.width >= 768', 'self.view.frame.width >= 800')
         )
+        with self.assertRaisesRegex(ValueError, 'source pin'):
+            sileo_popup.adapt(self.root)
+
+    def test_locking_pin_drift_is_rejected(self):
+        self.path.write_text(self.path.read_text().replace('popupLock.wait()', 'popupLock.wait(); _ = popupLock', 1))
         with self.assertRaisesRegex(ValueError, 'source pin'):
             sileo_popup.adapt(self.root)
 
