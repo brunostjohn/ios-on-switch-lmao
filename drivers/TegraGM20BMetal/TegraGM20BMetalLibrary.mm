@@ -4,8 +4,44 @@
 #import "TegraGM20BMetalPipelineKey.h"
 #import "TegraGM20BMetalStatesKey.h"
 #include <os/log.h>
+#include <cstring>
+#include "compile_request.h"
 #include "function_constants_key.h"
 #include "metallib.h"
+
+static SwitchMetalBitCodeHash computeBitCodeHash(SwitchMetalFunction *f, const gm20b::MetallibFunctions &functions,
+                                                 const std::string &canonicalConstants)
+{
+    gm20b::Digest base{};
+    if (f->_air) {
+        base = *f->_air;
+    } else if (f->_source && f->_source->bytes) {
+        if (const auto it = functions.bitcode.find(f->_libraryName); it != functions.bitcode.end()) {
+            base = gm20b::sha256(f->_source->bytes + it->second.first, it->second.second);
+        } else {
+            base = gm20b::sha256(f->_libraryName.data(), f->_libraryName.size());
+        }
+    } else {
+        base = gm20b::sha256(f->_libraryName.data(), f->_libraryName.size());
+    }
+    const std::string called = f.name.UTF8String ?: "";
+    const bool renamed = !called.empty() && called != f->_libraryName;
+    if (!canonicalConstants.empty() || renamed) {
+        std::string input;
+        input.reserve(base.size() + 1 + called.size() + 1 + canonicalConstants.size());
+        input.append(reinterpret_cast<const char *>(base.data()), base.size());
+        input.push_back('\0');
+        if (renamed)
+            input.append(called);
+        input.push_back('\0');
+        input.append(canonicalConstants);
+        base = gm20b::sha256(input.data(), input.size());
+    }
+    SwitchMetalBitCodeHash out{};
+    static_assert(sizeof(out.key) == sizeof(base));
+    memcpy(out.key, base.data(), sizeof(out.key));
+    return out;
+}
 
 // The function list entry's TESS tag in the AIR slice the facade read (MetallibEntries.h); false where the facade read none
 static bool ownTess(SwitchMetalFunction *f, switch_metal::FunctionTess &tess)
@@ -20,6 +56,11 @@ static bool ownTess(SwitchMetalFunction *f, switch_metal::FunctionTess &tess)
 - (MTLFunctionType)functionType
 {
     return MTLFunctionType(_type);
+}
+
+- (const SwitchMetalBitCodeHash *)bitCodeHash
+{
+    return &_bitCodeHash;
 }
 
 - (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary
@@ -139,6 +180,11 @@ static id functionNotFound(NSString *name, NSError **error)
     if (const auto air = _airHashes.find(f->_libraryName); air != _airHashes.end())
         f->_air = air->second;
     f.name = specializedName.length ? specializedName : libraryName;
+    const std::string canonicalConstants = f->_constants.empty() ? std::string()
+                                                                 : [self canonicalConstants:f->_constants
+                                                                                forFunction:f->_libraryName
+                                                                                nameIndexed:true];
+    f->_bitCodeHash = computeBitCodeHash(f, _functions, canonicalConstants);
     f->_stageHash = gm20b::stageHash({::libraryName(f), f->_constants});
     return f;
 }

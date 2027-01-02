@@ -646,7 +646,7 @@ MTLFence	label	label	I	21H461,24B119	raw
 MTLFence	label	setLabel:	I	21H461,24B119	raw
 MTLFunction	-	arguments	-	21H461,24B119	zero
 MTLFunction	-	bindings	-	21H461,24B119	zero
-MTLFunction	-	bitCodeHash	-	21H461,24B119	zero
+MTLFunction	-	bitCodeHash	-	21H461,24B119	raw
 MTLFunction	-	bitcodeData	-	21H461,24B119	zero
 MTLFunction	-	filePath	-	21H461,24B119	zero
 MTLFunction	-	importedLibraries	-	21H461,24B119	zero

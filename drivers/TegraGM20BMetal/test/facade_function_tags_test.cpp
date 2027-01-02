@@ -4,6 +4,7 @@
 // below are what an M-series Mac's Metal gives for it (the same as the tag reader gave for all 10753 functions of the macOS
 // 27.2 MPS, MPSGraph, Core Image, CoreUI, Vision, RenderBox and QuartzCore metallibs).
 #include "facade_harness.h"
+#include "SwitchRefusal.h"
 #include "../compile_request.h"
 #include "../function_attributes.h"
 #include "../reflection_blob.h"
@@ -11,8 +12,12 @@
 #include "../../../kits/SwitchSeedPack/SwitchSeedStore.h"
 #include "bazel/testing/fresh_process.h"
 
+#include <array>
+#include <cstring>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 
 namespace {
 
@@ -224,6 +229,142 @@ void specializedAttributesWithNoCompiler()
     EXPECT_EQ(attributes(specialized.stageInputAttributes), "nil");
 }
 
+std::string unhashedThinMetallib(const std::vector<std::string> &functions, const std::vector<std::string> &bitcodes)
+{
+    std::vector<uint8_t> slice(0x58);
+    memcpy(slice.data(), "MTLB", 4);
+    std::vector<uint8_t> list(4);
+    made_metallib::put(list, 0, uint32_t(functions.size()));
+    uint64_t placed = 0;
+    for (size_t i = 0; i < functions.size(); i++) {
+        std::vector<uint8_t> e(4);
+        made_metallib::tag(e, "NAME", functions[i].c_str(), uint16_t(functions[i].size() + 1));
+        const uint8_t type = 2;
+        made_metallib::tag(e, "TYPE", &type, 1);
+        const uint64_t offsets[3] = {0, 0, placed};
+        const uint64_t size = bitcodes[i].size();
+        made_metallib::tag(e, "OFFT", offsets, sizeof offsets);
+        made_metallib::tag(e, "MDSZ", &size, sizeof size);
+        e.insert(e.end(), {'E', 'N', 'D', 'T'});
+        made_metallib::put(e, 0, uint32_t(e.size()));
+        list.insert(list.end(), e.begin(), e.end());
+        placed += size;
+    }
+    made_metallib::put(slice, 24, uint64_t(slice.size()));
+    made_metallib::put(slice, 32, uint64_t(list.size() - 4));
+    slice.insert(slice.end(), list.begin(), list.end());
+    made_metallib::put(slice, 72, uint64_t(slice.size()));
+    made_metallib::put(slice, 80, placed);
+    for (const std::string &b : bitcodes)
+        slice.insert(slice.end(), b.begin(), b.end());
+    return {slice.begin(), slice.end()};
+}
+
+gm20b::AirHash readBitCodeHash(id<MTLFunction> f)
+{
+    const SEL sel = sel_registerName("bitCodeHash");
+    const auto *ptr = reinterpret_cast<const uint8_t *(*)(id, SEL)>(objc_msgSend)(f, sel);
+    EXPECT_NE(ptr, nullptr);
+    gm20b::AirHash out{};
+    if (ptr)
+        memcpy(out.data(), ptr, out.size());
+    return out;
+}
+
+void bitCodeHashAnswers()
+{
+    id<MTLDevice> device = open(writePack(packKey(MTLPixelFormatBGRA8Unorm)));
+    ASSERT_TRUE(device != nil);
+    const char *probe = getenv("SWITCH_FUNCTION_TAGS_PROBE");
+    ASSERT_TRUE(probe != nullptr);
+    NSError *error = nil;
+    id<MTLLibrary> library = [device newLibraryWithFile:@(probe) error:&error];
+    ASSERT_TRUE(library != nil) << text(error);
+
+    std::map<std::string, gm20b::AirHash> expectedHashes;
+    ASSERT_TRUE(gm20b::metallibAirHashes(probe, expectedHashes));
+
+    const SEL bitCodeHashSel = sel_registerName("bitCodeHash");
+    const uint64_t zeroKey = switch_refusal_key("gm20b", "selector.zero");
+    Class fnClass = Nil;
+    for (const Measured &m : kProbe) {
+        id<MTLFunction> f = [library newFunctionWithName:@(m.function)];
+        ASSERT_TRUE(f != nil) << m.function;
+        fnClass = object_getClass(f);
+        Method method = class_getInstanceMethod(fnClass, bitCodeHashSel);
+        ASSERT_NE(method, nullptr);
+        EXPECT_STREQ(method_getTypeEncoding(method), "r^{?=[32C]}16@0:8");
+        EXPECT_EQ(readBitCodeHash(f), expectedHashes.at(m.function)) << m.function;
+    }
+    ASSERT_NE(fnClass, Nil);
+    const uint64_t selKey = switch_refusal_key_with(zeroKey, uintptr_t(bitCodeHashSel) * 31 + uintptr_t(fnClass));
+    EXPECT_TRUE(switch_refusal_first(selKey)) << "bitCodeHash must not fall through to answerZero";
+
+    id<MTLFunction> plain = [library newFunctionWithName:@"k_plain"];
+    id<MTLFunction> emptySpec =
+        [library newFunctionWithName:@"k_plain" constantValues:[MTLFunctionConstantValues new] error:&error];
+    ASSERT_TRUE(emptySpec != nil) << text(error);
+    EXPECT_EQ(readBitCodeHash(emptySpec), readBitCodeHash(plain));
+
+    id<MTLFunction> stage = [library newFunctionWithName:@"k_stage"];
+    MTLFunctionConstantValues *byIndex2 = [MTLFunctionConstantValues new];
+    const int mode2 = 2;
+    [byIndex2 setConstantValue:&mode2 type:MTLDataTypeInt atIndex:3];
+    id<MTLFunction> spec2 = [library newFunctionWithName:@"k_stage" constantValues:byIndex2 error:&error];
+    ASSERT_TRUE(spec2 != nil) << text(error);
+
+    MTLFunctionConstantValues *byName2 = [MTLFunctionConstantValues new];
+    [byName2 setConstantValue:&mode2 type:MTLDataTypeInt withName:@"mode"];
+    id<MTLFunction> spec2Named = [library newFunctionWithName:@"k_stage" constantValues:byName2 error:&error];
+    ASSERT_TRUE(spec2Named != nil) << text(error);
+
+    MTLFunctionConstantValues *byIndex3 = [MTLFunctionConstantValues new];
+    const int mode3 = 3;
+    [byIndex3 setConstantValue:&mode3 type:MTLDataTypeInt atIndex:3];
+    id<MTLFunction> spec3 = [library newFunctionWithName:@"k_stage" constantValues:byIndex3 error:&error];
+    ASSERT_TRUE(spec3 != nil) << text(error);
+
+    const gm20b::AirHash stageHash = readBitCodeHash(stage);
+    const gm20b::AirHash spec2Hash = readBitCodeHash(spec2);
+    const gm20b::AirHash spec2NamedHash = readBitCodeHash(spec2Named);
+    const gm20b::AirHash spec3Hash = readBitCodeHash(spec3);
+    EXPECT_NE(spec2Hash, stageHash);
+    EXPECT_EQ(spec2Hash, spec2NamedHash);
+    EXPECT_NE(spec2Hash, spec3Hash);
+
+    MTLFunctionDescriptor *renamed = [MTLFunctionDescriptor functionDescriptor];
+    renamed.name = @"k_plain";
+    renamed.specializedName = @"k_plain_alias";
+    id<MTLFunction> alias = [library newFunctionWithDescriptor:renamed error:&error];
+    ASSERT_TRUE(alias != nil) << text(error);
+    EXPECT_NE(readBitCodeHash(alias), readBitCodeHash(plain));
+
+    const std::string externBytes =
+        made_metallib::thin({"ci_blur"}, {5}, {made_metallib::wrappedBitcode(0x41)}, {}, 0xC4);
+    dispatch_data_t externData =
+        dispatch_data_create(externBytes.data(), externBytes.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    id<MTLLibrary> externLib = [device newLibraryWithData:externData error:&error];
+    ASSERT_TRUE(externLib != nil) << text(error);
+    id<MTLFunction> externFn = [externLib newFunctionWithName:@"ci_blur"];
+    ASSERT_TRUE(externFn != nil);
+    gm20b::AirHash expectedExtern{};
+    expectedExtern.fill(0xC4);
+    EXPECT_EQ(readBitCodeHash(externFn), expectedExtern);
+
+    const std::string bcA = made_metallib::wrappedBitcode(0x11);
+    const std::string bcB = made_metallib::wrappedBitcode(0x22);
+    const std::string unhashedBytes = unhashedThinMetallib({"fn_a", "fn_b"}, {bcA, bcB});
+    dispatch_data_t unhashedData =
+        dispatch_data_create(unhashedBytes.data(), unhashedBytes.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    id<MTLLibrary> unhashedLib = [device newLibraryWithData:unhashedData error:&error];
+    ASSERT_TRUE(unhashedLib != nil) << text(error);
+    id<MTLFunction> fnA = [unhashedLib newFunctionWithName:@"fn_a"];
+    id<MTLFunction> fnB = [unhashedLib newFunctionWithName:@"fn_b"];
+    ASSERT_TRUE(fnA != nil && fnB != nil);
+    EXPECT_EQ(readBitCodeHash(fnA), gm20b::sha256(bcA.data(), bcA.size()));
+    EXPECT_NE(readBitCodeHash(fnA), readBitCodeHash(fnB));
+}
+
 }  // namespace
 
 TEST(GM20BFacadeFunctionTags, AnswersAreMetalsForAMetalBuiltLibrary)
@@ -244,4 +385,9 @@ TEST(GM20BFacadeFunctionTags, ASpecializedFunctionsAttributesAreTheShaderCompile
 TEST(GM20BFacadeFunctionTags, ASpecializedFunctionsAttributesWithNoCompilerAreNil)
 {
     switch_ios::test::ExpectPassesInFreshProcess(specializedAttributesWithNoCompiler);
+}
+
+TEST(GM20BFacadeFunctionTags, BitCodeHashIsNeverNullAndMatchesMetallibOrSpecialization)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(bitCodeHashAnswers);
 }
