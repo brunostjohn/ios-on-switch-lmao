@@ -124,12 +124,17 @@ void planeDecide(const OriginalLegacySwapRequest *request, PlaneDecision &d)
         const auto &layer = planeLayers[selected[index]];
         auto &overlay = wanted[index];
         bool resolved = false;
-        const int slot =
+        bool decompressed = false;
+        int slot =
             planesOn ? planeNativeSlotFor(layer.surface, layer.layer, width, height, overlay.image, resolved) : -19;
+        if (slot == -95 && planesOn) {
+            slot = planeDecompressSlot(layer.surface, layer.layer, width, height, overlay.image, request);
+            decompressed = true;
+        }
         if (slot == -2)
             continue;
         if (planeRetry(slot)) {
-            planeWaits(d, "an overlay's slot waits", slot);
+            planeWaits(d, decompressed ? "an overlay's decompression waits" : "an overlay's slot waits", slot);
             return;
         }
         if (slot < 0) {

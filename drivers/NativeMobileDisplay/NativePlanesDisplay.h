@@ -332,6 +332,7 @@ void stopPlanes()
             planeSlots[k].native = nullptr;
         }
     }
+    decompressedStop();
     convertedStop();
 }
 

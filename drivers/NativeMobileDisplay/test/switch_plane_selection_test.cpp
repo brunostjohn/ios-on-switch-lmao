@@ -39,8 +39,9 @@ struct Display {
 
     bool stats = false, planesOn = true;
     OSObject *planeShownUi = nullptr;
-    unsigned stPlaneUnready = 0, stPlaneDropped = 0, conversions = 0;
-    int mapError = 0, convertError = 0;
+    unsigned stPlaneUnready = 0, stPlaneDropped = 0, conversions = 0, decompressions = 0;
+    int mapError = 0, convertError = 0, decompressError = -95;
+    bool decompressSetsConvert = false;
     uint64_t reservedOnSecond = 0;
     PlaneSet planeTarget;
     switch_display::WindowState live[2] = {};
@@ -97,6 +98,22 @@ struct Display {
         image.matrix = native_planes::Matrix(planeLayers[i].layer.surface.colorMatrix);
         image.options = native_planes::kWinEnable;
         return mapping[i];
+    }
+
+    int planeDecompressSlot(OSObject *surface, const native_planes::Layer &, uint32_t, uint32_t,
+                            native_planes::Image &image, const OriginalLegacySwapRequest *)
+    {
+        ++decompressions;
+        if (decompressError < 0)
+            return decompressError;
+        if (planeBuildingSlots)
+            reservedOnSecond = planeBuildingSlots;
+        const auto i = unsigned(surface - surfaces);
+        image.visible = true;
+        image.yuv = false;
+        image.convert = decompressSetsConvert;
+        image.options = native_planes::kWinEnable;
+        return decompressError ? decompressError : mapping[i];
     }
 
     int planeConvertSlot(int slot, const native_planes::Layer &, uint32_t, uint32_t, native_planes::Image &image,
@@ -357,5 +374,46 @@ TEST(PlaneSelection, CachedValidatedLayerSkipsDuplicatePlaneLayerOf)
     display.planeDecide(&request, decision);
     EXPECT_EQ(display.planeLayerCalls, 0u);
     EXPECT_EQ(decision.ui, &surfaces[1]);
+}
+
+TEST(PlaneSelection, CompressedOverlayFallsBackToDecompressAndWaitsWithDistinctReason)
+{
+    Display display;
+    const auto request = frame(display);
+    display.mapError = -95;
+    display.decompressError = -115;
+    Display::PlaneDecision decision;
+    display.planeDecide(&request, decision);
+    EXPECT_EQ(display.decompressions, 1u);
+    EXPECT_TRUE(decision.waitSlot);
+    EXPECT_EQ(decision.waitCode, -115);
+    EXPECT_FALSE(decision.planeChange);
+    EXPECT_EQ(display.planeBuildingSlots, 0u);
+
+    Display busy;
+    const auto again = frame(busy);
+    busy.mapError = -115;
+    Display::PlaneDecision mapped;
+    busy.planeDecide(&again, mapped);
+    ASSERT_TRUE(mapped.waitSlot);
+    EXPECT_STRNE(decision.waitWhy, mapped.waitWhy);
+}
+
+TEST(PlaneSelection, DecompressedOverlayIsPlacedAndStillConvertsWhenNeeded)
+{
+    Display display;
+    display.stats = true;
+    const auto request = frame(display);
+    display.mapError = -95;
+    display.decompressError = 0;
+    display.decompressSetsConvert = true;
+    Display::PlaneDecision decision;
+    display.planeDecide(&request, decision);
+    ASSERT_FALSE(decision.waitSlot);
+    EXPECT_EQ(display.decompressions, 2u);
+    EXPECT_EQ(display.conversions, 2u);
+    EXPECT_TRUE(decision.set.uses(4));
+    EXPECT_TRUE(decision.set.uses(6));
+    EXPECT_EQ(display.stPlaneDropped, 0u);
 }
 }  // namespace

@@ -144,6 +144,42 @@ int switch_gpu_copy_mapping(tgm_vm *vm, SwitchGpuCopyMappings *cache,
 	return 0;
 }
 
+int switch_gpu_copy_backing_mapping(tgm_vm *vm, SwitchGpuCopyMappings *cache,
+				    switch_gpu_backing *backing, uint64_t bytes, bool tiled,
+				    SwitchGpuRelayoutMapping **out)
+{
+	*out = nullptr;
+	if (!backing || !bytes)
+		return -22;
+	switch_gpu_backing_info info{};
+	switch_gpu_backing_describe(backing, &info);
+	if (!info.pages || !info.page_count || bytes > uint64_t(info.page_count) * Page)
+		return -22;
+	const uint32_t surfaceKind = tiled ? tegra_gm20b_surface_kind(info.pages[0]) : 0u;
+	const uint32_t wantKind = tiled ? (surfaceKind ? surfaceKind : TGM_LAYOUT_KIND) : 0u;
+	tgm_mem *canonical = nullptr;
+	const bool hasCanonical =
+		switch_gpu_backing_tgm_mem_existing(backing, info.page_count, &canonical) == 0;
+	for (auto &candidate : cache->descriptors) {
+		auto *map = candidate.mapping;
+		if (candidate.descriptor && !candidate.users && map && map->backing == backing &&
+		    map->allocation == info.allocation_id &&
+		    map->generation == info.allocation_generation &&
+		    ((tiled && (!map->tiled || map->tiledKind != wantKind)) ||
+		     (hasCanonical && map->memory != canonical)))
+			discard(candidate);
+	}
+	int result;
+	while ((result = switch_gpu_relayout_mapping_backing(vm, &cache->allocations, backing,
+							     tiled, out)) == -16) {
+		auto *unused = oldest(cache);
+		if (!unused)
+			break;
+		discard(*unused);
+	}
+	return result;
+}
+
 void switch_gpu_copy_mapping_put(SwitchGpuCopyMapping *mapping)
 {
 	if (mapping)

@@ -49,6 +49,7 @@ struct switch_gpu_backing;
 struct switch_gpu_event_submission;
 struct switch_gpu_cpu_lease;
 struct switch_gpu_backing_guard;
+struct tgm_layout;
 
 struct switch_gpu_copy_ownership {
 	struct switch_gpu_cpu_lease *const *leases;
@@ -82,6 +83,15 @@ int tegra_gm20b_ce_fill_plane_checked(const struct tegra_gm20b_ce_plane *dst, ui
 				      uint64_t dst_backing_offset,
 				      const struct switch_gpu_copy_ownership *ownership,
 				      const struct switch_gpu_event_submission *events);
+
+/* Copies a whole block-linear backing (including compressed surface kinds such as 0xdb) into another backing as either
+ * block-linear (`dst_layout` non-null) or linear rows at `dst_pitch` (`dst_layout` null), with external DRAM visibility. */
+int tegra_gm20b_ce_copy_backing(struct switch_gpu_backing *source,
+				struct switch_gpu_backing *destination,
+				const struct tgm_layout *src_layout,
+				const struct tgm_layout *dst_layout, uint32_t dst_pitch,
+				const struct tegra_gm20b_ce_done *done,
+				const struct switch_gpu_copy_ownership *ownership);
 
 #ifdef __cplusplus
 }

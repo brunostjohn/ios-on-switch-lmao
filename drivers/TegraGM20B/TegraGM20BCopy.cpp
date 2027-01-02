@@ -20,6 +20,7 @@ struct Job {
 	bool busy;
 	uint32_t dwords, order;
 	SwitchGpuCopyMapping *source, *destination;
+	SwitchGpuRelayoutMapping *sourceRaw, *destinationRaw;
 	switch_gpu_backing_token completion;
 	tegra_gm20b_ce_done done;
 };
@@ -237,6 +238,8 @@ void retire()
 		}
 		switch_gpu_copy_mapping_put(job.source);
 		switch_gpu_copy_mapping_put(job.destination);
+		switch_gpu_relayout_mapping_put(job.sourceRaw);
+		switch_gpu_relayout_mapping_put(job.destinationRaw);
 		switch_gpu_backing_token_release(&job.completion);
 		__atomic_store_n(&queue.busyJobs, queue.busyJobs - 1, __ATOMIC_RELEASE);
 		if (job.done.fn) {
@@ -444,6 +447,8 @@ void finishSubmitLocked(Job &job, const tegra_gm20b_ce_done *done, int result)
 	}
 	switch_gpu_copy_mapping_put(job.source);
 	switch_gpu_copy_mapping_put(job.destination);
+	switch_gpu_relayout_mapping_put(job.sourceRaw);
+	switch_gpu_relayout_mapping_put(job.destinationRaw);
 	job = {};
 	__atomic_store_n(&queue.busyJobs, queue.busyJobs - 1, __ATOMIC_RELEASE);
 }
@@ -691,6 +696,69 @@ extern "C" int tegra_gm20b_ce_fill_plane_checked(
 							      &fill, nullptr, 0);
 			result = submitDwordsLocked(job, slot, dwords, nullptr, destination,
 						    ownership, events);
+		}
+		return result;
+	});
+}
+
+namespace
+{
+bool validTiledLayout(const tgm_layout *layout)
+{
+	return layout && layout->width && layout->height && tgm_layout_tiles_bpp(layout->bpp) &&
+	       layout->y_log2 <= 5 && (layout->row_bytes & 63) == 0 && layout->bytes &&
+	       uint64_t(layout->width) * layout->bpp <= UINT32_MAX &&
+	       layout->row_bytes >= uint64_t(layout->width) * layout->bpp;
+}
+}  // namespace
+
+extern "C" int tegra_gm20b_ce_copy_backing(switch_gpu_backing *source,
+					   switch_gpu_backing *destination,
+					   const tgm_layout *srcLayout, const tgm_layout *dstLayout,
+					   uint32_t dstPitch, const tegra_gm20b_ce_done *done,
+					   const switch_gpu_copy_ownership *ownership)
+{
+	if (!source || !destination || source == destination || !validTiledLayout(srcLayout) ||
+	    !validOwnership(ownership))
+		return -22;
+	const uint64_t rowBytes = uint64_t(srcLayout->width) * srcLayout->bpp;
+	uint64_t dstBytes = 0;
+	if (dstLayout) {
+		if (!validTiledLayout(dstLayout) || dstLayout->width != srcLayout->width ||
+		    dstLayout->height != srcLayout->height || dstLayout->bpp != srcLayout->bpp)
+			return -22;
+		dstBytes = dstLayout->bytes;
+	} else {
+		if (dstPitch < rowBytes)
+			return -22;
+		dstBytes = uint64_t(dstPitch) * (srcLayout->height - 1) + rowBytes;
+	}
+	return runCheckedPlaneLocked(done, [&](uint32_t slot, Job &job) {
+		int result =
+			switch_gpu_copy_backing_mapping(queue.space.vm, &queue.mappings, source,
+							srcLayout->bytes, true, &job.sourceRaw);
+		if (!result)
+			result = switch_gpu_copy_backing_mapping(
+				queue.space.vm, &queue.mappings, destination, dstBytes,
+				dstLayout != nullptr, &job.destinationRaw);
+		if (!result) {
+			const tgm_copy_job copy = {job.sourceRaw->tiled,
+						   dstLayout ? job.destinationRaw->tiled
+							     : job.destinationRaw->pitch,
+						   0,
+						   dstLayout ? 0u : dstPitch,
+						   uint32_t(rowBytes),
+						   srcLayout->height,
+						   srcLayout,
+						   dstLayout,
+						   TEGRA_GM20B_CE_NO_SYNCPT,
+						   0,
+						   done ? done->syncpt : TEGRA_GM20B_CE_NO_SYNCPT,
+						   0};
+			const uint32_t dwords = tgm_copy_push(queue.space.words + slot * (Page / 4),
+							      &copy, nullptr, 0);
+			result = submitDwordsLocked(job, slot, dwords, source, destination,
+						    ownership, nullptr);
 		}
 		return result;
 	});
