@@ -156,6 +156,12 @@ inline uint32_t gm20bPlanSlotOf(void *object)
 - (std::string)canonicalConstants:(const std::string &)raw forFunction:(const std::string &)name;
 - (std::string)archiveConstants:(const std::string &)raw forFunction:(const std::string &)name;
 @end
+
+// Unnamed struct so @encode(const SwitchMetalBitCodeHash *) matches MTLFunctionSPI's "r^{?=[32C]}".
+typedef struct {
+    unsigned char key[32];
+} SwitchMetalBitCodeHash;
+
 @interface SwitchMetalFunction : SwitchMetalObject {
 @public
     std::string _constants;
@@ -174,6 +180,7 @@ inline uint32_t gm20bPlanSlotOf(void *object)
     // function_tags.h listedFacts, read the first time a store request names it (functionFacts)
     std::once_flag _factsOnce;
     std::string _facts;
+    SwitchMetalBitCodeHash _bitCodeHash;
 }
 @property (nonatomic, copy) NSString *name;
 @end

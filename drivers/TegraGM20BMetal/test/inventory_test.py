@@ -17,6 +17,7 @@ ROOT = Path(__file__).parents[3]
 TEST = ROOT / 'drivers/TegraGM20BMetal/harness'
 KINDS = sorted((ROOT / 'drivers/TegraGM20BMetal/abi/kinds').glob('*.json'))
 FIRST_PARTY = ('raw', 'zero', 'refused')
+NULLABLE_ZERO_POINTERS = {('MTLBuffer', '_aneIOSurface')}
 
 
 def lines(path: Path) -> list[list[str]]:
@@ -28,11 +29,13 @@ class Inventory(unittest.TestCase):
     def setUp(self) -> None:
         self.rows = lines(TEST / 'inventory.tsv')
         self.sent = {}
+        self.types = {}
         for path in KINDS:
             kind = json.loads(path.read_text())
             for protocol, selectors in kind['sent'].items():
-                for selector in selectors:
+                for selector, encoding in selectors.items():
                     self.sent.setdefault((protocol, selector), set()).add(kind['kind'])
+                    self.types.setdefault((protocol, selector), set()).add(encoding)
 
     def test_rows_have_six_fields(self) -> None:
         for row in self.rows:
@@ -66,6 +69,16 @@ class Inventory(unittest.TestCase):
             self.assertTrue(row[2].strip(), f'{row[0]} {row[1]}: no reason')
             listed.add((row[0], row[1]))
         self.assertEqual(listed - refused, set(), 'refusals with no inventory row')
+
+    def test_zero_pointer_selectors_are_nullable(self) -> None:
+        pointer_zeros = set()
+        for protocol, _, selector, _, sent, raw in self.rows:
+            if sent == '-' or raw != 'zero':
+                continue
+            encodings = self.types.get((protocol, selector), set())
+            if any(enc.startswith(('^', 'r^')) for enc in encodings):
+                pointer_zeros.add((protocol, selector))
+        self.assertEqual(pointer_zeros, NULLABLE_ZERO_POINTERS)
 
 
 if __name__ == '__main__':
