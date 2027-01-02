@@ -33,13 +33,14 @@ struct EmitRegister {
 bool emitState(const std::string &keyFields, const EmitProgram &vertex, const EmitProgram &fragment,
                std::vector<EmitRegister> &out, std::string &why, const uint32_t *blended = nullptr);
 
-// The vertex input's registers (SET_VERTEX_ATTRIBUTE_A(0..31), SET_VERTEX_STREAM_A_FORMAT of each stream) from the key's
-// vertex descriptor fields and `attributes`, the vertex function's [[attribute(n)]] inputs it reads (its reflection's active
-// vertexAttributes). m2v numbers their locations densely in attribute order (metal2vulkan link/varyings.rs assign) and the
-// buffers they read densely in buffer-index order (link/vertex.rs vertex_input_state). False: an attribute the descriptor
-// lacks, or a format or step m2v would fetch in the shader (`why`)
+// The vertex input's registers (SET_VERTEX_ATTRIBUTE_A(0..31), SET_VERTEX_STREAM_A_FORMAT/FREQUENCY and
+// SET_VERTEX_STREAM_INSTANCE_A of each stream) from the key's vertex descriptor fields and `attributes`, the vertex
+// function's [[attribute(n)]] inputs it reads (its reflection's active vertexAttributes). m2v numbers their locations
+// densely in attribute order (metal2vulkan link/varyings.rs assign) and the buffers they read densely in buffer-index
+// order (link/vertex.rs vertex_input_state). `scaledLocations`: bit l set where location l is fetched as USCALED/SSCALED.
+// False: an attribute the descriptor lacks, or a format or step m2v would fetch in the shader (`why`)
 bool emitVertexInput(const std::string &keyFields, const std::vector<uint32_t> &attributes,
-                     std::vector<EmitRegister> &out, std::string &why);
+                     std::vector<EmitRegister> &out, std::string &why, uint32_t scaledLocations = 0);
 
 // A fixed-function vertex stream emitVertexInput lays out: its Metal buffer index, and whether its stride is its bind's
 // (the key's UINT32_MAX)
@@ -50,7 +51,8 @@ struct EmitStream {
 
 // The same, with the streams in stream order
 bool emitVertexInput(const std::string &keyFields, const std::vector<uint32_t> &attributes,
-                     std::vector<EmitRegister> &out, std::vector<EmitStream> &streams, std::string &why);
+                     std::vector<EmitRegister> &out, std::vector<EmitStream> &streams, std::string &why,
+                     uint32_t scaledLocations = 0);
 
 // Every method emitState and emitVertexInput may write
 std::set<uint32_t> emittableMethods();

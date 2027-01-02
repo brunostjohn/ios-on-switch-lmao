@@ -867,6 +867,7 @@ test_table(
         "record_liveness_test": {},
         "record_residuals_test": {},
         "record_samplers_test": {},
+        "emit_vertex_input_test": ["//drivers/TegraGM20BMetal:emit.cpp"],
         "raster_ordered_test": ["//drivers/TegraGM20BMetal:emit.cpp"],
         "record_targets_test": ["//drivers/TegraGM20BMetal:emit.cpp"],
         "key_test": {"data": ["//drivers/TegraGM20BMetal:pack/probe_states.h"]},

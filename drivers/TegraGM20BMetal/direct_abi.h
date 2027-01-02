@@ -163,6 +163,8 @@ typedef struct NmbDirectDraw {
     // the vertex attributes the translation reads in the shader, by Metal index: fixed-function input fetches the others,
     // numbered densely in Metal attribute order (m2v link/varyings)
     uint32_t pulledAttributes;
+    // fixed-function attribute locations (0..31) fetched as USCALED/SSCALED integer-to-float formats
+    uint32_t scaledAttributes;
     const char *variant;
     // Each stage's argument table (NmbDirectArgumentTable's words, m2v's push fields past its push window) as instantiation
     // filled it for the draw; a dynamic field there is numbered from push word 32 (spill_table.h)

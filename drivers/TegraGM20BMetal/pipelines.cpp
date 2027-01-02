@@ -709,6 +709,17 @@ void Device::build(Pipeline &pl, const PackPipeline &pp, const PlacedProgram &vs
             (m - VERTEX_STREAM_FORMAT) % kStreamMethods == 0)
             pl.streamStride[(m - VERTEX_STREAM_FORMAT) / kStreamMethods] =
                 uint16_t(NVVAL_GET(v, NVB197, SET_VERTEX_STREAM_A_FORMAT, STRIDE));
+        if (m >= VERTEX_STREAM_INSTANCE && m < VERTEX_STREAM_INSTANCE + 4 * kPackVertexStreams &&
+            (m - VERTEX_STREAM_INSTANCE) % 4 == 0) {
+            const uint32_t stream = (m - VERTEX_STREAM_INSTANCE) / 4;
+            if (NVVAL_GET(v, NVB197, SET_VERTEX_STREAM_INSTANCE_A, IS_INSTANCED))
+                pl.instancedStreams |= uint8_t(1u << stream);
+            else
+                pl.instancedStreams &= uint8_t(~(1u << stream));
+        }
+        if (m >= VERTEX_STREAM_FREQUENCY && m < VERTEX_STREAM_FREQUENCY + kStreamMethods * kPackVertexStreams &&
+            (m - VERTEX_STREAM_FREQUENCY) % kStreamMethods == 0)
+            pl.streamDivisor[(m - VERTEX_STREAM_FREQUENCY) / kStreamMethods] = v;
         if (m == PIXEL_SHADER_INTERLOCK_CONTROL) {
             interlockControl = v;
             continue;

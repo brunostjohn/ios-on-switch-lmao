@@ -19,23 +19,27 @@ enum : uint32_t {
 
 }  // namespace
 
-void RenderEncoder::bindStreams(Push &p, const Pipeline &pl, bool indexed, uint32_t vFirst, uint32_t count)
+void RenderEncoder::bindStreams(Push &p, const Pipeline &pl, bool indexed, uint32_t vFirst, uint32_t count,
+                                uint32_t instances, uint32_t baseInstance)
 {
     const PackPipeline &r = *pl.rec;
     if (r.vertexSlot == 0xff)
         return;
     const uint32_t stride0 = r.vertexStrideDynamic ? vertexStride(r.vertexSlot) : r.vertexStride;
-    bindStream(p, 0, r.vertexSlot, stride0, r.vertexStrideDynamic, indexed, vFirst, count);
+    bindStream(p, 0, r.vertexSlot, stride0, r.vertexStrideDynamic, (pl.instancedStreams & 1u) != 0, pl.streamDivisor[0],
+               indexed, vFirst, count, instances, baseInstance);
     for (uint32_t k = 1; k < kPackVertexStreams && r.vertexStreams[k - 1]; k++) {
         const uint8_t stream = r.vertexStreams[k - 1], slot = streamSlot(stream);
         const bool bindStride = stream & kStreamBindStride;
-        bindStream(p, k, slot, bindStride ? vertexStride(slot) : pl.streamStride[k], bindStride, indexed, vFirst,
-                   count);
+        bindStream(p, k, slot, bindStride ? vertexStride(slot) : pl.streamStride[k], bindStride,
+                   (pl.instancedStreams >> k & 1u) != 0, pl.streamDivisor[k], indexed, vFirst, count, instances,
+                   baseInstance);
     }
 }
 
-void RenderEncoder::bindStream(Push &p, uint32_t stream, uint8_t slot, uint32_t stride, bool bindStride, bool indexed,
-                               uint32_t vFirst, uint32_t count)
+void RenderEncoder::bindStream(Push &p, uint32_t stream, uint8_t slot, uint32_t stride, bool bindStride, bool instanced,
+                               uint32_t divisor, bool indexed, uint32_t vFirst, uint32_t count, uint32_t instances,
+                               uint32_t baseInstance)
 {
     const Bound &b = bufs_[0][slot];
     // the stream ends where the bound bytes end: a setBytes chunk or the buffer's end
@@ -65,9 +69,21 @@ void RenderEncoder::bindStream(Push &p, uint32_t stream, uint8_t slot, uint32_t 
         }
     }
     if (b.buffer && b.buffer->hostVisible && !b.buffer->wc && stride) {
-        const uint64_t from = std::min(b.offset + (indexed ? 0 : uint64_t(vFirst) * stride), b.buffer->length);
-        const uint64_t cleaned =
-            std::min<uint64_t>(indexed ? b.size : uint64_t(count) * stride, b.buffer->length - from);
+        uint64_t from, cleaned;
+        if (instanced) {
+            if (instances == UINT32_MAX) {
+                from = std::min(b.offset, b.buffer->length);
+                cleaned = std::min<uint64_t>(b.size, b.buffer->length - from);
+            } else {
+                const uint64_t step = divisor ? divisor : 1;
+                const uint64_t fetched = (uint64_t(instances) + step - 1) / step;
+                from = std::min(b.offset + uint64_t(baseInstance) * stride, b.buffer->length);
+                cleaned = std::min<uint64_t>(fetched * stride, b.buffer->length - from);
+            }
+        } else {
+            from = std::min(b.offset + (indexed ? 0 : uint64_t(vFirst) * stride), b.buffer->length);
+            cleaned = std::min<uint64_t>(indexed ? b.size : uint64_t(count) * stride, b.buffer->length - from);
+        }
         cb_->clean(b.buffer->cpu + from, cleaned);
     }
 }

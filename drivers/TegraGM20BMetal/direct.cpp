@@ -405,7 +405,7 @@ bool vertexStreams(const std::vector<EmitStream> &streams, RecordParts &parts, s
 // unless the pack varies it, so it never costs an extra. Fixed-function input fetches the attributes the translation does not
 // pull, at the locations m2v gives them (dense in attribute order).
 bool emitted(const std::string &key, const Stages &stages, const std::vector<uint32_t> &attributes, uint32_t pulled,
-             uint32_t blended, const PackRules &rules, std::map<uint32_t, uint32_t> &regs,
+             uint32_t scaled, uint32_t blended, const PackRules &rules, std::map<uint32_t, uint32_t> &regs,
              std::vector<EmitStream> &streams, std::string &why)
 {
     std::string fields = key.substr(0, key.find(" | "));
@@ -418,7 +418,7 @@ bool emitted(const std::string &key, const Stages &stages, const std::vector<uin
         });
     std::vector<EmitRegister> made;
     if (!emitState(fields, stages.emit(0), stages.emit(1), made, why, &blended) ||
-        !emitVertexInput(fields, fetched, made, streams, why))
+        !emitVertexInput(fields, fetched, made, streams, why, scaled))
         return false;
     regs = rules.context;
     for (const auto &[m, v] : rules.baseline)
@@ -713,7 +713,8 @@ CompileOutcome directRecord(const NmbDirectState &state, const StageCompile &com
     if (!drawnWords(state, parts, why))
         return CompileOutcome::Refused;
     std::vector<EmitStream> streams;
-    if (!emitted(key, stages, attributes, draw.pulledAttributes, state.blended, rules, parts.regs, streams, why) ||
+    if (!emitted(key, stages, attributes, draw.pulledAttributes, draw.scaledAttributes, state.blended, rules,
+                 parts.regs, streams, why) ||
         !vertexStreams(streams, parts, why))
         return CompileOutcome::Refused;
     const uint32_t addresses = addressPushWords(draw);

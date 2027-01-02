@@ -11,7 +11,9 @@
 namespace {
 
 constexpr uint32_t kRGBA8 = 70, kTriangle = 3;
-constexpr uint32_t kFormat1 = 0x1c10, kLocation0 = 0x1c04, kLocation1 = 0x1c14, kLimit0 = 0x1f00, kLimit1 = 0x1f08;
+constexpr uint32_t kInstance0 = 0x1880, kInstance1 = 0x1884;
+constexpr uint32_t kFormat0 = 0x1c00, kFormat1 = 0x1c10, kFrequency0 = 0x1c0c, kFrequency1 = 0x1c1c;
+constexpr uint32_t kLocation0 = 0x1c04, kLocation1 = 0x1c14, kLimit0 = 0x1f00, kLimit1 = 0x1f08;
 constexpr uint32_t kStreamEnable = 1u << 12;
 constexpr uint32_t kCtWrite0 = 0x1a00, kLoadOffset = 0x238c, kLoad = 0x2390;
 
@@ -189,6 +191,192 @@ TEST_F(DeviceStreams, ABindStridePastTheFormatFieldOfAStateWithNoTwinIsRefused)
     EXPECT_FALSE(e->draw(kTriangle, 0, 3, 1, 0, &refused));
     EXPECT_NE(refused, nullptr);
     e->end();
+    cb->abandon();
+}
+
+TEST_F(DeviceStreams, InstancedStreamCleansFetchedInstancesAndRestoresState)
+{
+    gm20b::RuntimeRecord inst;
+    inst.keyString = "samples=1 c0=70:15:0 ds=0/0 a0=37:0:0:64:2:1 ";
+    for (gm20b::CapturedProgram &p : inst.programs) {
+        p.image.assign(80 + 64, 0);
+        p.gprs = 8;
+    }
+    inst.pipeline.keyHash = 0x57e7;
+    inst.pipeline.vertexSlot = 0;
+    inst.pipeline.vertexStride = 64;
+    inst.blob = {kCtWrite0, 0x1111, kFormat0, kStreamEnable | 64};
+    inst.extras = {{kInstance0, 1u}, {kFrequency0, 1u}};
+    inst.restore = {{kInstance0, 0u}, {kFrequency0, 0u}};
+
+    gm20b::RuntimeRecord divided = inst;
+    divided.keyString = "samples=1 c0=70:15:0 ds=0/0 a0=37:0:0:64:2:4 ";
+    divided.pipeline.keyHash = 0x57e8;
+    divided.extras = {{kInstance0, 1u}, {kFrequency0, 4u}};
+
+    std::string why;
+    gm20b::Pipeline *instPl = dev.addRecord(inst, false, why);
+    ASSERT_NE(instPl, nullptr) << why;
+    EXPECT_EQ(instPl->instancedStreams, 1u);
+    EXPECT_EQ(instPl->streamDivisor[0], 1u);
+
+    gm20b::Pipeline *divPl = dev.addRecord(divided, false, why);
+    ASSERT_NE(divPl, nullptr) << why;
+    EXPECT_EQ(divPl->instancedStreams, 1u);
+    EXPECT_EQ(divPl->streamDivisor[0], 4u);
+
+    gm20b::Pipeline *vertPl = dev.addRecord(twoStreams(0x57e9, false), false, why);
+    ASSERT_NE(vertPl, nullptr) << why;
+    EXPECT_EQ(vertPl->instancedStreams, 0u);
+
+    gm20b::Buffer cached;
+    ASSERT_TRUE(dev.createBuffer(16384, cached));
+    cached.hostVisible = true;
+    cached.wc = false;
+
+    auto runAndCheckClean = [&](gm20b::Pipeline *pl, uint32_t vertices, uint32_t instances, uint32_t baseInstance,
+                                uint64_t expectedBeginOffset, uint64_t expectedEndOffset) {
+        gm20b::CommandBuffer *cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        gm20b::PassDesc pass;
+        pass.color[0].texture = &target;
+        pass.count = 1;
+        gm20b::RenderEncoder *e = cb->render(pass);
+        ASSERT_NE(e, nullptr);
+        e->setPipeline(pl);
+        e->setBuffer(1, 0, &cached, 0);
+        const char *refused = nullptr;
+        ASSERT_TRUE(e->draw(kTriangle, 0, vertices, instances, baseInstance, &refused)) << (refused ? refused : "");
+        e->end();
+        const uintptr_t base = uintptr_t(cached.cpu);
+        const auto dirty = gm20b::DeviceHarness::dirtyRanges(*cb);
+        bool matched = false;
+        for (const auto &r : dirty)
+            if (r.begin == base + expectedBeginOffset && r.end == base + expectedEndOffset)
+                matched = true;
+        EXPECT_TRUE(matched) << "expected clean [" << expectedBeginOffset << ", " << expectedEndOffset << ")";
+        cb->abandon();
+    };
+
+    runAndCheckClean(instPl, 4, 100, 10, 10 * 64, 110 * 64);
+    runAndCheckClean(divPl, 4, 9, 2, 2 * 64, 5 * 64);
+
+    const size_t before = kernel_model::model.jobs.size();
+    gm20b::CommandBuffer *cb = dev.begin();
+    ASSERT_NE(cb, nullptr);
+    gm20b::PassDesc pass;
+    pass.color[0].texture = &target;
+    pass.count = 1;
+    gm20b::RenderEncoder *e = cb->render(pass);
+    ASSERT_NE(e, nullptr);
+    e->setPipeline(divPl);
+    e->setBuffer(1, 0, &cached, 0);
+    const char *refused = nullptr;
+    ASSERT_TRUE(e->draw(kTriangle, 0, 4, 8, 0, &refused)) << (refused ? refused : "");
+    e->setPipeline(vertPl);
+    e->setBuffer(1, 1, &positions, 0);
+    e->setBuffer(1, 2, &colours, 0);
+    ASSERT_TRUE(e->draw(kTriangle, 0, 3, 1, 0, &refused)) << (refused ? refused : "");
+    e->end();
+    uint32_t seqno = 0;
+    ASSERT_TRUE(cb->commit(seqno));
+    std::vector<uint32_t> words;
+    for (size_t j = before; j < kernel_model::model.jobs.size(); j++)
+        words.insert(words.end(), kernel_model::model.jobs[j].words.begin(), kernel_model::model.jobs[j].words.end());
+    const auto pushed = methods(words);
+    EXPECT_EQ(values(pushed, kInstance0), (std::vector<uint32_t>{1u, 0u}));
+    EXPECT_EQ(values(pushed, kFrequency0), (std::vector<uint32_t>{4u, 0u}));
+}
+
+TEST_F(DeviceStreams, IndirectDrawWithInstancedStreamCleansBoundRange)
+{
+    gm20b::RuntimeRecord inst;
+    inst.keyString = "samples=1 c0=70:15:0 ds=0/0 a0=37:0:0:64:2:1 ";
+    for (gm20b::CapturedProgram &p : inst.programs) {
+        p.image.assign(80 + 64, 0);
+        p.gprs = 8;
+    }
+    inst.pipeline.keyHash = 0x57ea;
+    inst.pipeline.vertexSlot = 0;
+    inst.pipeline.vertexStride = 64;
+    inst.blob = {kCtWrite0, 0x1111, kFormat0, kStreamEnable | 64};
+    inst.extras = {{kInstance0, 1u}, {kFrequency0, 1u}};
+    inst.restore = {{kInstance0, 0u}, {kFrequency0, 0u}};
+
+    std::string why;
+    gm20b::Pipeline *pl = dev.addRecord(inst, false, why);
+    ASSERT_NE(pl, nullptr) << why;
+
+    gm20b::Buffer cached, args;
+    ASSERT_TRUE(dev.createBuffer(8192, cached));
+    ASSERT_TRUE(dev.createBuffer(256, args));
+    cached.hostVisible = true;
+    cached.wc = false;
+
+    gm20b::CommandBuffer *cb = dev.begin();
+    ASSERT_NE(cb, nullptr);
+    gm20b::PassDesc pass;
+    pass.color[0].texture = &target;
+    pass.count = 1;
+    gm20b::RenderEncoder *e = cb->render(pass);
+    ASSERT_NE(e, nullptr);
+    e->setPipeline(pl);
+    e->setBuffer(1, 0, &cached, 512);
+    const char *refused = nullptr;
+    ASSERT_TRUE(e->drawIndirect(kTriangle, &args, 0, &refused)) << (refused ? refused : "");
+    e->end();
+    const uintptr_t base = uintptr_t(cached.cpu);
+    const auto dirty = gm20b::DeviceHarness::dirtyRanges(*cb);
+    bool matched = false;
+    for (const auto &r : dirty)
+        if (r.begin == base + 512 && r.end == base + 8192)
+            matched = true;
+    EXPECT_TRUE(matched);
+    cb->abandon();
+}
+
+TEST_F(DeviceStreams, IndexedDrawWithMixedPerVertexAndInstancedStreamsCleansBoth)
+{
+    gm20b::RuntimeRecord mixed = twoStreams(0x57eb, false);
+    mixed.extras = {{kInstance1, 1u}, {kFrequency1, 2u}};
+    mixed.restore = {{kInstance1, 0u}, {kFrequency1, 0u}};
+    std::string why;
+    gm20b::Pipeline *pl = dev.addRecord(mixed, false, why);
+    ASSERT_NE(pl, nullptr) << why;
+    EXPECT_EQ(pl->instancedStreams, 2u);
+    EXPECT_EQ(pl->streamDivisor[1], 2u);
+
+    gm20b::Buffer verts, instBuf, ib;
+    ASSERT_TRUE(dev.createBuffer(4096, verts));
+    ASSERT_TRUE(dev.createBuffer(4096, instBuf));
+    ASSERT_TRUE(dev.createBuffer(256, ib));
+    verts.hostVisible = instBuf.hostVisible = true;
+    verts.wc = instBuf.wc = false;
+
+    gm20b::CommandBuffer *cb = dev.begin();
+    ASSERT_NE(cb, nullptr);
+    gm20b::PassDesc pass;
+    pass.color[0].texture = &target;
+    pass.count = 1;
+    gm20b::RenderEncoder *e = cb->render(pass);
+    ASSERT_NE(e, nullptr);
+    e->setPipeline(pl);
+    e->setBuffer(1, 1, &verts, 256);
+    e->setBuffer(1, 2, &instBuf, 0);
+    const char *refused = nullptr;
+    ASSERT_TRUE(e->drawIndexed(kTriangle, 6, 2, &ib, 0, 5, 0, 4, &refused)) << (refused ? refused : "");
+    e->end();
+    const auto dirty = gm20b::DeviceHarness::dirtyRanges(*cb);
+    const uintptr_t vertBase = uintptr_t(verts.cpu), instBase = uintptr_t(instBuf.cpu);
+    bool cleanedVerts = false, cleanedInst = false;
+    for (const auto &r : dirty) {
+        if (r.begin == vertBase + 256 && r.end == vertBase + 4096)
+            cleanedVerts = true;
+        if (r.begin == instBase + 64 && r.end == instBase + 128)
+            cleanedInst = true;
+    }
+    EXPECT_TRUE(cleanedVerts);
+    EXPECT_TRUE(cleanedInst);
     cb->abandon();
 }
 

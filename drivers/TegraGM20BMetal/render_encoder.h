@@ -629,12 +629,14 @@ public:
     // setVisibilityResultMode:offset: (visibility.h) in a pass that resets or, `accumulate`, adds to its results:
     // false where the driver cannot take it
     bool setVisibility(uint32_t mode, const Buffer *results, uint64_t offset, bool accumulate);
+
     // the Metal encoder's results to their offsets, at its end (a fused pass's too)
     void finishVisibility()
     {
         if (__builtin_expect(visibility_ != nullptr, 0))
             finishVisibilitySlow();
     }
+
     // reach.h: the pass a reach target's, at `step` frame pixels a texel, of a frame `width` x `height`: viewports and
     // scissors in the target's units, no depth/stencil state; and the state set last, its reach twin for the draws after
     void beginReach(uint32_t step, uint32_t width, uint32_t height);
@@ -732,10 +734,13 @@ private:
     bool bindStridePastStream(const PackPipeline &r) const;
     void drawnWords(const Pipeline &pl, uint32_t (&want)[32]);
     // The state's vertex streams at their binds (vertex_streams.cpp): a stream's location and limit where its bind
-    // moved, its format where its stride is its bind's, and its vertices [vFirst, vFirst + count) cleaned
-    void bindStreams(Push &p, const Pipeline &pl, bool indexed, uint32_t vFirst, uint32_t count);
-    void bindStream(Push &p, uint32_t stream, uint8_t slot, uint32_t stride, bool bindStride, bool indexed,
-                    uint32_t vFirst, uint32_t count);
+    // moved, its format where its stride is its bind's, and its fetched range cleaned (vertices [vFirst, vFirst + count)
+    // for per-vertex streams, or instances [baseInstance, baseInstance + ceil(instances / divisor)) for instanced streams)
+    void bindStreams(Push &p, const Pipeline &pl, bool indexed, uint32_t vFirst, uint32_t count, uint32_t instances,
+                     uint32_t baseInstance);
+    void bindStream(Push &p, uint32_t stream, uint8_t slot, uint32_t stride, bool bindStride, bool instanced,
+                    uint32_t divisor, bool indexed, uint32_t vFirst, uint32_t count, uint32_t instances,
+                    uint32_t baseInstance);
 
     uint32_t vertexStride(uint32_t slot) const
     {
@@ -835,7 +840,8 @@ private:
     // the stream are CPU-cleaned): the first vertex a draw of vertices starts at, or the base vertex an indexed one adds to
     // each index
     bool prepare(Pipeline *pl, uint32_t primitive, int32_t first, uint32_t vFirst, uint32_t vCount, bool indexed,
-                 const char **why, const PrecomputedDrawGeometry *pre = nullptr);
+                 uint32_t instances, uint32_t baseInstance, const char **why,
+                 const PrecomputedDrawGeometry *pre = nullptr);
     // `pl`'s split twin where the draw is large enough for it to save time and its prologue can read what the draw binds
     Pipeline *splitTwin(Pipeline *pl, WrittenRegion::Analysis &analysis) const;
     // the facts of a draw of `pl` its bindings decide, worked out where the bindings moved since the last draw, never as

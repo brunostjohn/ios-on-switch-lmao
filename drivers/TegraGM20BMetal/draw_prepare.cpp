@@ -427,7 +427,8 @@ __attribute__((always_inline)) inline bool RenderEncoder::writeSetEntry(Pipeline
 }
 
 bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uint32_t vFirst, uint32_t vCount,
-                            bool indexed, const char **why, const PrecomputedDrawGeometry *pre)
+                            bool indexed, uint32_t instances, uint32_t baseInstance, const char **why,
+                            const PrecomputedDrawGeometry *pre)
 {
     SWITCH_METAL_ENCODE_SPAN(Prepare);
     if (pl->strideTwin && bindStridePastStream(*pl->rec))
@@ -1102,7 +1103,7 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
         }
     }
     if (r.vertexSlot != 0xff) {
-        if (__builtin_expect(!r.vertexStreams[0] && !r.vertexStrideDynamic, 1)) {
+        if (__builtin_expect(!r.vertexStreams[0] && !r.vertexStrideDynamic && !pl->instancedStreams, 1)) {
             const Bound &b = bufs_[0][r.vertexSlot];
             uint64_t location = b.va, bytes = b.size;
             if (__builtin_expect(!location || !bytes, 0)) {
@@ -1129,7 +1130,7 @@ bool RenderEncoder::prepare(Pipeline *pl, uint32_t primitive, int32_t first, uin
                 cb_->clean(b.buffer->cpu + from, cleaned);
             }
         } else {
-            bindStreams(p, *pl, indexed, vFirst, count);
+            bindStreams(p, *pl, indexed, vFirst, count, instances, baseInstance);
         }
     }
 

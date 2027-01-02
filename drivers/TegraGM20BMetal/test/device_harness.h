@@ -229,6 +229,11 @@ struct DeviceHarness {
         return cb.rootPush_[word];
     }
 
+    static std::vector<DirtyRanges::Range> dirtyRanges(CommandBuffer &cb)
+    {
+        return cb.scratch_->dirty.merged();
+    }
+
     // The set members the command buffer named a use of so far (CommandBuffer::useMember)
     static size_t memberUses(const CommandBuffer &cb)
     {

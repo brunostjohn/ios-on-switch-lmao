@@ -100,6 +100,9 @@ struct Pipeline {
     uint8_t setSlot[4] = {};
     uint16_t streamStride[kPackVertexStreams] =
         {};  // each vertex stream's static stride (its SET_VERTEX_STREAM_A_FORMAT)
+    uint32_t streamDivisor[kPackVertexStreams] = {};
+    uint8_t instancedStreams = 0;  // bit s: SET_VERTEX_STREAM_INSTANCE_A(s) IS_INSTANCED
+    static_assert(kPackVertexStreams <= 8, "instancedStreams holds one bit per vertex stream");
 
     // the uniform buffers of set 0 its programs read as constant buffers: the group (0 vertex, 4 pixel), the slot and the set's
     // entry that names the buffer; false where a program reads one no entry names (its draws are refused)
@@ -145,7 +148,8 @@ struct Pipeline {
     bool viewportIndex = false;     // its vertex program writes ViewportIndex (SPH OMAP, viewports.h)
     bool writesLayer = false;       // its last stage before the rasterizer writes Layer: SET_RT_LAYER takes it
     uint32_t colorFormats[8] = {};  // MTLPixelFormat of each color attachment the state was made for (0: none)
-    uint32_t singleColorFormat = 0;  // nonzero iff colorFormats[0] is the only color format, 1x sample, and !turnRefused
+    uint32_t singleColorFormat =
+        0;  // nonzero iff colorFormats[0] is the only color format, 1x sample, and !turnRefused
     // its vertex function is Core Animation's fixed_vert_l?h_spc (bounds.h), and attribute 0 (the position) as its key
     // gives it: floats from the stream's vertex start (0: no float position)
     bool caTransform = false;
