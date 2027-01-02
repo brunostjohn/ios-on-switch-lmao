@@ -20,7 +20,10 @@ class UIView {
     var frame = CGRect(x: 0, y: 0, width: 1024, height: 576)
     var bounds: CGRect { frame }
 }
-final class UITabBar: UIView {}
+final class UITabBar: UIView {
+    enum ItemPositioning { case automatic, centered }
+    var itemPositioning = ItemPositioning.automatic
+}
 enum ToolbarPosition { case any }
 enum BarMetrics { case `default` }
 final class Toolbar {
@@ -55,16 +58,36 @@ class UITabBarController {
     var dismissed = 0
     var opened = 0
     var closed = 0
+    var layoutCalls = 0
+    var onLayoutDuringTransition: (() -> Void)?
     var bottomDockingViewForPopupBar: UIView? { nil }
     var defaultFrameForBottomDockingView: CGRect { .zero }
     var insetsForBottomDockingView: UIEdgeInsets { .zero }
+    func viewDidLayoutSubviews() { layoutCalls += 1 }
     func presentPopupBar(withContentViewController: UINavigationController, animated: Bool, completion: (() -> Void)?) {
         presented += 1
+        onLayoutDuringTransition?()
+        viewDidLayoutSubviews()
         completion?()
     }
-    func dismissPopupBar(animated: Bool, completion: (() -> Void)?) { dismissed += 1; completion?() }
-    func openPopup(animated: Bool, completion: (() -> Void)?) { opened += 1; completion?() }
-    func closePopup(animated: Bool, completion: (() -> Void)?) { closed += 1; completion?() }
+    func dismissPopupBar(animated: Bool, completion: (() -> Void)?) {
+        dismissed += 1
+        onLayoutDuringTransition?()
+        viewDidLayoutSubviews()
+        completion?()
+    }
+    func openPopup(animated: Bool, completion: (() -> Void)?) {
+        opened += 1
+        onLayoutDuringTransition?()
+        viewDidLayoutSubviews()
+        completion?()
+    }
+    func closePopup(animated: Bool, completion: (() -> Void)?) {
+        closed += 1
+        onLayoutDuringTransition?()
+        viewDidLayoutSubviews()
+        completion?()
+    }
 }
 final class DownloadManager {
     static var shared = DownloadManager()
@@ -84,7 +107,6 @@ let WHITE_BLUR_TAG = 1
 final class TabBarController: UITabBarController {
     var downloadsController: UINavigationController? = UINavigationController()
     var popupIsPresented = false
-    var popupLock = DispatchSemaphore(value: 1)
     func updateSileoColors() {}
     func sourceMethods() {}
 }
@@ -161,3 +183,61 @@ missing.downloadsController = nil
 completions = 0
 missing.presentPopup { completions += 1 }
 precondition(completions == 1 && !missing.popupIsPresented)
+
+for (modernMode, regularMode, width) in [(true, true, CGFloat(1024)), (true, false, 600), (false, false, 600)] {
+    let controller = configuration(modern: modernMode, pad: true, regular: regularMode, width: width)
+    let manager = DownloadManager()
+    manager.lockedForInstallation = true
+    DownloadManager.shared = manager
+    controller.updatePopup()
+    controller.presentPopupController()
+    precondition(controller.popupIsPresented && controller.presented == 1 && controller.opened == 1)
+
+    manager.lockedForInstallation = false
+    controller.tabBar.itemPositioning = .automatic
+    let layoutsBefore = controller.layoutCalls
+    controller.dismissPopupController()
+    precondition(controller.closed == 1 && controller.dismissed == 0 && controller.popupIsPresented)
+    precondition(controller.layoutCalls == layoutsBefore + 1 && controller.tabBar.itemPositioning == .centered)
+    controller.updatePopup(bypass: true)
+    precondition(!controller.popupIsPresented && controller.dismissed == 1)
+}
+
+let reentrant = configuration(modern: true, pad: true, regular: true)
+let reentrantManager = DownloadManager()
+reentrantManager.ready = 1
+DownloadManager.shared = reentrantManager
+reentrant.onLayoutDuringTransition = { reentrantManager.ready = 0 }
+reentrant.updatePopup()
+precondition(reentrant.popupIsPresented && reentrant.presented == 1 && reentrant.dismissed == 0)
+reentrant.onLayoutDuringTransition = nil
+reentrant.presentPopupController()
+precondition(reentrant.popupIsPresented && reentrant.opened == 1 && reentrant.dismissed == 0)
+reentrant.onLayoutDuringTransition = { reentrantManager.ready = 1 }
+reentrant.updatePopup(bypass: true)
+precondition(!reentrant.popupIsPresented && reentrant.dismissed == 1 && reentrant.presented == 1)
+reentrant.onLayoutDuringTransition = nil
+
+let nested = configuration(modern: true, pad: true, regular: true)
+let nestedManager = DownloadManager()
+nestedManager.ready = 1
+DownloadManager.shared = nestedManager
+completions = 0
+nested.updatePopup {
+    nested.presentPopupController { completions += 1 }
+}
+precondition(nested.popupIsPresented && nested.presented == 1 && nested.opened == 1 && completions == 1)
+
+let resized = configuration(modern: false, pad: true, regular: true, width: 1024)
+DownloadManager.shared = DownloadManager()
+resized.viewDidLayoutSubviews()
+precondition(resized.popupIsPresented && resized.presented == 1 && resized.dismissed == 0)
+resized.view.frame.size.width = 600
+resized.viewDidLayoutSubviews()
+precondition(!resized.popupIsPresented && resized.dismissed == 1)
+resized.view.frame.size.width = 1024
+resized.viewDidLayoutSubviews()
+precondition(resized.popupIsPresented && resized.presented == 2)
+SwitchRuntime.modern = true
+resized.viewDidLayoutSubviews()
+precondition(!resized.popupIsPresented && resized.dismissed == 2)

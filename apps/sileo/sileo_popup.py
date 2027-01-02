@@ -5,12 +5,16 @@ def adapt(root: Path) -> None:
     path = root / 'Sileo/UI/TabBarController/TabBarController.swift'
     source = path.read_text()
 
-    def replace(before: str, after: str) -> None:
+    def replace(before: str, after: str, count: int = 1) -> None:
         nonlocal source
-        if source.count(before) != 1:
+        if source.count(before) != count:
             raise ValueError('Sileo popup layout differs from the source pin')
         source = source.replace(before, after)
 
+    replace(
+        '    private var popupLock = DispatchSemaphore(value: 1)',
+        '    private var switchPopupTransitionDepth = 0',
+    )
     replace(
         '    override func viewDidLoad() {',
         '    private var switchUsesScenePopupDock: Bool {\n'
@@ -21,6 +25,14 @@ def adapt(root: Path) -> None:
         '        return false\n'
         '    }\n\n'
         '    override func viewDidLoad() {',
+    )
+    replace(
+        '        popupLock.wait()\n        defer {\n            popupLock.signal()\n        }',
+        '        switchPopupTransitionDepth += 1\n'
+        '        defer {\n'
+        '            switchPopupTransitionDepth -= 1\n'
+        '        }',
+        count=4,
     )
     replace(
         '        if UIDevice.current.userInterfaceIdiom == .pad {\n'
@@ -53,4 +65,11 @@ def adapt(root: Path) -> None:
         '    override var insetsForBottomDockingView: UIEdgeInsets {\n'
         '        if switchUsesScenePopupDock { return .zero }\n',
     )
+    replace(
+        '        if UIDevice.current.userInterfaceIdiom == .pad {\n            self.updatePopup()\n        }',
+        '        if UIDevice.current.userInterfaceIdiom == .pad && switchPopupTransitionDepth == 0 {\n'
+        '            self.updatePopup()\n        }',
+    )
+    if 'popupLock' in source:
+        raise ValueError('Sileo popup locking differs from the source pin')
     path.write_text(source)
