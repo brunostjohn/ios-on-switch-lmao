@@ -542,6 +542,21 @@ display_test(
 ]]
 
 display_test(
+    name = "switch_plane_decompress_test",
+    srcs = PLANES_HDRS + VIC_SCANOUT_HDRS,
+    hdrs = [
+        "SwitchPlaneDecompressDisplay.h",
+        "SwitchScanoutBuffer.h",
+        "SwitchUnshownSource.h",
+    ],
+    extra_srcs = [
+        "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
+        "//drivers/TegraGM20B:TegraGM20BCopy.h",
+    ],
+    deps = [":native_scanout_kernel"],
+)
+
+display_test(
     name = "switch_plane_fence_admission_test",
     hdrs = [
         "SwitchCopiedPlanes.h",

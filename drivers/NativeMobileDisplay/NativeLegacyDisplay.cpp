@@ -87,6 +87,7 @@
 #include "../TegraVIC/TegraVICSurface.h"
 #include "../TegraVIC/SwitchNativeScanout.h"
 #include "../TegraGM20B/SwitchGpuBridge.h"
+#include "../TegraGM20B/TegraGM20BCopy.h"
 #include "../TegraGM20B/TegraGM20BPathsABI.h"
 #include "../TegraGM20B/SwitchGpuReady.h"
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
@@ -251,6 +252,15 @@ extern "C" __attribute__((weak)) int tegra_gm20b_surface_query(uint64_t, struct 
 extern "C" __attribute__((weak)) int tegra_gm20b_surface_held_info(const void *, struct tgm_layout *, int *)
 {
     return -1;
+}
+
+extern "C" __attribute__((weak)) int tegra_gm20b_ce_copy_backing(struct switch_gpu_backing *,
+                                                                 struct switch_gpu_backing *, const struct tgm_layout *,
+                                                                 const struct tgm_layout *, uint32_t,
+                                                                 const struct tegra_gm20b_ce_done *,
+                                                                 const struct switch_gpu_copy_ownership *)
+{
+    return -19;
 }
 
 extern "C" __attribute__((weak)) void tegra_gm20b_frame_take(struct SwitchFrameGpu *out)
@@ -4900,6 +4910,7 @@ public:
                 self->copyQueued = false;
                 self->flushSourceMappingCache();
                 self->sourceWaitQueued = false;
+                self->stopPlaneDecompress();
                 self->stopPlaneConversion();
                 self->stopVicCopy();
                 self->cancelQueuedPlaneFence();
@@ -4971,6 +4982,10 @@ public:
             if (copyQueued && !__atomic_load_n(&copyStopping, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&copySuspending, __ATOMIC_ACQUIRE))
                 copySource->interruptOccurred(nullptr, nullptr, 0);
+            return;
+        }
+        if (planeDecompressQueued) {
+            planeDecompressWork();
             return;
         }
         if (planeConversionQueued) {
@@ -5920,6 +5935,7 @@ public:
 #include "SwitchLandscapeDisplay.h"
 #include "SwitchNativePlaneDisplay.h"
 #include "SwitchLandscapeSelection.h"
+#include "SwitchPlaneDecompressDisplay.h"
 #include "SwitchPlaneConversionDisplay.h"
 #include "SwitchPlaneCompositeDisplay.h"
 #include "SwitchScanoutAttach.h"

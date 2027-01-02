@@ -1286,3 +1286,97 @@ TEST_F(CheckedCopy, FillPlaneRefusesInvalidAlignmentPredicationAndLayout)
 	EXPECT_EQ(calls, 0u);
 	EXPECT_EQ(tokenRefs, 0u);
 }
+
+TEST_F(CheckedCopy, CopyBackingDecompressesCompressedBlockLinearToPitchAndTiled)
+{
+	emulate = true;
+	tgm_layout layout = {};
+	ASSERT_TRUE(tgm_layout_tiled(32, 24, 4, &layout));
+
+	const uint32_t tiledPages = uint32_t((layout.bytes + 4095) / 4096);
+	auto src = allocation(0, tiledPages);
+	auto pitchDst = allocation(0, 2);
+	auto tiledDst = allocation(0, tiledPages);
+
+	tgm_mem canonical{src.second->pages.data()};
+	canonicalMemories[src.second] = &canonical;
+	surfaceKinds[src.second->pages[0]] = 0xdbu;
+
+	const uint32_t pitch = 256;
+	std::vector<uint8_t> rows(size_t(layout.width) * layout.height * layout.bpp);
+	for (size_t i = 0; i < rows.size(); ++i)
+		rows[i] = uint8_t(i * 29 + 7);
+	tgm_layout_write(&layout, src.second->bytes.data(), 0, 0, layout.width, layout.height,
+			 rows.data(), layout.width * layout.bpp);
+
+	const tegra_gm20b_ce_done done = {TEGRA_GM20B_CE_NO_SYNCPT, callback, this};
+	ASSERT_EQ(tegra_gm20b_ce_copy_backing(src.second, pitchDst.second, &layout, nullptr, pitch,
+					      &done, nullptr),
+		  0);
+	EXPECT_EQ(lastMappedKind, 0u);
+	EXPECT_TRUE(lastExecFlags & SWITCH_GPU_SUBMIT_EXTERNAL_VISIBILITY);
+	finish();
+	EXPECT_EQ(calls, 1u);
+	EXPECT_EQ(callbackStatus, 0);
+	for (uint32_t y = 0; y < layout.height; ++y)
+		for (uint32_t x = 0; x < layout.width * layout.bpp; ++x)
+			ASSERT_EQ(pitchDst.second->bytes[y * pitch + x],
+				  rows[y * layout.width * layout.bpp + x])
+				<< x << "," << y;
+
+	ASSERT_EQ(tegra_gm20b_ce_copy_backing(src.second, tiledDst.second, &layout, &layout, 0,
+					      &done, nullptr),
+		  0);
+	EXPECT_EQ(lastMappedKind, 0xfeu);
+	finish();
+	EXPECT_EQ(calls, 2u);
+	EXPECT_EQ(callbackStatus, 0);
+	std::vector<uint8_t> gotRows(rows.size(), 0);
+	tgm_layout_read(&layout, tiledDst.second->bytes.data(), 0, 0, layout.width, layout.height,
+			gotRows.data(), layout.width * layout.bpp);
+	EXPECT_EQ(gotRows, rows);
+}
+
+TEST_F(CheckedCopy, CopyBackingEvictsIdleDescriptorMappingsAndRejectsInvalidArguments)
+{
+	tgm_layout layout = {};
+	ASSERT_TRUE(tgm_layout_tiled(64, 32, 4, &layout));
+	ASSERT_GT(layout.bytes, 4096u);
+	const uint32_t pages = uint32_t((layout.bytes + 4095) / 4096);
+
+	auto src = allocation(0, pages);
+	auto dst = allocation(0, pages);
+	const tegra_gm20b_ce_done done = {TEGRA_GM20B_CE_NO_SYNCPT, callback, this};
+
+	EXPECT_EQ(tegra_gm20b_ce_copy_backing(src.second, src.second, &layout, &layout, 0, &done,
+					      nullptr),
+		  -22);
+	EXPECT_EQ(tegra_gm20b_ce_copy_backing(src.second, dst.second, &layout, nullptr, 64, &done,
+					      nullptr),
+		  -22);
+	tgm_layout mismatch = layout;
+	mismatch.width += 16;
+	EXPECT_EQ(tegra_gm20b_ce_copy_backing(src.second, dst.second, &layout, &mismatch, 0, &done,
+					      nullptr),
+		  -22);
+	auto tiny = allocation(0, 1);
+	EXPECT_EQ(tegra_gm20b_ce_copy_backing(src.second, tiny.second, &layout, &layout, 0, &done,
+					      nullptr),
+		  -22);
+	EXPECT_EQ(execs, 0u);
+	EXPECT_EQ(calls, 0u);
+
+	for (uint32_t i = 0; i < SwitchGpuRelayoutCache::Capacity; ++i) {
+		auto a = allocation(0, 2);
+		auto b = allocation(0, 2);
+		ASSERT_EQ(copy(a, b), 0);
+		finish();
+	}
+	const unsigned callsBefore = calls;
+	ASSERT_EQ(tegra_gm20b_ce_copy_backing(src.second, dst.second, &layout, &layout, 0, &done,
+					      nullptr),
+		  0);
+	finish();
+	EXPECT_EQ(calls, callsBefore + 1u);
+	EXPECT_EQ(callbackStatus, 0);
+}
